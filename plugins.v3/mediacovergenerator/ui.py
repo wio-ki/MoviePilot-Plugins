@@ -928,9 +928,6 @@ def build_page(ctx: Dict[str, Any]) -> List[dict]:
             _libraries_panel(ctx),
             _history_panel(ctx),
             _maintain_panel(ctx),
-            *([node("iframe", cls="mcg-pet-frame", src=ctx["pet"]["url"], title="咔嗒", tabindex="-1",
-                    **{"aria-hidden": "true", "data-state": json.dumps(ctx["pet"]["state"], ensure_ascii=False)})]
-              if ctx.get("pet") else []),
             id="mcg-page",
         )
     ]
@@ -1053,8 +1050,6 @@ def _basic_tab(ctx: Dict[str, Any]) -> List[dict]:
                           density="comfortable", variant="outlined", color=ACCENT), 4),
                 _col(_switch("rotate_style", "定时轮换风格",
                              f"每次定时更新，默认风格换下一款；单独设置过风格的媒体库也各自换下一款，{STYLE_COUNT} 款轮完回到第 1 款"), 8),
-                _col(_switch("pet_enabled", "插件宠物「咔嗒」",
-                             "一块会走路的场记板。生成时替你盯进度、拍完自动刷新页面；摸它、喂它爆米花、把它放到页头那排封面上都有反应，右键它有菜单"), 4),
             ),
         ),
         _section(
@@ -1125,10 +1120,10 @@ def _title_tab(ctx: Dict[str, Any]) -> List[dict]:
             "mdi-format-title", "封面标题", "未配置的媒体库直接使用媒体库名称，副标题留空",
             div(
                 "mcg-editor-bar",
-                node("VBtn", text="按我的媒体库生成", variant="tonal", color=ACCENT, size="small", cls="text-none",
+                node("VBtn", text="标题模板", variant="tonal", color=ACCENT, size="small", cls="text-none",
                      **{"prepend-icon": "mdi-auto-fix",
                         "onClick": "event => { title_config = %s }" % json.dumps(ctx["title_from_libraries"], ensure_ascii=False)}),
-                node("VBtn", text="填入示例", variant="text", color=ACCENT, size="small", cls="text-none",
+                node("VBtn", text="填写要求", variant="text", color=ACCENT, size="small", cls="text-none",
                      **{"prepend-icon": "mdi-text-box-outline",
                         "onClick": "event => { title_config = %s }" % json.dumps(TITLE_EXAMPLE, ensure_ascii=False)}),
             ),
@@ -1280,7 +1275,6 @@ def default_form_model() -> Dict[str, Any]:
         "notify": False,
         "cron": "",
         "rotate_style": False,
-        "pet_enabled": True,
         "show_sidebar_nav": False,
         "delay": 60,
         "selected_servers": [],

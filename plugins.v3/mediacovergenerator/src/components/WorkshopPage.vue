@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import '../styles/workshop.css'
 import { extractEnvelopeMessage, unwrapEnvelope, usePluginHost } from '../utils/host'
 import StyleGallery from './StyleGallery.vue'
+import WorkshopConfig from './WorkshopConfig.vue'
 
 const props = defineProps({
   api: { type: Object, default: null },
@@ -32,6 +33,11 @@ const errorText = ref('')
 const inlineFeedback = ref(null)
 const activeTab = ref('style')
 const state = ref(null)
+const settingsOpen = ref(false)
+const settingsSaving = ref(false)
+const settingsRef = ref(null)
+const settingsButton = ref(null)
+const settingsError = ref('')
 
 // Lightbox 大图预览状态
 const lightboxItem = ref(null)
@@ -52,6 +58,10 @@ const fallbackConfirm = ref({
 let pollTimer = null
 let feedbackTimer = null
 let wasRunning = false
+let stateRequest = null
+let taskRequest = null
+let savedScroll = null
+let disposed = false
 
 const task = computed(() => state.value?.task || { running: false, done: 0, total: 0, current: '', library: '' })
 const running = computed(() => Boolean(task.value.running))
@@ -175,10 +185,15 @@ function resolveFallbackConfirm(answer) {
 }
 
 async function loadState({ silent = false } = {}) {
+  if (disposed || settingsOpen.value) return
+  stateRequest?.abort()
+  const request = new AbortController()
+  stateRequest = request
   if (!silent) loading.value = true
   errorText.value = ''
   try {
-    const raw = await host.apiGet('state')
+    const raw = await host.apiGet('state', { signal: request.signal })
+    if (request.signal.aborted) return
     const data = unwrapEnvelope(raw)
     if (data && typeof data === 'object') {
       state.value = data
@@ -192,16 +207,23 @@ async function loadState({ silent = false } = {}) {
       host.syncNativeWidget(data)
     }
   } catch (error) {
-    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return
+    if (request.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') return
     errorText.value = error?.message || '无法加载动态封面工坊状态'
   } finally {
-    loading.value = false
+    if (stateRequest === request) {
+      stateRequest = null
+      loading.value = false
+    }
   }
 }
 
 async function pollTaskState() {
+  if (taskRequest || disposed || settingsOpen.value) return
+  const request = new AbortController()
+  taskRequest = request
   try {
-    const raw = await host.apiGet('task_state')
+    const raw = await host.apiGet('task_state', { signal: request.signal })
+    if (request.signal.aborted) return
     const data = unwrapEnvelope(raw)
     if (!data || !state.value) return
     state.value = {
@@ -231,6 +253,8 @@ async function pollTaskState() {
     }
   } catch {
     // 轮询偶发超时不中断界面
+  } finally {
+    if (taskRequest === request) taskRequest = null
   }
 }
 
@@ -240,9 +264,60 @@ function startPolling() {
 }
 
 function stopPolling() {
+  taskRequest?.abort()
+  taskRequest = null
   if (!pollTimer) return
   window.clearInterval(pollTimer)
   pollTimer = null
+}
+
+function openSettings() {
+  if (!host.isAppRuntime.value || !host.canSaveConfig.value) {
+    emit('switch')
+    return
+  }
+  if (disposed || settingsOpen.value) return
+  let scroller = settingsButton.value?.parentElement
+  while (scroller && !/auto|scroll/.test(window.getComputedStyle(scroller).overflowY)) {
+    scroller = scroller.parentElement
+  }
+  scroller ||= document.scrollingElement
+  savedScroll = scroller ? { element: scroller, top: scroller.scrollTop } : null
+  settingsError.value = ''
+  settingsOpen.value = true
+  stateRequest?.abort()
+  stateRequest = null
+  stopPolling()
+  void nextTick(() => settingsRef.value?.focusHeading())
+}
+
+async function closeSettings({ saved = false } = {}) {
+  if (!settingsOpen.value || disposed || (settingsSaving.value && !saved)) return
+  settingsOpen.value = false
+  const scroll = savedScroll
+  savedScroll = null
+  if (saved || !state.value) void loadState({ silent: Boolean(state.value) })
+  else if (running.value) startPolling()
+  await nextTick()
+  if (disposed || settingsOpen.value) return
+  settingsButton.value?.focus({ preventScroll: true })
+  if (scroll?.element.isConnected) scroll.element.scrollTop = scroll.top
+}
+
+async function saveSettings(config) {
+  if (settingsSaving.value || !settingsOpen.value) return
+  settingsSaving.value = true
+  settingsError.value = ''
+  try {
+    unwrapEnvelope(await host.saveConfig(config))
+    if (disposed) return
+    host.notify('success', '已保存设置')
+    void closeSettings({ saved: true })
+  } catch (error) {
+    if (!disposed) settingsError.value = error?.message || '保存设置失败，请重试'
+  } finally {
+    settingsSaving.value = false
+  }
 }
 
 async function runPost(actionKey, pathWithQuery, { silentSuccess = false, hapticStyle = 'light' } = {}) {
@@ -424,6 +499,10 @@ async function handleShareLightbox() {
 }
 
 function handleBackPress() {
+  if (settingsOpen.value) {
+    if (!settingsSaving.value && !settingsRef.value?.onBack?.()) void closeSettings()
+    return true
+  }
   if (fallbackConfirm.value.open) {
     resolveFallbackConfirm(false)
     return true
@@ -460,13 +539,30 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  disposed = true
+  stateRequest?.abort()
   stopPolling()
   if (feedbackTimer) window.clearTimeout(feedbackTimer)
 })
 </script>
 
 <template>
-  <div id="mcg-page" class="mcg-shell" :class="{ 'mcg-app-runtime': host.isAppRuntime.value }">
+  <WorkshopConfig
+    v-if="settingsOpen"
+    ref="settingsRef"
+    :api="api"
+    :host-sdk="hostSdk"
+    :native-host="nativeHost"
+    :plugin-id="pluginId"
+    :source-plugin-id="sourcePluginId"
+    inline
+    :saving="settingsSaving"
+    :save-error="settingsError"
+    @save="saveSettings"
+    @close="closeSettings()"
+    @switch="closeSettings()"
+  />
+  <div v-else id="mcg-page" class="mcg-shell" :class="{ 'mcg-app-runtime': host.isAppRuntime.value }">
     <!-- 顶部栏 -->
     <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
@@ -491,9 +587,10 @@ onBeforeUnmount(() => {
 
         <button
           v-if="showSwitch"
+          ref="settingsButton"
           type="button"
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-          @click="emit('switch')"
+          @click="openSettings"
         >
           <VIcon icon="mdi-cog-outline" size="16" aria-hidden="true" />
           <span>设置</span>
@@ -642,7 +739,7 @@ onBeforeUnmount(() => {
           {{ warnings.join('；') }}
         </div>
         <div v-if="showSwitch" class="mcg-banner-actions">
-          <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="emit('switch')">
+          <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="openSettings">
             去设置
           </button>
         </div>
@@ -667,7 +764,7 @@ onBeforeUnmount(() => {
       </nav>
 
       <!-- Tab 1: 风格画廊 -->
-      <section v-show="activeTab === 'style'" role="tabpanel">
+      <section v-if="activeTab === 'style'" role="tabpanel">
         <div class="mcg-bar">
           <div v-if="libraries.length" class="mcg-targets">
             <span class="mcg-targets-label">应用到</span>
@@ -779,6 +876,7 @@ onBeforeUnmount(() => {
           :static-asset-base="state.static_asset_base"
           :local-styles="localPreview?.styles || null"
           :normalize-url="host.normalizePluginUrl"
+          :viewport-only="host.isAppRuntime.value"
           :disabled="Boolean(busyAction)"
           @select="handleSelectStyle"
         />
@@ -798,7 +896,7 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Tab 2: 媒体库管理 -->
-      <section v-show="activeTab === 'libraries'" role="tabpanel">
+      <section v-else-if="activeTab === 'libraries'" role="tabpanel">
         <div v-if="!libraries.length" class="mcg-empty">
           <VIcon icon="mdi-folder-off-outline" size="34" aria-hidden="true" />
           <div>还没有可用的媒体库，请在设置中选择媒体服务器并保存。</div>
@@ -945,7 +1043,7 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Tab 3: 历史封面 -->
-      <section v-show="activeTab === 'history'" role="tabpanel">
+      <section v-else-if="activeTab === 'history'" role="tabpanel">
         <div class="mcg-bar">
           <div class="mcg-lead">
             每个媒体库最多保留 {{ state.history_limit }} 张，点击封面可查看大图、{{ host.isAppRuntime.value ? '保存到相册或分享' : '下载原图' }}。
@@ -1002,7 +1100,7 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Tab 4: 维护与检查 -->
-      <section v-show="activeTab === 'maintain'" role="tabpanel">
+      <section v-else-if="activeTab === 'maintain'" role="tabpanel">
         <div class="mcg-cols">
           <div>
             <div class="mcg-sub">运行检查</div>
@@ -1064,15 +1162,6 @@ onBeforeUnmount(() => {
       </section>
 
       <!-- Web 端保留「咔嗒」插件宠物加载器（App 端原生容器跳过） -->
-      <iframe
-        v-if="!host.isAppRuntime.value && state.pet"
-        class="mcg-pet-frame"
-        :src="host.normalizePluginUrl(state.pet.url)"
-        title="咔嗒"
-        tabindex="-1"
-        aria-hidden="true"
-        :data-state="JSON.stringify(state.pet.state)"
-      />
     </template>
 
     <!-- 封面原图预览 Lightbox -->

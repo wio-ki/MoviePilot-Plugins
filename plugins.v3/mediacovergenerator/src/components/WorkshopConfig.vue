@@ -11,6 +11,9 @@ const props = defineProps({
   nativeHost: { type: Object, default: null },
   pluginId: { type: String, default: '' },
   sourcePluginId: { type: String, default: '' },
+  inline: { type: Boolean, default: false },
+  saving: { type: Boolean, default: false },
+  saveError: { type: String, default: '' },
 })
 
 const emit = defineEmits(['save', 'close', 'switch', 'layout'])
@@ -85,8 +88,13 @@ const NULLABLE_NUMERIC_KEYS = [
 ]
 
 const activeTab = ref('basic')
+const heading = ref(null)
 const loadingMeta = ref(true)
 const metaError = ref('')
+const loadingLibraries = ref(false)
+const librariesError = ref('')
+const showTitleRequirements = ref(false)
+const persistedConfig = ref(null)
 const meta = ref({
   plugin_version: '',
   asset_base: '',
@@ -94,7 +102,6 @@ const meta = ref({
   server_items: [],
   server_hint: '支持 Emby、Jellyfin 和极影视',
   library_items: [],
-  title_from_libraries: '',
   title_example: '',
   zh_font_items: [],
   en_font_items: [],
@@ -111,7 +118,6 @@ const draft = reactive({
   notify: false,
   cron: '',
   rotate_style: false,
-  pet_enabled: true,
   show_sidebar_nav: false,
   delay: 60,
   selected_servers: [],
@@ -167,7 +173,10 @@ function hydrateDraft(sourceConfig) {
       draft[key] = merged[key]
     }
   }
-  draft.selected_servers = Array.isArray(draft.selected_servers) ? [...draft.selected_servers] : []
+  draft.selected_servers = Array.isArray(draft.selected_servers)
+    ? [...new Set(draft.selected_servers.filter(name => typeof name === 'string' && name.trim()))]
+    : typeof draft.selected_servers === 'string' && draft.selected_servers.trim() ? [draft.selected_servers] : []
+  draft.title_config = typeof draft.title_config === 'string' ? draft.title_config : ''
   draft.include_libraries = Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : []
   if (!draft.cover_style_variant || !['animated', 'static'].includes(draft.cover_style_variant)) {
     draft.cover_style_variant = String(draft.cover_style || '').startsWith('static_') ? 'static' : 'animated'
@@ -241,16 +250,42 @@ function onTypeImgError(key) {
 }
 
 function fillTitleFromLibraries() {
-  if (!meta.value.title_from_libraries) {
-    host.notify('info', '当前未检测到新增媒体库可补全')
+  const lines = draft.title_config.trimEnd().split(/\r?\n/)
+  const known = new Set()
+  const byName = new Map(filteredLibraryItems.value.map(library => [library.name, library]))
+  let filled = 0
+  for (const [index, line] of lines.entries()) {
+    const match = line.match(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#:][^:：]*?)\s*[:：](?:\s|$)/)
+    if (!match) continue
+    let key = match[1].trim()
+    if (key.startsWith('"')) {
+      try { key = JSON.parse(key) } catch { continue }
+    } else if (key.startsWith("'")) {
+      key = key.slice(1, -1).replaceAll("''", "'")
+    }
+    known.add(key)
+    const replacement = byName.get(key)?.template?.split('\n')[2]
+    if (replacement && /^\s+-\s+.+/.test(lines[index + 1] || '') && /^\s+-\s+(?:""|'')\s*$/.test(lines[index + 2] || '')) {
+      lines[index + 2] = lines[index + 2].replace(/(?:""|'')\s*$/, () => replacement.trim().slice(2))
+      filled += 1
+    }
+  }
+  const blocks = []
+  for (const library of filteredLibraryItems.value) {
+    if (!library.template || known.has(library.name)) continue
+    blocks.push(library.template.trimEnd())
+    known.add(library.name)
+  }
+  if (!blocks.length && !filled) {
+    host.notify('info', '没有需要补充的媒体库；请先选择服务器')
     return
   }
-  draft.title_config = meta.value.title_from_libraries
+  draft.title_config = [lines.join('\n'), ...blocks].filter(Boolean).join('\n\n') + '\n'
   host.haptic('light')
 }
 
 function fillTitleExample() {
-  draft.title_config = meta.value.title_example || ''
+  showTitleRequirements.value = !showTitleRequirements.value
   host.haptic('light')
 }
 
@@ -271,7 +306,7 @@ function buildCompleteConfig() {
   const variant = draft.cover_style_variant === 'static' ? 'static' : 'animated'
   const normalized = {
     ...(meta.value.default_model || {}),
-    ...(props.initialConfig || {}),
+    ...(persistedConfig.value || props.initialConfig || {}),
     ...draft,
     cron: String(draft.cron || '').trim(),
     delay: Math.max(0, Math.trunc(toNumberWithDefault(draft.delay, 60))),
@@ -287,6 +322,7 @@ function buildCompleteConfig() {
     cover_style_variant: variant,
     cover_style: `${variant}_${idx}`,
     selected_servers: Array.isArray(draft.selected_servers) ? [...draft.selected_servers] : [],
+    title_config: String(draft.title_config ?? ''),
     include_libraries: Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : [],
     covers_v3: true,
     covers_v5: true,
@@ -296,10 +332,12 @@ function buildCompleteConfig() {
   for (const key of NULLABLE_NUMERIC_KEYS) {
     normalized[key] = toOptionalNumber(draft[key])
   }
+  delete normalized.pet_enabled
   return normalized
 }
 
 function handleSave() {
+  if (props.saving || loadingMeta.value || metaError.value || !persistedConfig.value) return
   if (cronError.value) {
     activeTab.value = 'basic'
     host.haptic('error')
@@ -316,15 +354,34 @@ async function loadMeta() {
   try {
     const raw = await host.apiGet('form_meta')
     const data = unwrapEnvelope(raw)
-    if (data && typeof data === 'object') {
-      meta.value = { ...meta.value, ...data }
-      hydrateDraft(props.initialConfig)
-    }
+    if (!data?.saved_config || typeof data.saved_config !== 'object') throw new Error('未能确认已保存的插件配置')
+    const { saved_config: savedConfig, ...metadata } = data
+    meta.value = { ...meta.value, ...metadata }
+    persistedConfig.value = { ...props.initialConfig, ...savedConfig }
+    hydrateDraft(persistedConfig.value)
+    void loadLibraries()
   } catch (error) {
     if (error?.name === 'AbortError' || error?.code === 'ABORTED') return
     metaError.value = error?.message || '无法加载配置选项'
   } finally {
     loadingMeta.value = false
+  }
+}
+
+async function loadLibraries() {
+  if (loadingLibraries.value) return
+  loadingLibraries.value = true
+  librariesError.value = ''
+  try {
+    const data = unwrapEnvelope(await host.apiGet('form_libraries'))
+    if (!Array.isArray(data?.library_items)) throw new Error('无法加载媒体库')
+    meta.value.library_items = data.library_items
+  } catch (error) {
+    if (error?.name !== 'AbortError' && error?.code !== 'ABORTED') {
+      librariesError.value = error?.message || '无法加载媒体库'
+    }
+  } finally {
+    loadingLibraries.value = false
   }
 }
 
@@ -336,19 +393,25 @@ function handleBackPress() {
   return false
 }
 
-defineExpose({ onBack: handleBackPress })
+function focusHeading() {
+  heading.value?.focus()
+}
+
+defineExpose({ onBack: handleBackPress, focusHeading })
 
 watch(
   () => props.initialConfig,
   next => {
-    hydrateDraft(next)
+    if (!persistedConfig.value) hydrateDraft(next)
   },
   { deep: true, immediate: true },
 )
 
 onMounted(() => {
-  emit('layout', { maxWidth: '72rem' })
-  host.registerBack(handleBackPress)
+  if (!props.inline) {
+    emit('layout', { maxWidth: '72rem' })
+    host.registerBack(handleBackPress)
+  }
   loadMeta()
 })
 </script>
@@ -359,7 +422,7 @@ onMounted(() => {
       <div class="mcg-brand">
         <VIcon icon="mdi-cog-outline" :color="ACCENT" size="22" aria-hidden="true" />
         <div>
-          <h1 class="mcg-brand-title">动态封面工坊 · 设置</h1>
+          <h1 ref="heading" tabindex="-1" class="mcg-brand-title">动态封面工坊 · 设置</h1>
           <div v-if="meta.plugin_version" class="mcg-brand-sub">v{{ meta.plugin_version }}</div>
         </div>
       </div>
@@ -368,6 +431,7 @@ onMounted(() => {
         <button
           type="button"
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+          :disabled="saving"
           @click="emit('switch')"
         >
           <VIcon icon="mdi-palette-swatch-outline" size="16" aria-hidden="true" />
@@ -392,6 +456,9 @@ onMounted(() => {
         <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadMeta">重试</button>
       </div>
     </div>
+    <div v-if="saveError" role="alert" class="mcg-banner mcg-banner--error">
+      <div class="mcg-banner-text">{{ saveError }}</div>
+    </div>
 
     <!-- 6 页签 -->
     <nav class="mcg-nav-tabs" role="tablist" aria-label="设置分类">
@@ -410,13 +477,14 @@ onMounted(() => {
       </button>
     </nav>
 
-    <div v-if="loadingMeta && !meta.styles.length" class="py-4">
-      <VSkeletonLoader type="list-item-two-line, list-item-two-line, article" />
+    <div v-if="loadingMeta && !persistedConfig" class="py-4" role="status">
+      <div class="mcg-section-note">正在读取已保存的设置…</div>
+      <VSkeletonLoader aria-hidden="true" type="list-item-two-line, list-item-two-line, article" />
     </div>
 
-    <template v-else>
+    <template v-else-if="persistedConfig">
       <!-- 1. 基础 -->
-      <section v-show="activeTab === 'basic'" role="tabpanel">
+      <section v-if="activeTab === 'basic'" role="tabpanel">
         <div class="mcg-section">
           <div class="mcg-section-head">
             <div class="mcg-section-title">运行</div>
@@ -496,15 +564,6 @@ onMounted(() => {
             </VCol>
             <VCol cols="12" sm="6" md="3">
               <VSwitch
-                v-model="draft.pet_enabled"
-                label="Web 端宠物「咔嗒」"
-                hint="桌面浏览器会走路的场记板"
-                persistent-hint
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSwitch
                 v-model="draft.show_sidebar_nav"
                 label="侧栏快捷入口"
                 hint="在侧栏/导航中直接显示封面工坊"
@@ -571,7 +630,7 @@ onMounted(() => {
       </section>
 
       <!-- 2. 风格 -->
-      <section v-show="activeTab === 'style'" role="tabpanel">
+      <section v-if="activeTab === 'style'" role="tabpanel">
         <div class="mcg-section">
           <div class="mcg-bar">
             <div class="mcg-section-head mb-0">
@@ -606,6 +665,7 @@ onMounted(() => {
             :asset-base="meta.asset_base"
             :static-asset-base="meta.static_asset_base"
             :normalize-url="host.normalizePluginUrl"
+          :viewport-only="host.isAppRuntime.value"
             @select="selectStyleIndex"
           />
         </div>
@@ -715,22 +775,23 @@ onMounted(() => {
       </section>
 
       <!-- 3. 标题 -->
-      <section v-show="activeTab === 'title'" role="tabpanel">
+      <section v-if="activeTab === 'title'" role="tabpanel">
         <div class="mcg-section">
           <div class="mcg-section-head">
             <div class="mcg-section-title">封面标题（YAML）</div>
             <div class="mcg-section-note">未配置的媒体库直接使用媒体库名称，副标题留空；第三项可选点缀色</div>
           </div>
           <div class="mcg-banner-actions mb-3">
-            <button type="button" class="mcg-action-btn mcg-action-btn--sm" @click="fillTitleFromLibraries">
+            <button type="button" class="mcg-action-btn mcg-action-btn--sm" :disabled="loadingLibraries" @click="librariesError ? loadLibraries() : fillTitleFromLibraries()">
               <VIcon icon="mdi-auto-fix" size="15" aria-hidden="true" />
-              <span>按我的媒体库生成</span>
+              <span>{{ loadingLibraries ? '加载媒体库…' : librariesError ? '重试加载媒体库' : '标题模板' }}</span>
             </button>
             <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="fillTitleExample">
               <VIcon icon="mdi-text-box-outline" size="15" aria-hidden="true" />
-              <span>填入示例</span>
+              <span>填写要求</span>
             </button>
           </div>
+          <pre v-if="showTitleRequirements" class="mb-3" style="white-space: pre-wrap">{{ meta.title_example }}</pre>
           <VTextarea
             v-model="draft.title_config"
             class="mcg-yaml-field"
@@ -745,7 +806,7 @@ onMounted(() => {
       </section>
 
       <!-- 4. 字体排版 -->
-      <section v-show="activeTab === 'typography'" role="tabpanel">
+      <section v-if="activeTab === 'typography'" role="tabpanel">
         <div class="mcg-section">
           <div class="mcg-section-head">
             <div class="mcg-section-title">字体搭配</div>
@@ -881,7 +942,7 @@ onMounted(() => {
       </section>
 
       <!-- 5. GIF 动图 -->
-      <section v-show="activeTab === 'motion'" role="tabpanel">
+      <section v-if="activeTab === 'motion'" role="tabpanel">
         <div class="mcg-banner">
           <div class="mcg-banner-text">
             Hills、yamby、小幻影视都能播放。客户端请求宽度小于动图宽度时，Emby 会压成静态图，因此尺寸越小越容易动起来。首帧即完整封面，容器内无 ffmpeg 时自动退回静态封面。
@@ -913,7 +974,7 @@ onMounted(() => {
       </section>
 
       <!-- 6. 目录与历史 -->
-      <section v-show="activeTab === 'storage'" role="tabpanel">
+      <section v-if="activeTab === 'storage'" role="tabpanel">
         <div class="mcg-section">
           <div class="mcg-section-head">
             <div class="mcg-section-title">自定义图片</div>
@@ -980,18 +1041,18 @@ onMounted(() => {
 
     <!-- 底部安全区吸底保存栏 -->
     <footer class="mcg-sticky-footer">
-      <button type="button" class="mcg-action-btn mcg-action-btn--line" @click="emit('switch')">
+      <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('switch')">
         <VIcon icon="mdi-database-eye-outline" size="16" aria-hidden="true" />
         <span>查看数据</span>
       </button>
 
       <div class="mcg-footer-right">
-        <button type="button" class="mcg-action-btn mcg-action-btn--line" @click="emit('close')">
+        <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('close')">
           取消
         </button>
-        <button type="button" class="mcg-action-btn mcg-action-btn--solid" @click="handleSave">
+        <button type="button" class="mcg-action-btn mcg-action-btn--solid" :disabled="saving || loadingMeta || !!metaError || !persistedConfig" @click="handleSave">
           <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
-          <span>保存设置</span>
+          <span>{{ saving ? '正在保存…' : '保存设置' }}</span>
         </button>
       </div>
     </footer>

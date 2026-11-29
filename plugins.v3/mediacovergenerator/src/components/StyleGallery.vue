@@ -1,5 +1,5 @@
 <script setup>
-import { reactive } from 'vue'
+import { onBeforeUnmount, onMounted, reactive } from 'vue'
 
 const props = defineProps({
   styles: { type: Array, default: () => [] },
@@ -10,12 +10,52 @@ const props = defineProps({
   localStyles: { type: Object, default: null },
   normalizeUrl: { type: Function, default: url => url },
   disabled: { type: Boolean, default: false },
+  viewportOnly: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['select'])
 
 const stillFallback = reactive({})
 const motionFailed = reactive({})
+const visible = reactive(new Set())
+const seen = reactive(new Set())
+const stillReady = reactive(new Set())
+const cards = new Map()
+const observeViewport = props.viewportOnly && typeof IntersectionObserver === 'function'
+let observer = null
+
+function setCard(index, element) {
+  if (!observeViewport) return
+  const previous = cards.get(index)
+  if (previous === element) return
+  if (previous) observer?.unobserve(previous)
+  if (!element) {
+    cards.delete(index)
+    visible.delete(index)
+    return
+  }
+  cards.set(index, element)
+  observer?.observe(element)
+}
+
+onMounted(() => {
+  if (!observeViewport) return
+  observer = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const index = Number(entry.target.dataset.styleIndex)
+      if (cards.get(index) !== entry.target) continue
+      if (entry.isIntersecting) {
+        seen.add(index)
+        visible.add(index)
+      } else {
+        visible.delete(index)
+      }
+    }
+  }, { rootMargin: '80px 0px' })
+  for (const element of cards.values()) observer.observe(element)
+})
+
+onBeforeUnmount(() => observer?.disconnect())
 
 function stillUrl(entry) {
   const local = props.localStyles?.[String(entry.index)] || props.localStyles?.[entry.index]
@@ -53,6 +93,8 @@ function onMotionError(index) {
     <button
       v-for="entry in styles"
       :key="entry.index"
+      :ref="element => setCard(entry.index, element)"
+      :data-style-index="entry.index"
       type="button"
       role="listitem"
       class="mcg-style-card"
@@ -63,14 +105,16 @@ function onMotionError(index) {
     >
       <div class="mcg-style-media">
         <img
+          v-if="!observeViewport || seen.has(entry.index)"
           :src="stillUrl(entry)"
           :alt="entry.name"
-          loading="lazy"
+          :loading="observeViewport ? undefined : 'lazy'"
           decoding="async"
+          @load="stillReady.add(entry.index)"
           @error="onStillError(entry.index)"
         >
         <img
-          v-if="motionUrl(entry)"
+          v-if="(!observeViewport || (visible.has(entry.index) && stillReady.has(entry.index))) && motionUrl(entry)"
           :src="motionUrl(entry)"
           alt=""
           aria-hidden="true"

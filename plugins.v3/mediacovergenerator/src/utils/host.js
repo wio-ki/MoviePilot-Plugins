@@ -63,6 +63,7 @@ export function usePluginHost(props) {
   const cleanups = []
 
   const apiClient = computed(() => props.api ?? sdk?.api ?? null)
+  const canSaveConfig = computed(() => typeof apiClient.value?.put === 'function')
 
   const canMinimize = computed(() => Boolean(sdk?.supports?.('shell.minimize') && sdk?.shell?.minimize))
   const canBack = computed(() => Boolean(sdk?.supports?.('navigation.back') && sdk?.navigation?.onBack))
@@ -124,6 +125,21 @@ export function usePluginHost(props) {
         signal: options.signal ?? controller.signal,
       })
       return raw
+    } finally {
+      releaseController(controller)
+    }
+  }
+
+  async function saveConfig(config) {
+    const api = apiClient.value
+    if (!canSaveConfig.value) throw new Error('宿主不支持保存插件设置')
+    const controller = trackedController()
+    try {
+      return await api.put(`plugin/${encodeURIComponent(pluginId.value)}`, config, {
+        timeout: 20000,
+        feedback: 'silent',
+        signal: controller.signal,
+      })
     } finally {
       releaseController(controller)
     }
@@ -458,10 +474,12 @@ export function usePluginHost(props) {
     canHaptic,
     canSaveMedia,
     canShare,
+    canSaveConfig,
     endpoint,
     normalizePluginUrl,
     apiGet,
     apiPost,
+    saveConfig,
     haptic,
     notify,
     requestHostConfirm,

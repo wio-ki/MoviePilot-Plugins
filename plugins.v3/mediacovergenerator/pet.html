@@ -12,17 +12,22 @@
  * 右键（触屏长按）它有个小菜单：投喂、跳舞、上看台、安静模式、原地待命、个头、下班。
  * 偏好记在 localStorage 的 mcgk-prefs，好感和找到的彩蛋记在 mcgk-mem。
  */
-function mcgKada(demo){
+function mcgKada(demo,stage){
  'use strict';
- const host=window,doc=document,VERSION=15,frame=demo?null:doc.querySelector('iframe.mcg-pet-frame');
- if(host.__mcgPet?.version===VERSION&&host.__mcgPet.alive){host.__mcgPet.attach(frame);return;}
+ const host=window,doc=document,VERSION=19,frame=null;
+ if(!stage&&host.__mcgPet?.stage&&host.__mcgPet.alive){host.__mcgPet.attach(frame);return;}
+ if(!stage&&host.__mcgPet?.version===VERSION&&host.__mcgPet.alive){host.__mcgPet.attach(frame);return;}
  host.__mcgPet?.destroy?.(true);
- const reduced=host.matchMedia('(prefers-reduced-motion: reduce)').matches;
+ const nativeStage=stage?.native===true;
+ const reducedPreference=host.matchMedia('(prefers-reduced-motion: reduce)');
+ let reduced=reducedPreference.matches;
+ let agentState=null,lastAnchor='',parked=0,anchorAt=0;
  const INK='#2c3141',RIM='#5a6379',MINT='#58dda3',CHALK='#f2f2f5',PINK='#ff7aa2',GOLD='#f5b942',SIZES={s:68,m:88,l:112},G=1900;
+ const CHAR_MS=28,QUOTE_SWITCH_SPEED=1.4;
  const now=()=>performance.now(),clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),rand=(a,b)=>a+Math.random()*(b-a),pick=a=>a[Math.floor(Math.random()*a.length)];
 
  // ---- 偏好：安静、原地待命、个头、站的位置
- const prefs={quiet:false,stay:false,size:host.innerWidth<600?'s':'m',pos:.2,hinted:0};
+ const prefs={quiet:false,stay:false,size:host.innerWidth<600?'s':'m',pos:stage ? .8 : .2,hinted:0};
  try{const saved=JSON.parse(host.localStorage.getItem('mcgk-prefs')||'{}');if(saved&&typeof saved==='object')Object.assign(prefs,saved);}catch{}
  prefs.quiet=!!prefs.quiet;prefs.stay=!!prefs.stay;if(!SIZES[prefs.size])prefs.size='m';prefs.pos=clamp(+prefs.pos||0,0,1);
  function savePrefs(){try{host.localStorage.setItem('mcgk-prefs',JSON.stringify(prefs));}catch{}}
@@ -96,10 +101,6 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 .mcgk-menu{position:absolute;bottom:calc(var(--mcgk-s) + 9px);left:0;box-sizing:border-box;width:222px;padding:7px;border-radius:16px;background:var(--mb);border:1px solid var(--mbr);color:var(--mt);font-size:13px;line-height:1;box-shadow:var(--msh);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);pointer-events:none;visibility:hidden;opacity:0;transform:translateY(6px) scale(.97);transform-origin:50% 100%;transition:opacity .14s ease,transform .2s cubic-bezier(.2,.9,.3,1.2),visibility 0s .2s}
 .mcgk-menu.below{bottom:auto;top:calc(var(--mcgk-s) + 9px);transform:translateY(-6px) scale(.97);transform-origin:50% 0}
 .mcgk-menu.on{pointer-events:auto;visibility:visible;opacity:1;transform:none;transition-delay:0s}
-.mcgk-menu .m-h{display:flex;align-items:center;gap:8px;height:30px;padding:0 10px;color:var(--mt2);font-size:12px}
-.mcgk-menu .m-h i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--mt3)}
-.mcgk-menu .m-h.run i{background:var(--bd);box-shadow:0 0 8px var(--bd);animation:mcgk-pulse 1.6s ease-in-out infinite}.mcgk-menu .m-h.bad i{background:#ff6b81}
-.mcgk-menu .m-h span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mcgk-menu .m-b{display:flex;align-items:center;gap:6px;height:28px;padding:0 10px 7px;margin-bottom:6px;font-size:12px;border-bottom:1px solid var(--msep);white-space:nowrap}
 .mcgk-menu .m-b b{font-weight:650;color:var(--mt);white-space:nowrap}
 .mcgk-menu .m-b em{font-style:normal;font-size:11px;letter-spacing:1px;color:var(--mt3);white-space:nowrap}.mcgk-menu .m-b em u{text-decoration:none;color:#ff7aa2}
@@ -107,6 +108,11 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 .mcgk-menu button{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;width:100%;height:32px;padding:0 10px;border-radius:9px;cursor:pointer;color:inherit;font:inherit;transition:background .15s,color .15s}
 .mcgk-menu button:hover{background:var(--mhov)}.mcgk-menu button:active{background:var(--mact)}
 .mcgk-menu button:focus-visible{outline:2px solid var(--bd);outline-offset:-2px}
+.mcgk-menu .m-h{box-sizing:border-box;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:36px;padding:0 10px;color:var(--mt);font-size:13px;font-weight:650;border-radius:9px}
+.mcgk-menu .m-h .m-icon{display:grid;place-items:center;flex:none;width:23px;height:23px;border-radius:6px;background:var(--mcard);color:var(--bd)}
+.mcgk-menu .m-h svg{width:14px;height:14px}
+.mcgk-menu .m-h .m-arrow{margin-inline-start:auto;color:var(--mt3)}
+.mcgk-menu button.m-h:hover .m-arrow{color:var(--bd)}
 .mcgk-menu .m-do{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:7px}
 .mcgk-menu .m-do button{flex-direction:column;justify-content:center;gap:5px;height:56px;padding:0;font-size:11.5px;color:var(--mt2);background:var(--mcard);border:1px solid var(--msep);border-radius:10px}
 .mcgk-menu .m-do button:hover{background:var(--mcardh);border-color:rgba(88,221,163,.35);color:var(--mt)}
@@ -114,7 +120,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 .mcgk-menu .m-do svg{display:block;width:17px;height:17px;color:var(--bd)}
 .mcgk-menu .m-sw{flex:none;position:relative;width:28px;height:16px;border-radius:8px;background:var(--msw);transition:background .18s}
 .mcgk-menu .m-sw::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.3,.8,.3,1.2),background .18s}
-.mcgk-menu [aria-checked=true] .m-sw{background:var(--bd)}.mcgk-menu [aria-checked=true] .m-sw::after{transform:translateX(12px);background:var(--bct)}
+.mcgk-menu :is([aria-checked=true],[aria-pressed=true]) .m-sw{background:var(--bd)}.mcgk-menu :is([aria-checked=true],[aria-pressed=true]) .m-sw::after{transform:translateX(12px);background:var(--bct)}
 .mcgk-menu .m-seg{display:flex;align-items:center;justify-content:space-between;height:32px;padding:0 4px 0 10px}
 .mcgk-menu .m-seg div{display:flex;gap:2px;padding:2px;border-radius:9px;background:var(--mcard);border:1px solid var(--msep)}
 .mcgk-menu .m-seg button{width:30px;height:22px;padding:0;justify-content:center;border-radius:7px;font-size:12px;color:var(--mt2)}
@@ -127,7 +133,16 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 .mcgk-dim{position:fixed;inset:0;z-index:2147482999;pointer-events:none;opacity:0;transition:opacity .5s ease;background:radial-gradient(circle 190px at var(--sx,50%) var(--sy,80%),rgba(255,236,190,.16) 0,rgba(0,0,0,0) 55%,rgba(8,9,14,.55) 100%)}
 .mcgk-dim.on{opacity:1}
 @keyframes mcgk-pulse{50%{opacity:.35}}
-@media(prefers-reduced-motion:reduce){.mcgk-bubble,.mcgk-menu{transition:opacity .16s ease;transform:none}.mcgk-menu .m-h.run i{animation:none}}`;
+ .mcgk-chat{position:absolute;right:-3px;top:2px;width:28px;height:28px;padding:0;border:1px solid #58dda3;border-radius:50%;background:#252d44;color:#e4ebf7;display:grid;place-items:center;cursor:pointer;pointer-events:auto}
+ .mcgk-chat svg{width:17px;height:17px}.mcgk-chat:focus-visible{outline:2px solid #58dda3;outline-offset:2px}
+ .mcgk-stage[data-dock=right] .mcgk-chat{left:-2px;right:auto}
+ .mcgk-dock-hit{display:none;position:absolute;top:32%;width:54%;height:62%;padding:0;border:0;background:transparent;pointer-events:auto;cursor:pointer}
+ .mcgk-dock-hit:focus-visible{outline:2px solid #58dda3;outline-offset:-2px}
+ .mcgk-stage[data-dock] .mcgk-dock-hit{display:block}
+ .mcgk-stage[data-dock=left] .mcgk-dock-hit{right:0}
+ .mcgk-stage[data-dock=right] .mcgk-dock-hit{left:0}
+ .mcgk-stage .k-hit{touch-action:none}.mcgk-stage{touch-action:auto}
+@media(prefers-reduced-motion:reduce){.mcgk-bubble,.mcgk-menu{transition:opacity .16s ease;transform:none}}`;
  doc.head.appendChild(style);
 
  // 斜条纹：保持原版经典立体比例，融入琉璃玻璃质感
@@ -208,7 +223,11 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 </g></svg>`;
  const ICON='<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">';
  const ICON_UP=ICON+'<rect x="2.5" y="11" width="13" height="4.5" rx="1"/><path d="M5.4 13.2h.9M8.6 13.2h.9M11.8 13.2h.9M9 8V2.6M6.6 5L9 2.6L11.4 5"/></svg>',ICON_DOWN=ICON+'<rect x="2.5" y="2.5" width="13" height="4.5" rx="1"/><path d="M5.4 4.8h.9M8.6 4.8h.9M11.8 4.8h.9M9 10v5.4M6.6 13L9 15.4L11.4 13"/></svg>';
- const menuHtml=`<div class="mcgk-menu" role="menu" aria-label="咔嗒的菜单"><div class="m-h"><i></i><span></span></div>
+ const workshopTitle=`<span class="m-icon" aria-hidden="true">${ICON}<rect x="2.5" y="4" width="13" height="10" rx="2"/><path d="m7.5 6.8 4 2.2-4 2.2z"/></svg></span><span>动态封面工坊</span>`;
+ const menuHeading=stage?.openWorkshop
+  ? `<button type="button" role="menuitem" class="m-h" data-act="workshop">${workshopTitle}${ICON.replace('<svg','<svg class="m-arrow" aria-hidden="true"')}<path d="m7 5 4 4-4 4"/></svg></button>`
+  : `<div class="m-h">${workshopTitle}</div>`;
+ const menuHtml=`<div class="mcgk-menu" role="${nativeStage?'group':'menu'}" aria-label="咔嗒的菜单">${menuHeading}
 <div class="m-b"><b></b><em></em><small></small></div>
 <div class="m-do"><button type="button" role="menuitem" data-act="feed" title="扔一颗爆米花给它">${ICON}<path d="M4.6 8.2l1.3 7.3h6.2l1.3-7.3z"/><path d="M7.4 8.6l.5 6.6M10.6 8.6l-.5 6.6"/><path d="M4.7 8a2 2 0 0 1 1.8-3.2a2.6 2.6 0 0 1 5-.1A2 2 0 0 1 13.3 8"/></svg><span>爆米花</span></button>
 <button type="button" role="menuitem" data-act="dance" title="让它跳一段">${ICON}<path d="M7 13V4.3l6.5-1.5v8.5"/><ellipse cx="5.2" cy="13.2" rx="1.9" ry="1.6"/><ellipse cx="11.7" cy="11.4" rx="1.9" ry="1.6"/></svg><span>跳一段</span></button>
@@ -224,9 +243,27 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  root.style.setProperty('--mcgk-s',SIZE+'px');
  root.innerHTML=svg+menuHtml+'<div class="mcgk-bubble" aria-hidden="true"><span class="b-t"><span></span><span class="b-g"></span></span><span class="b-q"></span><i><b></b></i><button type="button" tabindex="-1"></button></div><span class="mcgk-live" role="status" aria-live="polite"></span>';
  const fx=doc.createElement('div');fx.className='mcgk-fx';fx.setAttribute('aria-hidden','true');const dim=doc.createElement('div');dim.className='mcgk-dim';dim.setAttribute('aria-hidden','true');
- doc.body.append(dim,root,fx);
- const bubble=root.querySelector('.mcgk-bubble'),bubbleShown=bubble.querySelector('.b-t').firstElementChild,bubbleGhost=bubble.querySelector('.b-g'),bubbleBar=bubble.querySelector('b'),bubbleBtn=bubble.querySelector('button'),bubbleQ=bubble.querySelector('.b-q'),live=root.lastElementChild;
- const menu=root.querySelector('.mcgk-menu'),menuHead=menu.firstElementChild,bond=menu.querySelector('.m-b'),P={};
+ const live=root.lastElementChild;
+ let chat=null,dockHit=null;
+ if(stage){
+  root.classList.add('mcgk-stage');
+  root.setAttribute('aria-label','咔嗒：可拖动，右键或长按打开互动菜单');
+  chat=doc.createElement('button');chat.type='button';chat.className='mcgk-chat';chat.title='打开智能助手';chat.setAttribute('aria-label','打开智能助手，方向键移动咔嗒，Shift+F10 打开互动菜单');
+  chat.innerHTML=ICON+'<path d="M3 4h12v8H8l-3 2v-2H3z"/><path d="M6 8h6"/></svg>';
+  dockHit=doc.createElement('button');dockHit.type='button';dockHit.className='mcgk-dock-hit';dockHit.setAttribute('aria-label','唤回咔嗒');
+  if(nativeStage)root.insertBefore(chat,root.querySelector('.mcgk-menu'));
+  else root.append(chat);
+  root.append(dockHit);
+  dockHit.addEventListener('click',event=>{event.stopPropagation();undock();if(event.detail===0)chat.focus();});
+  chat.addEventListener('click',event=>{event.stopPropagation();closeMenu();stage.open();});
+  chat.addEventListener('keydown',onStageKey);
+  menuActionSetup();
+ }
+ (stage?.container||doc.body).append(dim,root,fx);
+ const bubble=root.querySelector('.mcgk-bubble'),bubbleShown=bubble.querySelector('.b-t').firstElementChild,bubbleGhost=bubble.querySelector('.b-g'),bubbleBar=bubble.querySelector('b'),bubbleBtn=bubble.querySelector('button'),bubbleQ=bubble.querySelector('.b-q');
+ const menu=root.querySelector('.mcgk-menu'),bond=menu.querySelector('.m-b'),P={};
+ if(nativeStage)menu.querySelectorAll('button[role]').forEach(button=>button.removeAttribute('role'));
+ const dragHandles=root.querySelectorAll('.k-hit');
  root.querySelectorAll('[data-k]').forEach(n=>P[n.dataset.k]=n);
  let bubbleAct=null;
 
@@ -239,7 +276,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  function bflag(name,on){if(bmemo[name]!==on){bmemo[name]=on;bubble.classList.toggle(name,on);}}
 
  const k={version:VERSION,alive:true,frame,state:{},stateFrom:'',stateAt:0,raf:0,slow:0,menu:false,menuBelow:false,
-  x:clamp(maxX()*prefs.pos,8,maxX()),y:0,base:0,vx:0,vy:0,dir:1,mode:'idle',target:null,onArrive:null,onLand:null,willTrip:false,hop:0,tilt:0,spin:0,sway:0,
+  x:clamp(maxX()*prefs.pos,0,maxX()),y:0,base:0,vx:0,vy:0,dir:1,mode:'idle',target:null,onArrive:null,onLand:null,willTrip:false,hop:0,tilt:0,spin:0,sway:0,
   squash:0,squashV:0,fat:0,eyes:'open',eyesUntil:0,mouth:'',mouthUntil:0,shyUntil:0,blinkAt:now()+2500,lookX:0,lookY:0,lookAt:null,act:null,
   perched:false,perchLost:0,perchUntil:0,lastPerch:-1e9,sitAt:0,noPerch:false,leaping:false,fromDrag:false,
   said:[],typed:0,typeAt:0,typeEnd:0,talkUntil:0,talkPrio:0,lastChat:-1e9,bubbleW:0,bubbleH:0,clapAt:-1e9,clapSpark:false,catchAt:-1e9,
@@ -247,8 +284,9 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   petDist:0,petAt:0,petStart:0,lastPet:-1e9,petRun:[],pokes:[],throws:[],clicks:[],feeds:[],shakes:[],sulkUntil:0,cursorStill:0,lastNuzzle:-1e9,lastBonk:-1e9,lastBeg:now(),
   orbit:0,orbitAt:0,orbitLast:null,sleepTalk:0,showUntil:0,director:false,light:null,
   scroll:0,scrollAt:0,keys:'',konami:0,seen:{},drag:null,wasRunning:false,runTotal:0,lastDone:-1,curLib:'',doneLibs:[],route:'',away:false,awayUntil:0,pageNoFrame:0,
-  perf:null,perfTok:0,lastQuote:-1e9,quoteNo:-1,quoteQueue:[],deferSay:null,
+  perf:null,perfTok:0,nextAutoQuote:now()+rand(25000,40000),quoteNo:-1,quoteQueue:[],deferSay:null,
   refreshAt:-1e9,refreshTries:0,downAt:-1e9};
+ k.stage=Boolean(stage);
  host.__mcgPet=k;
 
  // ---- 它在屏幕上的几个位置（视口坐标）
@@ -315,7 +353,10 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   const t=now();if(k.away)return false;
   if(prefs.quiet&&prio<=1&&!opt?.perf)return false;
   // 念台词不被打断：这一整段由 recite 发号，期间别的要说的话一律让路，最后一条留到念完再补
-  if(k.perf&&!opt?.perf){if(prio>=2)k.deferSay={text,ms,prio,opt};return false;}
+  if(k.perf&&!opt?.perf){
+   if(k.perf.auto&&prio>=2)stopAutoQuote();
+   else{if(prio>=2)k.deferSay={text,ms,prio,opt};return false;}
+  }
   // 念台词期间，彩蛋之类顺着当前这句话往下说，也不另起一句
   if(t<k.talkUntil&&prio<k.talkPrio&&!opt?.perf)return false;
   if(prio<=1&&t-k.lastChat<3000)return false;
@@ -325,7 +366,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   bubbleAct=opt?.act||null;bubbleBtn.textContent=bubbleAct?bubbleAct.label+' ›':'';
   // 字一个个蹦出来，嘴跟着动；后半句先占着位置，气泡大小不会跳
   k.said=chars;k.typed=reduced?chars.length:0;k.typeAt=t;bubbleShown.textContent=reduced?text:'';bubbleGhost.textContent=reduced?'':text;live.textContent=text;
-  k.bubbleW=bubble.offsetWidth;k.bubbleH=bubble.offsetHeight;k.talkPrio=prio;k.lastChat=t;k.typeEnd=t+(reduced?900:chars.length*28);
+  k.bubbleW=bubble.offsetWidth;k.bubbleH=bubble.offsetHeight;k.talkPrio=prio;k.lastChat=t;k.typeEnd=t+(reduced?900:chars.length*CHAR_MS);
   k.talkUntil=t+Math.max(ms||clamp(1000+chars.length*120,1900,5200),bubbleAct?6500:0);return true;
  }
  function hush(){if(k.perf)return;k.talkUntil=0;k.typeEnd=0;bubbleAct=null;}
@@ -414,7 +455,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  function pollIn(ms){host.clearTimeout(pollTimer);pollTimer=host.setTimeout(poll,ms);}
  function apply(s,fromFrame){
   if(!s||typeof s!=='object')return;
-  if(fromFrame&&typeof s.poll==='string'&&!pollDead)pollUrl=s.poll;
+  if(!stage&&fromFrame&&typeof s.poll==='string'&&!pollDead)pollUrl=s.poll;
   // 两个来源谁新听谁的：页面上的状态是渲染那一刻的，轮询到更新的以后就不再回头用它
   const ts=+s.ts||0;if(ts&&ts<lastTs)return;
   if(fromFrame&&k.stateFrom==='poll'&&!ts)return;
@@ -449,14 +490,14 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(!k.alive)return;
   const f=findFrame(),t=now();
   if(f){k.pageNoFrame=0;apply(read(f),true);}
-  else if(!demo&&doc.querySelector('.mcg')){
+  else if(!stage&&!demo&&doc.querySelector('.mcg')){
    // 插件页开着却没有宠物的 iframe：设置里把宠物关了
    k.pageNoFrame||=t;if(t-k.pageNoFrame>2500){retire();k.pageNoFrame=1e15;}
   }else k.pageNoFrame=0;
   // 离开插件页以后在主界面里闲逛，换页面时说一句
   const route=location.pathname+location.hash;
   if(route!==k.route){const firstRoute=!k.route;k.route=route;if(!firstRoute&&!doc.querySelector('.mcg')){const hit=ROUTES.find(([re])=>re.test(route));if(hit)later(()=>sayOnce('route'+hit[1],60000,hit[1],2800,1),600);}}
-  if(k.away&&t>k.awayUntil&&f)comeBack();
+  if(k.away&&t>k.awayUntil&&(stage||f))comeBack();
   findReel();if(!k.away)liveHeader(t);
   if(ticks++%5===0)surroundings();
   later(sync,400);
@@ -464,6 +505,14 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  // 自己去问进度：生成中 2.5 秒一次，平时半分钟一次，标签页在后台时不问
  function poll(){
   if(!k.alive)return;
+  if(stage){
+   if(doc.hidden||agentState?.pageVisible===false){pollIn(3000);return;}
+   if(stage.polling)return;
+   stage.polling=true;
+   Promise.resolve().then(stage.loadState).then(state=>{if(k.alive&&state)apply(state,false);})
+    .catch(()=>{}).finally(()=>{stage.polling=false;if(k.alive)pollIn(k.state.running?2500:30000);});
+   return;
+  }
   if(!pollUrl||doc.hidden||!host.fetch){pollIn(3000);return;}
   host.fetch(pollUrl,{credentials:'omit',cache:'no-store'}).then(r=>{
    if(r.status===410){pollUrl='';pollDead=true;retire();return null;}
@@ -478,41 +527,61 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
    const m=(host.getComputedStyle(el).backgroundColor||'').match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/);
    if(m&&(m[4]===undefined||+m[4]>.5)){light=(.2126*m[1]+.7152*m[2]+.0722*m[3])/255>.55;break;}
   }
+  if(agentState?.theme)light=agentState.theme==='light';
   flag('on-light',light);
   if(k.light!==null&&k.light!==light&&k.mode==='idle'){if(light){face('squeeze',1600);say('好亮！谁把灯打开了。',2200,1);}else{face('star',1600);say('关灯——放映开始。',2200,1);}}
   k.light=light;
   let ground=6;
+  const viewport=agentState?.viewport;
+  const dock=agentState?.dock?.bounds;
+  if(viewport){
+   ground=Math.max(ground,(viewport.safeArea?.bottom||0)+6,viewport.keyboardInset||0);
+   if(dock?.height&&dock.y>=0)ground=Math.max(ground,(viewport.height||host.innerHeight)-dock.y+4);
+   ground=clamp(ground,6,Math.max(6,host.innerHeight-SIZE-8));
+  }
   for(const nav of doc.querySelectorAll('.footer-nav-card,.v-bottom-navigation')){
    const r=nav.getBoundingClientRect();
    if(r.height>0&&r.height<140&&r.bottom>=host.innerHeight-40&&host.getComputedStyle(nav).visibility!=='hidden')ground=Math.max(ground,Math.round(host.innerHeight-r.top)+4);
   }
   if(ground!==GROUND){GROUND=ground;root.style.bottom=ground+'px';}
-  if(k.mode==='idle'&&k.target===null&&!k.drag&&!k.perched&&!k.act&&k.y===0&&maxX()>0&&k.x>=0){const p=+(k.x/maxX()).toFixed(3);if(Math.abs(p-prefs.pos)>.02){prefs.pos=p;savePrefs();}}
+  if(!parked&&k.mode==='idle'&&k.target===null&&!k.drag&&!k.perched&&!k.act&&k.y===0&&maxX()>0&&k.x>=0){const p=+(k.x/maxX()).toFixed(3);if(Math.abs(p-prefs.pos)>.02){prefs.pos=p;savePrefs();}}
  }
 
  // ---- 小菜单
  function drawMenu(){
-  const s=k.state,head=menuHead.lastElementChild,lv=level();
-  head.textContent=s.running?`正在拍 ${s.done||0}/${s.total||'?'}`+(s.library?` · ${s.library}`:''):s.noServer?'还没选媒体服务器':s.enabled===false?'插件未启用':s.failed?`上次有 ${s.failed} 条 NG`:'待命中'+(s.style?` · ${s.style}`:'');
-  menuHead.classList.toggle('run',!!s.running);menuHead.classList.toggle('bad',!s.running&&!!s.failed);
+  const lv=level();
   bond.children[0].textContent=TITLES[lv];bond.children[1].innerHTML='<u>'+'♥'.repeat(lv+1)+'</u>'+'♥'.repeat(4-lv);
   bond.children[2].textContent=`彩蛋 ${EGGS.filter(e=>mem.eggs[e]).length}/${EGGS.length}`;
   bond.title=`认识第 ${met+1} 天。摸摸它、喂它、一起拍完封面，好感都会涨`;
   const pb=menu.querySelector('[data-act=perch]'),can=k.perched||(!!perch()&&k.mode==='idle');
   pb.disabled=!can;pb.innerHTML=(k.perched?ICON_DOWN:ICON_UP)+`<span>${k.perched?'下来':'上看台'}</span>`;
   pb.title=k.perched?'从封面上跳下来':can?'跳到页头那排封面上坐着':'打开插件详情页、页头有那排封面时才上得去';
-  menu.querySelector('[data-act=quiet]').setAttribute('aria-checked',String(prefs.quiet));
-  menu.querySelector('[data-act=stay]').setAttribute('aria-checked',String(prefs.stay));
+  const toggleAttribute=nativeStage?'aria-pressed':'aria-checked';
+  menu.querySelector('[data-act=quiet]').setAttribute(toggleAttribute,String(prefs.quiet));
+  menu.querySelector('[data-act=stay]').setAttribute(toggleAttribute,String(prefs.stay));
   menu.querySelectorAll('[data-size]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.size===prefs.size)));
  }
+ function menuActionSetup(){
+  const wrapper=root.querySelector('.mcgk-menu');
+  const open=doc.createElement('button');open.type='button';open.dataset.act='assistant';open.textContent='打开智能助手';open.setAttribute('role','menuitem');
+  const dismiss=doc.createElement('button');dismiss.type='button';dismiss.dataset.act='dismiss';dismiss.textContent='关闭互动菜单';
+  wrapper.append(open,dismiss);
+ }
  function openMenu(){
+  if(parked)undock();
   if(k.menu||k.away||k.mode==='leave')return;if(k.mode==='sleep')wake();
+  stopAutoQuote();
   k.menu=true;k.target=null;k.act=null;k.sulkUntil=0;if(k.eyes==='back')face('open');drawMenu();
   // 坐在看台上时头顶放不下菜单，改成往下开
-  k.menuBelow=host.innerHeight-GROUND-k.y-SIZE<menu.offsetHeight+16;menu.classList.toggle('below',k.menuBelow);menu.classList.add('on');
+  const headroom=host.innerHeight-GROUND-k.y-SIZE;
+  menu.style.maxHeight='';
+  k.menuBelow=headroom<menu.offsetHeight+16 && GROUND+k.y>headroom;menu.classList.toggle('below',k.menuBelow);menu.classList.add('on');
+  if(stage){menu.style.maxHeight=Math.max(60,(k.menuBelow?GROUND+k.y:headroom)-16)+'px';menu.style.overflowY='auto';}
   root.style.setProperty('--mcgk-mh',menu.offsetHeight+'px');hush();touched();
+  if(stage){placeMenu();reportAnchor(true);}
  }
- function closeMenu(){if(!k.menu)return;k.menu=false;menu.classList.remove('on');k.nextAct=now()+4000;}
+ function closeMenu(){if(!k.menu)return;k.menu=false;menu.classList.remove('on');k.nextAct=now()+4000;if(stage)reportAnchor(true);}
+ function placeMenu(){const width=menu.offsetWidth;menu.style.left=(clamp(cx()-width/2,8,Math.max(8,host.innerWidth-width-8))-k.x).toFixed(1)+'px';}
  function setSize(key){
   if(!SIZES[key]||key===prefs.size)return;const center=k.x+SIZE/2;prefs.size=key;SIZE=SIZES[key];root.style.setProperty('--mcgk-s',SIZE+'px');
   k.x=clamp(center-SIZE/2,0,maxX());kick(key==='s'?1.6:-1.6);face('happy',1200);
@@ -521,6 +590,13 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  function onMenu(e){
   const b=e.target.closest?.('button');if(!b||b.disabled)return;e.stopPropagation();touched();
   const what=b.dataset.act;
+  if(what==='assistant'){closeMenu();stage?.open();return;}
+  if(what==='workshop'){
+   closeMenu();
+   stage.openWorkshop().then(opened=>{if(k.alive&&!opened)say('工坊暂时打不开，请从插件中心打开。',3200,2);});
+   return;
+  }
+  if(what==='dismiss'){closeMenu();return;}
   if(b.dataset.size)setSize(b.dataset.size);
   else if(what==='feed'){closeMenu();feed();return;}
   else if(what==='dance'){closeMenu();dance();return;}
@@ -572,7 +648,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  // ---- 台词：一段引文分几口气说，每口气配一个手势和一个表情，气泡不关
  // seg：{t 这一口说的话, face 表情, g 手势, by 署名, fx 这一口之后的特效, ms 覆盖停留时间}
  // tok 由 recite 统一发号：几口台词共用一个号，中途被打断时整段一起作废
- function stage(seg,tok){
+ function playScene(seg,tok){
   const chars=Array.from(seg.t||'');
   if(k.perfTok!==tok)return;
   if(seg.face)face(seg.face,1800);k.gesture={name:seg.g||'',until:now()+2200};
@@ -603,7 +679,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  const QUOTES=Object.keys(LINES);
  let bag=[];
  function nextQuote(){if(!bag.length){bag=QUOTES.slice();for(let i=bag.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[bag[i],bag[j]]=[bag[j],bag[i]];}}return bag.pop();}
- function recite(key){
+ function recite(key,auto=false){
   if(k.away||k.mode==='leave'||k.mode==='drag'||k.mode==='air')return false;
   // 已经在念：最多排一句，念完接上，不把嘴里的掐掉
   if(k.perf){if(k.quoteQueue.length<2)k.quoteQueue.push(key||'');return false;}
@@ -612,20 +688,30 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(name==='fly'&&k.perched)later(()=>{if(k.perched&&k.alive){hopDown();later(()=>leapUp(),1500);}},1500);
   const segs=line.segs.map(([t,face,g,o])=>({t,face,g,by:line.by,...(o||{})})),tok=++k.perfTok;
   // 分句由每帧接着开口（stepPerf）：上一口说到八成时下一口就上，气泡不关也不空
-  k.perf={key:name,by:line.by,at:now(),tok,pending:segs,due:now(),endAt:0};
-  k.lastQuote=now();foundPerf(name);
+  const startedAt=now();
+  k.perf={key:name,by:line.by,at:startedAt,tok,pending:segs,due:startedAt,endAt:0,auto};
+  k.nextAutoQuote=startedAt+rand(90000,150000);foundPerf(name);
   return true;
+ }
+ function tryAutoQuote(time){
+  if(!stage||time<k.nextAutoQuote||prefs.quiet||doc.hidden||agentState?.pageVisible===false||agentState?.panelOpen||agentState?.thinking)return;
+  if(k.away||parked||k.drag||k.menu||k.act||k.perf||k.perched||k.leaping||k.target!==null||k.quoteQueue.length||k.state.running||k.showUntil)return;
+  if((k.mode!=='idle'&&k.mode!=='sleep')||time<k.sulkUntil||time<k.talkUntil||time-k.lastChat<3000||time-k.downAt<3000)return;
+  recite(undefined,true);
  }
  // 每帧：上一口说到八成，下一口接着开口。最后一口说完再留两秒收尾
  function stepPerf(t){
   const p=k.perf;if(!p||k.perfTok!==p.tok)return;
   if(t<p.due)return;
   const seg=p.pending.shift();
-  if(seg){stage(seg,p.tok);
+  if(seg){playScene(seg,p.tok);
    // 这一口要念满：打完之后至少再看 520ms 加上每个字 70ms，且不短于 say 给的停留。
    // 余量只留一口气，下一口赶得上，读者也不会把上一句读完了还在等
-   const chars=Array.from(seg.t||'').length,read=t+Math.max(0,k.typeEnd-t)+520+chars*70;
-   p.due=Math.max(k.talkUntil,read)+120;return;}
+   const length=Array.from(seg.t||'').length;
+   const typing=reduced?0:(length-1)*CHAR_MS;
+   const originalDue=Math.max(k.talkUntil,k.typeEnd+520+length*70)+120;
+   const typedAt=k.typeAt+typing;
+   p.due=p.pending.length?typedAt+(originalDue-typedAt)/QUOTE_SWITCH_SPEED:originalDue;return;}
   // 最后一口说完，气泡多留一会儿
   // 最后一句的字还显示着就再多留一会儿：收尾时间跟着 talkUntil 走
   p.endAt||=t;
@@ -653,6 +739,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  }
  function foundPerf(name){if(!mem.eggs.cite){mem.eggs.cite=1;saveMem();love(2);}if(name==='name'&&!mem.eggs.name)found('name');if(name==='fly'&&!mem.eggs.fly)found('fly');}
  function haltPerf(){k.perfTok++;k.perf=null;k.gesture=null;flag('qt',false);bubbleQ.textContent='';}
+ function stopAutoQuote(){if(!k.perf?.auto)return;haltPerf();hush();}
 
  // ---- 彩蛋：喊 action、导演模式
  function showtime(){
@@ -671,8 +758,34 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  }
 
  // ---- 指针：摸、戳、拖、扔
+ function cancelDrag(){if(k.drag)onUp({pointerId:k.drag.id,type:'pointercancel'});}
+ function dockY(){return Math.max(0,host.innerHeight-GROUND-SIZE-(agentState?.viewport?.safeArea?.top||0)-14);}
+ function dock(side){
+  closeMenu();parked=side;k.mode='idle';k.target=null;k.act=null;k.perched=false;
+  k.spin=0;k.vx=0;k.vy=0;
+  stopAutoQuote();
+  k.dir=-side;k.x=side<0?-SIZE*.46:maxX()+SIZE*.46;k.y=dockY();k.tilt=0;k.squash=k.squashV=0;
+  root.dataset.dock=side<0?'left':'right';face('wink');mouth('cat',1200);
+  hush();bubble.classList.remove('on');
+ }
+ function undock(){
+  if(!parked)return;
+  const side=parked;parked=0;delete root.dataset.dock;
+  k.x=side<0?8:Math.max(0,maxX()-8);k.y=0;k.mode='idle';k.nextAct=now()+3500;
+  face('happy',1000);if(!reduced)act('peek',650);reportAnchor(true);
+ }
+ function onStageKey(event){
+  if(event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){event.preventDefault();openMenu();menu.querySelector('button:not(:disabled)')?.focus();return;}
+  const shift={ArrowLeft:[-15,0],ArrowRight:[15,0],ArrowUp:[0,15],ArrowDown:[0,-15]}[event.key];
+  if(!shift)return;
+  if(parked)undock();
+  event.preventDefault();event.stopPropagation();wake();k.mode='idle';k.target=null;k.act=null;k.perched=false;
+  k.x=clamp(k.x+shift[0],0,maxX());k.y=clamp(k.y+shift[1],0,Math.max(0,host.innerHeight-SIZE-GROUND));
+ }
  function onDown(e){
-  if(e.button!==0||e.target.closest?.('.mcgk-menu,.mcgk-bubble'))return;e.preventDefault();e.stopPropagation();wake();
+  const handle=e.target.closest?.('.k-hit');
+  if(e.button!==0||!handle||k.drag)return;e.preventDefault();e.stopPropagation();wake();
+  stopAutoQuote();
   const d=k.drag={id:e.pointerId,sx:e.clientX,sy:e.clientY,ox:k.x,oy:k.y,moved:false,held:false,lx:e.clientX,ly:e.clientY,lt:now(),vx:0,vy:0,start:now(),sgn:0};
   // 按住不动：打开小菜单（触屏没有右键）
   d.press=host.setTimeout(()=>{if(k.alive&&k.drag===d&&!d.moved){d.held=true;openMenu();}},600);
@@ -685,8 +798,8 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(d&&d.id===e.pointerId){
    if(d.held)return;
    const dt=Math.max(1,t-d.lt);d.vx=d.vx*.6+(p.x-d.lx)/dt*1000*.4;d.vy=d.vy*.6+(p.y-d.ly)/dt*1000*.4;d.lx=p.x;d.ly=p.y;d.lt=t;
-   if(!d.moved&&Math.abs(p.x-d.sx)+Math.abs(p.y-d.sy)>6){d.moved=true;host.clearTimeout(d.press);closeMenu();k.mode='drag';k.target=null;k.act=null;k.perched=false;k.sulkUntil=0;face('wow',500);say(pick(['哇——放我下来！','飞起来了！','慢点慢点！']),1600);}
-   if(d.moved){k.x=clamp(d.ox+p.x-d.sx,-SIZE*.4,maxX()+SIZE*.4);k.y=clamp(d.oy-(p.y-d.sy),0,host.innerHeight-SIZE-GROUND);
+   if(!d.moved&&Math.abs(p.x-d.sx)+Math.abs(p.y-d.sy)>6){d.moved=true;host.clearTimeout(d.press);if(parked)undock();closeMenu();k.mode='drag';k.target=null;k.act=null;k.perched=false;k.sulkUntil=0;face('wow',500);say(pick(['哇——放我下来！','飞起来了！','慢点慢点！']),1600);}
+   if(d.moved){k.x=clamp(d.ox+p.x-d.sx,-SIZE*.4,maxX()+SIZE*.4);k.y=clamp(d.oy-(p.y-d.sy),0,Math.max(0,host.innerHeight-SIZE-GROUND));
     // 拎着它左右猛摇
     const sgn=Math.sign(d.vx);
     if(Math.abs(d.vx)>750&&sgn!==d.sgn){d.sgn=sgn;k.shakes=k.shakes.filter(x=>t-x<1600);k.shakes.push(t);
@@ -697,7 +810,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   const over=!!e.target?.closest?.('.mcgk');
   if(over&&!k.hover&&k.mode==='idle'&&!k.act&&!k.menu&&t>k.sulkUntil&&once('hover',9000)){act('wiggle',440);k.shyUntil=t+1300;}
   k.hover=over;
-  if(!prev||k.mode!=='idle'||k.menu)return;
+  if(parked||!prev||k.mode!=='idle'||k.menu)return;
   const mx=cx(),my=midY(),dist=Math.hypot(p.x-mx,p.y-my);
   // 在身上来回移动就是在擦黑板
   if(e.buttons===0&&over){
@@ -731,14 +844,18 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(!reduced&&!prefs.stay&&Math.abs(p.x-prev.x)>35&&p.y>host.innerHeight-170&&once('chase',9000)){hopTo(p.x);say(pick(['等等我！','追～','别跑！']),1300,1);}
  }
  function onUp(e){
-  const d=k.drag;if(!d||d.id!==e.pointerId)return;k.drag=null;host.clearTimeout(d.press);root.classList.remove('drag');root.releasePointerCapture?.(e.pointerId);touched();
+  const d=k.drag;if(!d||d.id!==e.pointerId)return;k.drag=null;host.clearTimeout(d.press);root.classList.remove('drag');
+  if(root.hasPointerCapture?.(e.pointerId))root.releasePointerCapture(e.pointerId);
+  if(e.type!=='pointerup'){if(k.mode==='drag'){k.mode='air';k.vx=k.vy=0;}return;}
+  touched();
   if(d.held)return;
   if(d.moved){
-   // 拖到窗口边上松手：它就从那边走掉
-   if(e.clientX<6||e.clientX>host.innerWidth-6){k.mode='idle';k.y=0;leave(e.clientX<6?-1:1);return;}
-   k.mode='air';k.noPerch=false;k.fromDrag=true;k.leaping=false;k.vx=clamp(d.vx,-1600,1600);k.vy=clamp(-d.vy,-1200,1600);if(now()-d.lt>90){k.vx=0;k.vy=0;}
+   const side=e.clientX<Math.min(40,SIZE*.46)||k.x<0?-1:e.clientX>host.innerWidth-Math.min(40,SIZE*.46)||k.x>maxX()?1:0;
+   if(stage&&side){dock(side);return;}
+   k.mode='air';k.noPerch=false;k.fromDrag=true;k.leaping=false;k.vx=clamp(d.vx,-1600,1600);k.vy=clamp(-d.vy,-1200,1600);if(reduced||now()-d.lt>90){k.vx=0;k.vy=0;}
    const t=now();k.throws=k.throws.filter(x=>t-x<20000);if(Math.hypot(k.vx,k.vy)>500)k.throws.push(t);
-  }else if(k.menu)closeMenu();
+  }else if(parked)undock();
+  else if(k.menu)closeMenu();
   else poke(e);
  }
  // 点在哪儿：拍板、眼睛、脸蛋、脚，还是身上
@@ -756,7 +873,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(z==='foot'&&k.mode==='idle'&&!reduced){k.act=null;k.target=null;k.mode='air';k.vx=0;k.vy=340;face('happy',900);say(pick(['痒！','别挠脚心！']),1200);return;}
   clap();kick(1.2);say(pick(k.director?DIRECTOR:POKE),1500);
  }
- function onDbl(e){if(!e.target?.closest?.('.mcgk')||e.target.closest('.mcgk-menu,.mcgk-bubble'))return;e.preventDefault();if(k.mode==='idle'&&!k.menu&&!reduced&&now()>k.sulkUntil){k.act=null;k.target=null;k.mode='spin';k.spin=0;k.vx=0;k.vy=520;k.y+=1;face('happy',1200);touched();}}
+ function onDbl(e){if(!e.target?.closest?.('.mcgk')||e.target.closest('.mcgk-menu,.mcgk-bubble,.mcgk-chat'))return;e.preventDefault();if(k.mode==='idle'&&!k.menu&&!reduced&&now()>k.sulkUntil){k.act=null;k.target=null;k.mode='spin';k.spin=0;k.vx=0;k.vy=520;k.y+=1;face('happy',1200);touched();}}
  function onContext(e){if(!e.target?.closest?.('.mcgk'))return;e.preventDefault();if(k.mode==='idle'||k.mode==='sleep')openMenu();}
  function touched(){k.lastTouch=now();k.lastBeg=now();}
  function wake(loud){if(k.mode==='sleep'){k.mode='idle';face('wow',700);kick(1.4);emit('dust',cx()+SIZE*.08,midY()+SIZE*.1,{vy:-20,life:320,size:9});if(loud)say('唔……我没睡！在记场次呢。',2200);k.nextAct=now()+6000;}k.lastInput=now();}
@@ -766,6 +883,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   face('sleepy',2100);mouth('yawn',1500);say('哈——欠……',1500,0);act('yawn',1900,{end:sleep});
  }
  function leave(side){
+  if(stage){dock(side);return;}
   closeMenu();if(k.perched){hopDown(()=>leave(side));return;}
   k.act=null;k.mode='leave';k.target=null;k.dir=side;k.x=clamp(k.x,0,maxX());face('happy',1200);say('那我先回片场了，想我就打开插件页找我。',2600,3);
  }
@@ -846,7 +964,8 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  function onCopy(){sayOnce('copy',30000,'抄作业被我看到了～',2000,1);}
  let hiddenAt=0;
  function onVisible(){
-  if(doc.hidden){hiddenAt=now();return;}
+  if(doc.hidden){hiddenAt=now();onStagePageHide();return;}
+  if(stage)restoreAnchor();
   poll();
   if(hiddenAt&&now()-hiddenAt>30000&&!k.away){wake();face('love',2000);kick(-1.2);if(k.mouse)hopTo(k.mouse.x);if(k.mode==='idle'&&!k.act)act('wave',1400);say(pick(['你终于回来啦！我等了好久。','去哪儿了？我一个人记了好多场次。']),2800,2);}hiddenAt=0;
  }
@@ -877,7 +996,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   if(cell&&!k.state.running&&sayOnce('cell'+cell.dataset.lib,90000,pick([`《${cell.dataset.lib}》现在的封面。点一下可以给它换风格。`,`这格是《${cell.dataset.lib}》。`]),2800,1))look(cell,2800);
  }
  function onNet(e){if(k.away)return;wake();if(e.type==='offline'){face('sad',2600);say('好像断网了……我去踩踩网线。',3000,2);}else{face('happy',1600);say('网回来了！',2000,2);}}
- function onResize(){k.x=clamp(k.x,0,maxX());closeMenu();}
+ function onResize(){if(!parked)k.x=clamp(k.x,0,maxX());if(!stage)closeMenu();}
 
  // ---- 闲下来自己找事做
  function think(t){
@@ -914,7 +1033,6 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   else if(r<.76)act('tap',1300);
   else if(r<.83){act('stretch',1500);say('嗯——（伸个懒腰）',1500,0);}
   else if(r<.86){act('hum',2600,{beat:-1});say('（哼着片头曲）',2200,0);}
-  else if(!prefs.quiet&&t-k.lastQuote>9e5&&!k.state.running&&r>=.86&&r<.94){recite();}
   else say(pick(k.director?DIRECTOR:IDLE),2800,0);
  }
 
@@ -922,6 +1040,19 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  let last=now();
  function tick(t){
   if(!k.alive)return;
+  if(stage&&stageHidden()){
+   last=t;k.slow=host.setTimeout(()=>{k.raf=host.requestAnimationFrame(tick);},200);return;
+  }
+  if(parked&&!k.drag){
+   const sway=reduced?0:Math.sin(t/630)*2.5;
+   k.x=parked<0?-SIZE*.46:maxX()+SIZE*.46;k.y=dockY();
+   root.style.transform=`translate(${(k.x-parked*sway).toFixed(1)}px,${(-k.y).toFixed(1)}px)`;
+   root.__place='';put(P.sprite,'transform',`rotate(${parked*(8+sway)} 50 58) scale(${k.dir} 1) translate(${k.dir<0?-100:0} 0)`);
+   put(P.eyes,'transform','');put(P.face,'transform',`translate(${parked*2} 0)`);
+   put(P.stick,'transform',`rotate(${-10-sway} 20 29)`);
+   put(root,'data-eyes',reduced||Math.sin(t/730)>.3?'wink':'open');put(root,'data-mouth','cat');
+   reportAnchor();last=t;k.slow=host.setTimeout(()=>{k.raf=host.requestAnimationFrame(tick);},75);return;
+  }
   const dt=Math.min(.04,(t-last)/1000||.016);last=t;
   // 站在看台上：看台会跟着弹窗滚动，每一帧都跟过去；看台没了（关了弹窗、滚出去了）就掉下来
   if(k.perched&&(k.mode==='air'||k.mode==='spin'||k.mode==='drag'||k.mode==='leave'))k.perched=false;
@@ -931,6 +1062,7 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
    else{k.perchLost=k.perchLost||t;if(t-k.perchLost>450){if(k.mode==='sleep')k.mode='idle';k.y=k.base;drop();}}
   }
   const base=k.perched?k.base:0;
+  tryAutoQuote(t);
   if(k.mode==='idle'&&!k.drag&&!k.menu&&!k.act&&k.target===null&&!k.perf&&t>k.nextAct&&t>k.talkUntil&&t>k.sulkUntil)think(t);
   if(k.mode==='sleep'&&t>k.sleepTalk){k.sleepTalk=t+rand(20000,42000);say(pick(SLEEP_TALK),2600,0);}
   // 光标停在它旁边不动：蹭过去
@@ -1038,21 +1170,20 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
   else if(c<300){stick=-34*(1-(c-240)/60);}
   else if(c<480){spark=true;if(!k.clapSpark){k.clapSpark=true;kick(1.3);}}
   if(c>=480)k.clapSpark=false;
+  stepPerf(t);
   const shown=t<k.talkUntil,talking=shown&&t<k.typeEnd+240;
   if(c>=300){
    if(stickPose!==null)stick=stickPose;
    else if(talking&&!reduced&&k.eyes!=='back')stick=-3-7*Math.abs(Math.sin(t*.0165));
    else if(k.mode==='sleep')stick=-9;
   }
-  // 台词：一口接一口
-  stepPerf(t);
   // 气泡里的字
-  if(shown&&k.typed<k.said.length){const n=Math.min(k.said.length,Math.floor((t-k.typeAt)/28)+1);if(n!==k.typed){k.typed=n;bubbleShown.textContent=k.said.slice(0,n).join('');bubbleGhost.textContent=k.said.slice(n).join('');}}
+  if(shown&&k.typed<k.said.length){const n=Math.min(k.said.length,Math.max(1,Math.floor((t-k.typeAt)/CHAR_MS)+1));if(n!==k.typed){k.typed=n;bubbleShown.textContent=k.said.slice(0,n).join('');bubbleGhost.textContent=k.said.slice(n).join('');}}
   // 台词没念完，气泡不关：最后一句说完留着收尾，等 endPerf 收号
   if(!k.perf&&!shown&&bubble.classList.contains('on')){bubble.classList.remove('on');bubbleAct=null;flag('qt',false);bubbleQ.textContent='';}
   // 眼睛：眨眼、看光标或看你正在操作的东西
   if(k.eyesUntil&&t>k.eyesUntil){k.eyesUntil=0;k.eyes=k.mode==='sleep'?'sleep':'open';}
-  let blink=1;if(k.eyes==='open'){if(t>k.blinkAt+150)k.blinkAt=t+rand(2200,5600);if(t>k.blinkAt)blink=1-Math.sin((t-k.blinkAt)/150*Math.PI)*.9;}
+  let blink=1;if(!reduced&&k.eyes==='open'){if(t>k.blinkAt+150)k.blinkAt=t+rand(2200,5600);if(t>k.blinkAt)blink=1-Math.sin((t-k.blinkAt)/150*Math.PI)*.9;}
   let gx=0,gy=0,target=null;
   if(k.lookAt){if(k.lookAt.until&&t>k.lookAt.until)k.lookAt=null;else if(k.lookAt.getBoundingClientRect){if(!k.lookAt.isConnected)k.lookAt=null;else{const r=k.lookAt.getBoundingClientRect();target={x:r.left+r.width/2,y:r.top+r.height/2};}}else target=k.lookAt;}
   if(!target&&k.mouse&&t-k.lastInput<8000)target=k.mouse;
@@ -1095,21 +1226,68 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
     else{const left=fit(k.bubbleW);bubble.style.left=(left-k.x).toFixed(1)+'px';bubble.style.setProperty('--tail',clamp(center-left,14,k.bubbleW-14).toFixed(1)+'px');}
     bflag('side',where==='sr'||where==='sl');bflag('sl',where==='sl');bflag('below',where==='below'||(cramped&&k.menu&&!k.menuBelow));bflag('lift',lifted);
    }
-   if(k.menu)menu.style.left=(fit(200)-k.x).toFixed(1)+'px';
+   if(k.menu)placeMenu();
   }
   if(parts.length)stepFx(dt);
+  if(stage)reportAnchor();
   // 睡着了、下班了就不用每一帧都算
   if(k.away)k.slow=host.setTimeout(()=>{k.raf=host.requestAnimationFrame(tick);},800);
   else if(k.mode==='sleep'&&!k.drag&&!parts.length)k.slow=host.setTimeout(()=>{k.raf=host.requestAnimationFrame(tick);},48);
   else k.raf=host.requestAnimationFrame(tick);
  }
 
- const listeners=[[doc,'pointermove',onMove,{passive:true}],[doc,'pointerup',onUp,true],[doc,'pointercancel',onUp,true],[doc,'pointerdown',onOutside,true],[doc,'dblclick',onDbl,false],
+ function stageHidden(){return doc.hidden||agentState?.panelOpen||agentState?.pageVisible===false;}
+ function reportAnchor(force=false){
+  const stamp=now();if(!force&&stamp-anchorAt<65)return;anchorAt=stamp;
+  let rect=null;
+  if(!k.away&&!stageHidden()){
+   const targets=k.menu?[menu]:parked?[dockHit,chat]:[...dragHandles,chat];
+   if(!k.menu&&!parked&&bubbleAct&&bubble.classList.contains('on'))targets.push(bubbleBtn);
+   const boxes=targets.map(target=>target.getBoundingClientRect()).filter(box=>box.width>0&&box.height>0&&box.right>0&&box.bottom>0&&box.left<host.innerWidth&&box.top<host.innerHeight);
+   if(boxes.length){
+    const left=Math.max(0,Math.floor(Math.min(...boxes.map(box=>box.left))));
+    const top=Math.max(0,Math.floor(Math.min(...boxes.map(box=>box.top))));
+    const right=Math.min(host.innerWidth,Math.ceil(Math.max(...boxes.map(box=>box.right))));
+    const bottom=Math.min(host.innerHeight,Math.ceil(Math.max(...boxes.map(box=>box.bottom))));
+    rect={x:left,y:top,width:right-left,height:bottom-top};
+   }
+  }
+  const signature=JSON.stringify(rect);
+  if(force||lastAnchor!==signature){lastAnchor=signature;stage.anchor(rect);}
+ }
+ let anchorRestoreTimer=0;
+ function restoreAnchor(){
+  host.clearTimeout(anchorRestoreTimer);
+  reportAnchor(true);
+  if(!nativeStage||stageHidden())return;
+  anchorRestoreTimer=host.setTimeout(()=>{if(k.alive&&!stageHidden())reportAnchor(true);},300);
+ }
+ k.setAgentState=state=>{
+  const previous=agentState;agentState=state;
+  reduced=reducedPreference.matches||state.reducedMotion===true||state.motionAllowed===false;
+  if(state.panelOpen||state.pageVisible===false||state.thinking)stopAutoQuote();
+  if(state.panelOpen||state.pageVisible===false){
+   cancelDrag();
+   closeMenu();root.style.visibility='hidden';fx.style.visibility='hidden';dim.style.visibility='hidden';
+  }else{
+   root.style.visibility='';fx.style.visibility='';dim.style.visibility='';
+   if((previous?.panelOpen||previous?.pageVisible===false)&&!k.away)wake();
+   if(previous?.pageVisible===false)poll();
+  }
+  if(state.thinking!==previous?.thinking&&state.thinking&&!k.drag&&!k.menu){wake();face('sleepy',1600);}
+  surroundings();
+  if(previous?.panelOpen!==state.panelOpen||previous?.pageVisible!==state.pageVisible)restoreAnchor();
+  else reportAnchor();
+ };
+ const listeners=[[doc,'pointermove',onMove,{passive:true}],[doc,'pointerup',onUp,true],[doc,'pointercancel',onUp,true],[root,'lostpointercapture',onUp,false],[doc,'pointerdown',onOutside,true],[doc,'dblclick',onDbl,false],
   [doc,'contextmenu',onContext,false],[doc,'mouseover',onOver,{passive:true}],[doc,'click',onClick,{capture:true,passive:true}],[doc,'change',onChange,{capture:true,passive:true}],
   [doc,'input',onInput,{capture:true,passive:true}],[doc,'focusin',onFocus,{passive:true}],[doc,'wheel',onScroll,{capture:true,passive:true}],[doc,'copy',onCopy,{passive:true}],[doc,'visibilitychange',onVisible,false],
-  [doc,'keydown',onKey,{passive:true}],[doc,'keyup',onKeyUp,{passive:true}],[host,'resize',onResize,{passive:true}],[host,'online',onNet,false],[host,'offline',onNet,false]];
+  [doc,'keydown',onKey,{passive:true}],[doc,'keyup',onKeyUp,{passive:true}],[host,'resize',onResize,{passive:true}],[host,'blur',cancelDrag,false],[host,'pagehide',onStagePageHide,false],[host,'pageshow',onStagePageShow,false],[host,'online',onNet,false],[host,'offline',onNet,false]];
+ function onStagePageHide(){cancelDrag();closeMenu();stopAutoQuote();if(stage){host.clearTimeout(anchorRestoreTimer);stage.anchor(null);lastAnchor='';}}
+ function onStagePageShow(){if(stage)restoreAnchor();}
  k.attach=f=>{if(f)k.frame=f;k.pageNoFrame=0;pollDead=false;pollFail=0;apply(read(k.frame),true);if(k.away&&f?.closest?.('.mcg'))comeBack();};
  k.destroy=()=>{if(!k.alive)return;k.alive=false;host.cancelAnimationFrame(k.raf);host.clearTimeout(k.slow);host.clearTimeout(pollTimer);for(const id of timers)host.clearTimeout(id);timers.clear();host.clearTimeout(typing);host.clearTimeout(k.drag?.press);
+  if(stage){host.clearTimeout(anchorRestoreTimer);cancelDrag();stage.anchor(null);}
   for(const f of doc.querySelectorAll('.mcg-frame[data-ok]'))f.removeAttribute('data-ok');
   root.remove();fx.remove();dim.remove();style.remove();
   root.removeEventListener('pointerdown',onDown);for(const [target,type,fn,opt] of listeners)target.removeEventListener(type,fn,opt);};
@@ -1125,12 +1303,14 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  let seen=false;try{seen=host.sessionStorage.getItem('mcgk-hi')==='1';host.sessionStorage.setItem('mcgk-hi','1');}catch{}
  if(!seen){
   // 第一次见面：从左边走进来，拍一下板，挥挥手打招呼
-  if(!reduced){const tx=k.x;k.x=-SIZE;k.mode='enter';walk(tx,()=>{if(!k.act)act('wave',1400);});}
+  if(!reduced&&!nativeStage){const tx=k.x;k.x=-SIZE;k.mode='enter';walk(tx,()=>{if(!k.act)act('wave',1400);});}
   later(()=>{clap();later(()=>say(GREET,3200,3),330);},700);
   if(dayLine&&mem.note!==dayKey)later(()=>{if(say(dayLine,5200,3)){mem.note=dayKey;saveMem();if(dayAcc==='party')confetti(14);}},5200);
  }
  if(!prefs.hinted)later(()=>{if(say('右键点我有个小菜单：能喂我爆米花，也能让我安静点。',4800,3)){prefs.hinted=1;savePrefs();}},seen?5000:11500);
- findReel();surroundings();k.raf=host.requestAnimationFrame(tick);sync();later(poll,1500);
+ if(nativeStage)root.style.transform=`translate(${k.x}px,0px)`;
+ findReel();surroundings();if(stage)restoreAnchor();k.raf=host.requestAnimationFrame(tick);sync();later(poll,1500);
+ return k;
 }
-(function(){let outer;try{if(window.parent!==window&&window.parent.document)outer=window.parent;}catch{}if(!outer){mcgKada(true);return;}const s=outer.document.createElement('script');s.textContent='('+mcgKada.toString()+')(false);';outer.document.head.appendChild(s);s.remove();})();
+if(window.parent===window)mcgKada(true);
 </script></body></html>

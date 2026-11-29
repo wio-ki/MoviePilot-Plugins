@@ -97,14 +97,5 @@ onBeforeUnmount(() => {
       <VProgressLinear v-if="loading || running" :indeterminate="!state?.task?.total" :model-value="state?.task?.total ? Math.round((state.task.done * 100) / state.task.total) : 0" color="#2FA97C" height="3" rounded class="mt-1" />
     </div>
 
-    <iframe
-      v-if="!host.isAppRuntime.value && state?.pet"
-      class="mcg-pet-frame"
-      :src="host.normalizePluginUrl(state.pet.url)"
-      title="咔嗒"
-      tabindex="-1"
-      aria-hidden="true"
-      :data-state="JSON.stringify(state.pet.state)"
-    />
   </div>
 </template>
