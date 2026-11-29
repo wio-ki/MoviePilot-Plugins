@@ -1281,6 +1281,7 @@ def default_form_model() -> Dict[str, Any]:
         "cron": "",
         "rotate_style": False,
         "pet_enabled": True,
+        "show_sidebar_nav": False,
         "delay": 60,
         "selected_servers": [],
         "include_libraries": [],

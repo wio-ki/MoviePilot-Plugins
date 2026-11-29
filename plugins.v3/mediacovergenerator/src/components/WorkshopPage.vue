@@ -1,0 +1,1155 @@
+<script setup>
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import '../styles/workshop.css'
+import { extractEnvelopeMessage, unwrapEnvelope, usePluginHost } from '../utils/host'
+import StyleGallery from './StyleGallery.vue'
+
+const props = defineProps({
+  api: { type: Object, default: null },
+  hostSdk: { type: Object, default: null },
+  nativeHost: { type: Object, default: null },
+  pluginId: { type: String, default: '' },
+  sourcePluginId: { type: String, default: '' },
+  showSwitch: { type: Boolean, default: true },
+  showClose: { type: Boolean, default: true },
+  appFullscreen: { type: Boolean, default: false },
+})
+
+const emit = defineEmits(['close', 'switch', 'action', 'layout', 'minimize'])
+
+const host = usePluginHost(props)
+
+const TABS = [
+  { key: 'style', label: '风格', icon: 'mdi-palette-swatch-outline' },
+  { key: 'libraries', label: '媒体库', icon: 'mdi-folder-multiple-image' },
+  { key: 'history', label: '历史', icon: 'mdi-history' },
+  { key: 'maintain', label: '维护', icon: 'mdi-wrench-outline' },
+]
+
+const loading = ref(true)
+const busyAction = ref('')
+const errorText = ref('')
+const inlineFeedback = ref(null)
+const activeTab = ref('style')
+const state = ref(null)
+
+// Lightbox 大图预览状态
+const lightboxItem = ref(null)
+const savingMedia = ref(false)
+const sharingMedia = ref(false)
+
+// 宿主缺少 confirm 时的内置弹窗兜底
+const fallbackConfirm = ref({
+  open: false,
+  title: '',
+  content: '',
+  confirmText: '确认',
+  cancelText: '取消',
+  destructive: false,
+  resolve: null,
+})
+
+let pollTimer = null
+let feedbackTimer = null
+let wasRunning = false
+
+const task = computed(() => state.value?.task || { running: false, done: 0, total: 0, current: '', library: '' })
+const running = computed(() => Boolean(task.value.running))
+const styles = computed(() => state.value?.styles || [])
+const libraries = computed(() => state.value?.libraries || [])
+const historyItems = computed(() => state.value?.history || [])
+const checks = computed(() => state.value?.checks || [])
+const warnings = computed(() => state.value?.warnings || [])
+const localPreview = computed(() => state.value?.local_preview || null)
+
+const selectedTarget = computed(() => {
+  const key = state.value?.style_target || ''
+  if (!key) return null
+  return libraries.value.find(item => item.key === key) || null
+})
+
+const activeVariant = computed(() => {
+  if (selectedTarget.value?.own_style) return selectedTarget.value.own_variant || 'animated'
+  return state.value?.style_variant || 'animated'
+})
+
+const activeStyleIndex = computed(() => {
+  if (selectedTarget.value?.own_style) return Number(selectedTarget.value.own_index || 1)
+  return Number(state.value?.style_index || 1)
+})
+
+const previewSourceLibrary = computed(() => {
+  return selectedTarget.value || libraries.value.find(item => item.active) || null
+})
+
+const progressPercent = computed(() => {
+  const total = Math.max(1, Number(task.value.total || 1))
+  const done = Math.min(total, Number(task.value.done || 0))
+  return task.value.total ? Math.max(3, Math.round((done * 100) / total)) : 8
+})
+
+const statusHeading = computed(() => {
+  if (running.value) {
+    return task.value.total
+      ? `正在生成 ${Math.min(task.value.total, task.value.done || 0)}/${task.value.total}`
+      : '正在生成'
+  }
+  if (!state.value?.enabled) return '未启用'
+  return '空闲'
+})
+
+const ownStyleCount = computed(() => libraries.value.filter(item => item.own_style).length)
+
+const slateFields = computed(() => {
+  if (!state.value) return []
+  const libsValue = libraries.value.length
+    ? `${state.value.library_active} / ${libraries.value.length}` + (ownStyleCount.value ? ` · ${ownStyleCount.value} 个独享` : '')
+    : '—'
+  const rotateValue = state.value.rotate_style
+    ? (state.value.cron ? '每次定时更新换下一款' : '已开启，未设 Cron')
+    : '未开启'
+  return [
+    { label: '默认风格', value: formatStyleLabel(state.value.style_index, state.value.style_variant) },
+    { label: '媒体库', value: libsValue },
+    { label: '上次运行', value: state.value.last_run_text || '尚未运行' },
+    { label: '定时轮换', value: rotateValue },
+  ]
+})
+
+const statusNote = computed(() => {
+  if (!state.value) return ''
+  if (running.value) {
+    const lib = task.value.library || ''
+    return (lib ? `正在处理：${lib}` : '正在准备素材…') + '（可以关闭窗口或最小化，后台继续运行）'
+  }
+  if (state.value.last_result) return state.value.last_result
+  if (state.value.enabled && libraries.value.length && !warnings.value.length && !state.value.last_run_text) {
+    return '设置已生效。点击「生成全部封面」开始第一次生成，之后会自动更新。'
+  }
+  return ''
+})
+
+const tabCounts = computed(() => ({
+  libraries: libraries.value.length,
+  history: state.value?.history_total || 0,
+}))
+
+function formatStyleLabel(index, variant) {
+  const entry = styles.value.find(item => item.index === Number(index))
+  const name = entry ? entry.name : `风格 ${index}`
+  return `${String(index || 1).padStart(2, '0')} ${name} · ${variant === 'animated' ? '动态' : '静态'}`
+}
+
+function showMessage(level, text) {
+  if (!text) return
+  if (!host.notify(level, text)) {
+    inlineFeedback.value = { level, text }
+    if (feedbackTimer) window.clearTimeout(feedbackTimer)
+    feedbackTimer = window.setTimeout(() => {
+      inlineFeedback.value = null
+    }, 4000)
+  }
+}
+
+async function askConfirm({ title, content, confirmText = '确认', cancelText = '取消', type = 'warn' }) {
+  const hostResult = await host.requestHostConfirm({ title, content, confirmText, cancelText, type })
+  if (hostResult !== null) return hostResult
+  return new Promise(resolve => {
+    fallbackConfirm.value = {
+      open: true,
+      title,
+      content,
+      confirmText,
+      cancelText,
+      destructive: type === 'warn' || type === 'error',
+      resolve,
+    }
+  })
+}
+
+function resolveFallbackConfirm(answer) {
+  const fn = fallbackConfirm.value.resolve
+  fallbackConfirm.value.open = false
+  fallbackConfirm.value.resolve = null
+  if (typeof fn === 'function') fn(Boolean(answer))
+}
+
+async function loadState({ silent = false } = {}) {
+  if (!silent) loading.value = true
+  errorText.value = ''
+  try {
+    const raw = await host.apiGet('state')
+    const data = unwrapEnvelope(raw)
+    if (data && typeof data === 'object') {
+      state.value = data
+      if (data.task?.running) {
+        startPolling()
+      } else {
+        stopPolling()
+      }
+      wasRunning = Boolean(data.task?.running)
+      host.updateCapsule(data)
+      host.syncNativeWidget(data)
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return
+    errorText.value = error?.message || '无法加载动态封面工坊状态'
+  } finally {
+    loading.value = false
+  }
+}
+
+async function pollTaskState() {
+  try {
+    const raw = await host.apiGet('task_state')
+    const data = unwrapEnvelope(raw)
+    if (!data || !state.value) return
+    state.value = {
+      ...state.value,
+      last_run_text: data.last_run_text || state.value.last_run_text,
+      last_result: data.last_result || state.value.last_result,
+      task: {
+        running: Boolean(data.running),
+        done: Number(data.done || 0),
+        total: Number(data.total || 0),
+        current: data.current || '',
+        library: data.library || '',
+      },
+      libraries: (state.value.libraries || []).map(lib => ({
+        ...lib,
+        status: data.library_status?.[lib.key] ?? lib.status,
+      })),
+    }
+    host.updateCapsule(state.value)
+    if (wasRunning && !data.running) {
+      wasRunning = false
+      stopPolling()
+      host.haptic('success')
+      await loadState({ silent: true })
+    } else if (!data.running) {
+      stopPolling()
+    }
+  } catch {
+    // 轮询偶发超时不中断界面
+  }
+}
+
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = window.setInterval(pollTaskState, 2200)
+}
+
+function stopPolling() {
+  if (!pollTimer) return
+  window.clearInterval(pollTimer)
+  pollTimer = null
+}
+
+async function runPost(actionKey, pathWithQuery, { silentSuccess = false, hapticStyle = 'light' } = {}) {
+  if (busyAction.value) return false
+  busyAction.value = actionKey
+  errorText.value = ''
+  try {
+    const raw = await host.apiPost(pathWithQuery)
+    unwrapEnvelope(raw)
+    const msg = extractEnvelopeMessage(raw)
+    host.haptic(hapticStyle)
+    if (!silentSuccess && msg) showMessage('success', msg)
+    emit('action')
+    await loadState({ silent: true })
+    return true
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return false
+    host.haptic('error')
+    const msg = error?.message || '操作失败，请重试'
+    showMessage('error', msg)
+    errorText.value = msg
+    return false
+  } finally {
+    busyAction.value = ''
+  }
+}
+
+async function handleGenerateAll() {
+  await runPost('generate', `generate_now?tab=${activeTab.value}`, { hapticStyle: 'medium' })
+}
+
+async function handleStopTask() {
+  await runPost('stop', `stop_task?tab=${activeTab.value}`, { hapticStyle: 'warning' })
+}
+
+async function handleRefresh() {
+  host.haptic('light')
+  await loadState({ silent: false })
+}
+
+async function handleSelectTarget(encodedKey = '') {
+  const query = encodedKey ? `library=${encodedKey}&tab=style` : 'tab=style'
+  activeTab.value = 'style'
+  await runPost(`target:${encodedKey}`, `style_target?${query}`, { silentSuccess: true })
+}
+
+async function handleSetVariant(variant) {
+  const targetQuery = selectedTarget.value ? `&library=${selectedTarget.value.encoded_key}` : ''
+  await runPost(`variant:${variant}`, `set_style_variant?variant=${variant}&tab=style${targetQuery}`, { silentSuccess: true })
+}
+
+async function handleSelectStyle(index) {
+  const targetQuery = selectedTarget.value ? `&library=${selectedTarget.value.encoded_key}` : ''
+  await runPost(`style:${index}`, `select_style?index=${index}&tab=style${targetQuery}`, { silentSuccess: false })
+}
+
+async function handleClearLibraryStyle(library) {
+  await runPost(`clear:${library.key}`, `clear_library_style?library=${library.encoded_key}&tab=${activeTab.value}`)
+}
+
+async function handleGenerateLibrary(library, mode = 'update') {
+  const suffix = mode && mode !== 'update' ? `&mode=${mode}` : ''
+  await runPost(`gen:${library.key}:${mode}`, `generate_now?library=${library.encoded_key}&tab=${activeTab.value}${suffix}`, { hapticStyle: 'medium' })
+}
+
+async function handleGeneratePreview() {
+  const source = previewSourceLibrary.value
+  if (!source) return
+  await runPost('preview', `generate_preview?library=${source.encoded_key}&tab=style`, { hapticStyle: 'medium' })
+}
+
+async function handleClearPreview() {
+  await runPost('clear_preview', 'clear_preview?tab=style')
+}
+
+async function handleResetAllStyles() {
+  const defaultLabel = formatStyleLabel(state.value?.style_index, state.value?.style_variant)
+  const confirmed = await askConfirm({
+    title: '全部恢复跟随默认风格',
+    content: `将让 ${ownStyleCount.value} 个单独设置的媒体库全部恢复跟随默认风格「${defaultLabel}」。已生成的封面不变，下次生成时生效。`,
+    confirmText: '确认恢复',
+    type: 'warn',
+  })
+  if (!confirmed) return
+  await runPost('reset_styles', 'reset_library_styles?tab=libraries&confirmed=1', { hapticStyle: 'medium' })
+}
+
+async function handleAssignStyles(generate) {
+  const activeCount = state.value?.library_active || 0
+  const styleCount = state.value?.style_count || 16
+  const extra = activeCount > styleCount ? `，第 ${styleCount + 1} 个起从 01 循环` : ''
+  const confirmed = await askConfirm({
+    title: generate ? '依次分配风格并立即生成' : `依次分配动态风格 01–${String(styleCount).padStart(2, '0')}`,
+    content: `将参与批量更新的 ${activeCount} 个媒体库按顺序设为动态风格 01–${String(styleCount).padStart(2, '0')}${extra}，覆盖现有单独设置${generate ? '，并立即开始生成全部封面' : ''}。`,
+    confirmText: generate ? '分配并生成' : '确认分配',
+    type: 'warn',
+  })
+  if (!confirmed) return
+  await runPost(
+    generate ? 'assign_gen' : 'assign',
+    `assign_styles?generate=${generate ? 1 : 0}&tab=libraries&confirmed=1`,
+    { hapticStyle: 'medium' },
+  )
+}
+
+async function handleDeleteCover(item) {
+  const confirmed = await askConfirm({
+    title: '删除历史封面',
+    content: `确认删除「${item.title}」（${item.mtime}）？删除后不可恢复，但不影响媒体库当前生效的封面。`,
+    confirmText: '删除',
+    type: 'error',
+  })
+  if (!confirmed) return
+  const ok = await runPost(`del:${item.name}`, `delete_saved_cover?file=${item.encoded_name}&tab=history`, { hapticStyle: 'warning' })
+  if (ok && lightboxItem.value?.name === item.name) {
+    lightboxItem.value = null
+  }
+}
+
+async function handleHistoryMore() {
+  await runPost('history_more', 'history_more?tab=history', { silentSuccess: true })
+}
+
+async function handleCleanCache(kind) {
+  const isImages = kind === 'images'
+  const confirmed = await askConfirm({
+    title: isImages ? '清理封面与素材缓存' : '清理字体缓存',
+    content: isImages
+      ? '将删除插件下载的素材与历史封面（不影响媒体库中已经生效的封面），清理后不可恢复。'
+      : '将删除已下载的内置字体缓存，下次生成封面时会自动重新获取。',
+    confirmText: '确认清理',
+    type: 'error',
+  })
+  if (!confirmed) return
+  await runPost(`clean:${kind}`, `${isImages ? 'clean_images' : 'clean_fonts'}?tab=maintain&confirmed=1`, { hapticStyle: 'warning' })
+}
+
+async function handleMinimize() {
+  if (!state.value) return
+  await host.minimizeToCapsule(state.value)
+}
+
+function openLightbox(item) {
+  lightboxItem.value = item
+}
+
+function openLibraryCover(library) {
+  if (!library?.thumb) return
+  lightboxItem.value = {
+    name: `${library.name}.jpg`,
+    title: library.name,
+    mtime: library.status?.time || '当前封面',
+    size: library.server || '',
+    src: library.thumb,
+    raw_url: library.raw_url || library.thumb,
+    is_animated: false,
+    readonly: true,
+  }
+}
+
+async function handleSaveLightbox() {
+  if (!lightboxItem.value || savingMedia.value) return
+  savingMedia.value = true
+  try {
+    await host.saveCover(lightboxItem.value)
+  } finally {
+    savingMedia.value = false
+  }
+}
+
+async function handleShareLightbox() {
+  if (!lightboxItem.value || sharingMedia.value) return
+  sharingMedia.value = true
+  try {
+    await host.shareCover(lightboxItem.value)
+  } finally {
+    sharingMedia.value = false
+  }
+}
+
+function handleBackPress() {
+  if (fallbackConfirm.value.open) {
+    resolveFallbackConfirm(false)
+    return true
+  }
+  if (lightboxItem.value) {
+    lightboxItem.value = null
+    return true
+  }
+  if (activeTab.value !== 'style') {
+    activeTab.value = 'style'
+    return true
+  }
+  return false
+}
+
+defineExpose({ onBack: handleBackPress })
+
+watch(
+  () => props.pluginId,
+  () => {
+    loadState({ silent: false })
+  },
+)
+
+onMounted(() => {
+  emit('layout', { maxWidth: '78rem' })
+  host.registerBack(handleBackPress)
+  host.registerCapsuleAction(({ actionId }) => {
+    if (actionId === 'generate') handleGenerateAll()
+    else if (actionId === 'stop') handleStopTask()
+    else if (actionId === 'refresh') loadState({ silent: true })
+  })
+  loadState({ silent: false })
+})
+
+onBeforeUnmount(() => {
+  stopPolling()
+  if (feedbackTimer) window.clearTimeout(feedbackTimer)
+})
+</script>
+
+<template>
+  <div id="mcg-page" class="mcg-shell" :class="{ 'mcg-app-runtime': host.isAppRuntime.value }">
+    <!-- 顶部栏 -->
+    <header class="mcg-topbar" data-native-dialog-header>
+      <div class="mcg-brand">
+        <VIcon icon="mdi-palette-swatch-outline" color="#2FA97C" size="22" aria-hidden="true" />
+        <div>
+          <h1 class="mcg-brand-title">动态封面工坊</h1>
+          <div v-if="state?.plugin_version" class="mcg-brand-sub">v{{ state.plugin_version }}</div>
+        </div>
+      </div>
+
+      <div class="mcg-topbar-actions">
+        <button
+          v-if="host.canMinimize.value"
+          type="button"
+          class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+          title="最小化为悬浮胶囊"
+          @click="handleMinimize"
+        >
+          <VIcon icon="mdi-picture-in-picture-bottom-right-outline" size="16" aria-hidden="true" />
+          <span>悬浮窗</span>
+        </button>
+
+        <button
+          v-if="showSwitch"
+          type="button"
+          class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+          @click="emit('switch')"
+        >
+          <VIcon icon="mdi-cog-outline" size="16" aria-hidden="true" />
+          <span>设置</span>
+        </button>
+
+        <button
+          v-if="(showClose && !host.isAppRuntime.value) || (appFullscreen && host.isAppRuntime.value)"
+          type="button"
+          class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
+          aria-label="关闭"
+          title="关闭"
+          @click="emit('close')"
+        >
+          <VIcon icon="mdi-close" size="18" aria-hidden="true" />
+        </button>
+      </div>
+    </header>
+
+    <!-- 反馈与错误 -->
+    <div v-if="inlineFeedback" class="mcg-banner" :class="{ 'mcg-banner--error': inlineFeedback.level === 'error', 'mcg-banner--warn': inlineFeedback.level === 'warning' }">
+      <div class="mcg-banner-text">{{ inlineFeedback.text }}</div>
+    </div>
+
+    <div v-if="errorText" class="mcg-banner mcg-banner--error">
+      <div class="mcg-banner-text">{{ errorText }}</div>
+      <div class="mcg-banner-actions">
+        <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="handleRefresh">重试</button>
+      </div>
+    </div>
+
+    <!-- 初次加载骨架 -->
+    <div v-if="loading && !state" class="py-4">
+      <VSkeletonLoader type="heading, text, image, image" />
+    </div>
+
+    <template v-else-if="state">
+      <!-- 状态头与场记板 -->
+      <section class="mcg-top">
+        <h2 class="mcg-status-heading">
+          <span
+            class="mcg-dot"
+            :class="running ? 'mcg-dot-run' : (state.enabled ? 'mcg-dot-ok' : 'mcg-dot-off')"
+          />
+          <span class="mcg-status-text">{{ statusHeading }}</span>
+        </h2>
+
+        <div class="mcg-top-actions">
+          <template v-if="running">
+            <button
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line mcg-act-refresh"
+              :disabled="Boolean(busyAction)"
+              @click="handleRefresh"
+            >
+              <VIcon icon="mdi-refresh" size="16" aria-hidden="true" />
+              <span>刷新进度</span>
+            </button>
+            <button
+              type="button"
+              class="mcg-action-btn mcg-action-btn--danger"
+              :disabled="Boolean(busyAction)"
+              @click="handleStopTask"
+            >
+              <VIcon icon="mdi-stop" size="16" aria-hidden="true" />
+              <span>停止</span>
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line mcg-act-refresh"
+              :disabled="Boolean(busyAction)"
+              @click="handleRefresh"
+            >
+              <VIcon icon="mdi-refresh" size="16" aria-hidden="true" />
+              <span>刷新</span>
+            </button>
+            <button
+              type="button"
+              class="mcg-action-btn mcg-action-btn--solid mcg-act-go"
+              :disabled="Boolean(busyAction) || !state.enabled"
+              @click="handleGenerateAll"
+            >
+              <VIcon icon="mdi-play" size="16" aria-hidden="true" />
+              <span>生成全部封面</span>
+            </button>
+          </template>
+        </div>
+
+        <div v-if="statusNote" class="mcg-top-note" :class="{ 'mcg-top-now': running }">
+          {{ statusNote }}
+        </div>
+
+        <!-- 宽屏媒体库看台 -->
+        <div
+          v-if="libraries.length"
+          class="mcg-reel"
+          :style="{ '--mcg-cols': Math.min(libraries.length, 10) }"
+        >
+          <button
+            v-for="(lib, idx) in libraries"
+            :key="lib.key"
+            type="button"
+            class="mcg-frame"
+            :class="{
+              'mcg-frame-on': lib.key === state.style_target,
+              'mcg-frame-empty': !lib.thumb && !lib.status,
+            }"
+            :data-lib="lib.name"
+            :data-now="running && task.library === lib.name ? '' : undefined"
+            :data-ok="(!running || task.library !== lib.name) && lib.status && lib.status.outcome !== 'skipped' && lib.status.outcome !== 'local' && lib.status.ok ? '' : undefined"
+            :data-fail="(!running || task.library !== lib.name) && lib.status && lib.status.outcome !== 'skipped' && lib.status.outcome !== 'local' && !lib.status.ok ? '' : undefined"
+            :title="`${lib.name}：点击给它切换风格`"
+            @click="handleSelectTarget(lib.encoded_key)"
+          >
+            <div class="mcg-frame-head">
+              <span class="mcg-frame-no">{{ String(idx + 1).padStart(2, '0') }}</span>
+              <span class="mcg-frame-flag" />
+            </div>
+            <div class="mcg-frame-text">{{ lib.name }}</div>
+            <div class="mcg-frame-sub">
+              {{ lib.own_style ? formatStyleLabel(lib.own_index, lib.own_variant) : (!lib.thumb && !lib.status ? '等待第一次生成' : '跟随默认') }}
+            </div>
+            <div class="mcg-frame-rule"><span /></div>
+          </button>
+        </div>
+
+        <!-- 场记板拍板进度条 -->
+        <div class="mcg-clap" role="progressbar" :aria-valuenow="running ? progressPercent : 0" aria-valuemin="0" aria-valuemax="100">
+          <div v-if="running" class="mcg-clap-fill" :style="{ width: `${progressPercent}%` }" />
+        </div>
+
+        <!-- 四栏状态表 -->
+        <div class="mcg-slate">
+          <div v-for="field in slateFields" :key="field.label" class="mcg-field">
+            <div class="mcg-field-label">{{ field.label }}</div>
+            <div class="mcg-field-value" :title="field.value">{{ field.value }}</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 全局警告提示 -->
+      <div v-if="warnings.length" class="mcg-banner mcg-banner--warn mt-4">
+        <div class="mcg-banner-text">
+          <VIcon icon="mdi-alert-outline" size="16" color="#C98A1B" class="mr-1" aria-hidden="true" />
+          {{ warnings.join('；') }}
+        </div>
+        <div v-if="showSwitch" class="mcg-banner-actions">
+          <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="emit('switch')">
+            去设置
+          </button>
+        </div>
+      </div>
+
+      <!-- 4 页签栏 -->
+      <nav class="mcg-nav-tabs" role="tablist" aria-label="功能页签">
+        <button
+          v-for="tab in TABS"
+          :key="tab.key"
+          type="button"
+          role="tab"
+          class="mcg-nav-tab"
+          :class="{ 'mcg-nav-tab--active': activeTab === tab.key }"
+          :aria-selected="activeTab === tab.key"
+          @click="activeTab = tab.key"
+        >
+          <VIcon :icon="tab.icon" size="16" aria-hidden="true" />
+          <span>{{ tab.label }}</span>
+          <span v-if="tabCounts[tab.key]" class="mcg-nav-count">{{ tabCounts[tab.key] }}</span>
+        </button>
+      </nav>
+
+      <!-- Tab 1: 风格画廊 -->
+      <section v-show="activeTab === 'style'" role="tabpanel">
+        <div class="mcg-bar">
+          <div v-if="libraries.length" class="mcg-targets">
+            <span class="mcg-targets-label">应用到</span>
+            <button
+              type="button"
+              class="mcg-target"
+              :class="{ 'mcg-target--on': !selectedTarget }"
+              :disabled="Boolean(busyAction)"
+              @click="handleSelectTarget('')"
+            >
+              <span>所有媒体库</span>
+            </button>
+            <button
+              v-for="lib in libraries"
+              :key="lib.key"
+              type="button"
+              class="mcg-target"
+              :class="{ 'mcg-target--on': selectedTarget?.key === lib.key }"
+              :title="lib.name"
+              :disabled="Boolean(busyAction)"
+              @click="handleSelectTarget(lib.encoded_key)"
+            >
+              <span>{{ lib.name }}</span>
+              <span v-if="lib.own_style" class="mcg-target-no">{{ String(lib.own_index).padStart(2, '0') }}</span>
+            </button>
+          </div>
+
+          <div class="mcg-seg" role="group" aria-label="封面形态">
+            <button
+              type="button"
+              class="mcg-seg-item"
+              :class="{ 'mcg-seg-item--on': activeVariant === 'animated' }"
+              :disabled="Boolean(busyAction)"
+              @click="handleSetVariant('animated')"
+            >
+              <span>动态</span>
+              <span class="mcg-rec">推荐</span>
+            </button>
+            <button
+              type="button"
+              class="mcg-seg-item"
+              :class="{ 'mcg-seg-item--on': activeVariant === 'static' }"
+              :disabled="Boolean(busyAction)"
+              @click="handleSetVariant('static')"
+            >
+              <span>静态</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 单库设置提示条 -->
+        <div v-if="selectedTarget" class="mcg-banner">
+          <div class="mcg-banner-text">
+            <template v-if="selectedTarget.own_style">
+              「{{ selectedTarget.name }}」单独使用「{{ formatStyleLabel(selectedTarget.own_index, selectedTarget.own_variant) }}」，不跟随默认风格。
+            </template>
+            <template v-else>
+              「{{ selectedTarget.name }}」当前跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。点击下方任意风格可单独指定。
+            </template>
+          </div>
+          <div class="mcg-banner-actions">
+            <button
+              v-if="selectedTarget.own_style"
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+              :disabled="Boolean(busyAction)"
+              @click="handleClearLibraryStyle(selectedTarget)"
+            >
+              恢复跟随默认
+            </button>
+            <button
+              v-if="!running"
+              type="button"
+              class="mcg-action-btn mcg-action-btn--solid mcg-action-btn--sm"
+              :disabled="Boolean(busyAction)"
+              @click="handleGenerateLibrary(selectedTarget)"
+            >
+              生成这个媒体库
+            </button>
+          </div>
+        </div>
+
+        <!-- 本地预览已生成时置于上方 -->
+        <div v-if="localPreview && previewSourceLibrary" class="mcg-banner">
+          <div class="mcg-banner-text">
+            <template v-if="localPreview.stale">
+              下面是「{{ localPreview.library }}」在 {{ localPreview.time }} 生成的预览，风格代码在那之后更新过，重新生成才是最新效果。
+            </template>
+            <template v-else>
+              下面是你的媒体库「{{ localPreview.library }}」的真实效果（{{ localPreview.time }} 生成）。
+            </template>
+          </div>
+          <div v-if="!running" class="mcg-banner-actions">
+            <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" :disabled="Boolean(busyAction)" @click="handleClearPreview">
+              看示例图
+            </button>
+            <button type="button" class="mcg-action-btn mcg-action-btn--sm" :disabled="Boolean(busyAction)" @click="handleGeneratePreview">
+              用「{{ previewSourceLibrary.name }}」重新生成
+            </button>
+          </div>
+        </div>
+
+        <!-- 16 款风格画廊 -->
+        <StyleGallery
+          :styles="styles"
+          :selected-index="activeStyleIndex"
+          :variant="activeVariant"
+          :asset-base="state.asset_base"
+          :static-asset-base="state.static_asset_base"
+          :local-styles="localPreview?.styles || null"
+          :normalize-url="host.normalizePluginUrl"
+          :disabled="Boolean(busyAction)"
+          @select="handleSelectStyle"
+        />
+
+        <!-- 尚未生成本地预览时的底部引导条 -->
+        <div v-if="!localPreview && previewSourceLibrary && !running" class="mcg-banner mt-5">
+          <div class="mcg-banner-text">
+            上面是示例图。想看自己片库套用这 {{ styles.length }} 款风格的真实效果，可以生成一份本地预览，不会改动媒体库封面。
+          </div>
+          <div class="mcg-banner-actions">
+            <button type="button" class="mcg-action-btn mcg-action-btn--sm" :disabled="Boolean(busyAction)" @click="handleGeneratePreview">
+              <VIcon icon="mdi-image-multiple-outline" size="15" aria-hidden="true" />
+              <span>用「{{ previewSourceLibrary.name }}」生成预览</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 媒体库管理 -->
+      <section v-show="activeTab === 'libraries'" role="tabpanel">
+        <div v-if="!libraries.length" class="mcg-empty">
+          <VIcon icon="mdi-folder-off-outline" size="34" aria-hidden="true" />
+          <div>还没有可用的媒体库，请在设置中选择媒体服务器并保存。</div>
+        </div>
+
+        <template v-else>
+          <div class="mcg-bar">
+            <div class="mcg-lead">
+              <template v-if="ownStyleCount">
+                {{ ownStyleCount }} 个媒体库单独设置了风格，其余跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。
+              </template>
+              <template v-else>
+                所有媒体库都跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。
+              </template>
+              <template v-if="state.rotate_style">
+                {{ state.cron ? ' 定时轮换已开启：每次定时更新各换下一款。' : ' 定时轮换已打开，但尚未设置 Cron 表达式。' }}
+              </template>
+            </div>
+            <div class="mcg-banner-actions">
+              <button
+                v-if="ownStyleCount"
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(busyAction)"
+                @click="handleResetAllStyles"
+              >
+                <VIcon icon="mdi-restore" size="15" aria-hidden="true" />
+                <span>全部恢复默认</span>
+              </button>
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(busyAction)"
+                @click="handleAssignStyles(false)"
+              >
+                <VIcon icon="mdi-format-list-numbered" size="15" aria-hidden="true" />
+                <span>依次分配 01–{{ String(state.style_count || 16).padStart(2, '0') }}</span>
+              </button>
+              <button
+                v-if="!running"
+                type="button"
+                class="mcg-action-btn mcg-action-btn--sm"
+                :disabled="Boolean(busyAction)"
+                @click="handleAssignStyles(true)"
+              >
+                <VIcon icon="mdi-play" size="15" aria-hidden="true" />
+                <span>分配并生成</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="mcg-libs">
+            <div v-for="lib in libraries" :key="lib.key" class="mcg-lib">
+              <button
+                v-if="lib.thumb"
+                type="button"
+                class="mcg-lib-art mcg-lib-art--clickable"
+                :title="`预览 ${lib.name} 当前封面`"
+                @click="openLibraryCover(lib)"
+              >
+                <img :src="host.normalizePluginUrl(lib.thumb)" :alt="lib.name" loading="lazy">
+              </button>
+              <div v-else class="mcg-lib-art" aria-hidden="true">
+                <VIcon icon="mdi-image-outline" size="22" />
+              </div>
+
+              <div class="mcg-lib-info">
+                <div class="mcg-lib-name" :title="lib.name">{{ lib.name }}</div>
+                <div class="mcg-lib-note" :title="lib.status?.message || ''">
+                  <template v-if="lib.status && !lib.status.ok && lib.status.message">
+                    {{ lib.status.message }}
+                  </template>
+                  <template v-else-if="lib.status">
+                    {{ lib.status.time || '' }} · {{ lib.status.style || '' }}
+                  </template>
+                  <template v-else>
+                    {{ lib.server || '' }} · 尚未生成
+                  </template>
+                </div>
+                <div class="mcg-lib-tags">
+                  <span v-if="lib.own_style" class="mcg-chip mcg-chip--accent">
+                    {{ formatStyleLabel(lib.own_index, lib.own_variant) }}
+                  </span>
+                  <span v-else class="mcg-chip">跟随默认</span>
+
+                  <span
+                    v-if="lib.status"
+                    class="mcg-chip"
+                    :class="{
+                      'mcg-chip--ok': (lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')) === 'uploaded',
+                      'mcg-chip--bad': (lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')) === 'failed',
+                    }"
+                  >
+                    {{
+                      ({ uploaded: '已上传', failed: '失败', local: '已保存到本地', skipped: '已跳过' })[
+                        lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')
+                      ] || lib.status.outcome
+                    }}
+                  </span>
+                  <span v-if="!lib.active" class="mcg-chip">不参与批量更新</span>
+                </div>
+              </div>
+
+              <div class="mcg-lib-actions">
+                <button
+                  type="button"
+                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                  :disabled="Boolean(busyAction)"
+                  @click="handleSelectTarget(lib.encoded_key)"
+                >
+                  换风格
+                </button>
+                <button
+                  v-if="!running"
+                  type="button"
+                  class="mcg-action-btn mcg-action-btn--sm"
+                  :disabled="Boolean(busyAction)"
+                  @click="handleGenerateLibrary(lib, 'update')"
+                >
+                  生成
+                </button>
+                <template v-if="!running && lib.zspace">
+                  <button
+                    type="button"
+                    class="mcg-action-btn mcg-action-btn--sm"
+                    :disabled="Boolean(busyAction)"
+                    @click="handleGenerateLibrary(lib, 'local')"
+                  >
+                    仅生成 GIF
+                  </button>
+                  <button
+                    type="button"
+                    class="mcg-action-btn mcg-action-btn--sm"
+                    :disabled="Boolean(busyAction)"
+                    @click="handleGenerateLibrary(lib, 'retry')"
+                  >
+                    重试上传
+                  </button>
+                </template>
+              </div>
+            </div>
+          </div>
+        </template>
+      </section>
+
+      <!-- Tab 3: 历史封面 -->
+      <section v-show="activeTab === 'history'" role="tabpanel">
+        <div class="mcg-bar">
+          <div class="mcg-lead">
+            每个媒体库最多保留 {{ state.history_limit }} 张，点击封面可查看大图、{{ host.isAppRuntime.value ? '保存到相册或分享' : '下载原图' }}。
+          </div>
+        </div>
+
+        <div v-if="!historyItems.length" class="mcg-empty">
+          <VIcon icon="mdi-image-multiple-outline" size="34" aria-hidden="true" />
+          <div>还没有生成记录，生成一次封面后会出现在这里。</div>
+        </div>
+
+        <template v-else>
+          <div class="mcg-history">
+            <div v-for="item in historyItems" :key="item.name" class="mcg-cover-card">
+              <button
+                type="button"
+                class="mcg-cover-thumb-btn"
+                :aria-label="`查看 ${item.title} 封面大图`"
+                @click="openLightbox(item)"
+              >
+                <img :src="host.normalizePluginUrl(item.src)" :alt="item.title" loading="lazy" decoding="async">
+                <span v-if="item.is_animated" class="mcg-cover-badge">GIF</span>
+              </button>
+              <div class="mcg-cover-meta">
+                <div class="mcg-cover-text">
+                  <div class="mcg-cover-name" :title="item.title">{{ item.title }}</div>
+                  <div class="mcg-cover-sub">{{ item.mtime }} · {{ item.size }}</div>
+                </div>
+                <button
+                  type="button"
+                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
+                  aria-label="删除封面"
+                  title="删除"
+                  :disabled="Boolean(busyAction)"
+                  @click="handleDeleteCover(item)"
+                >
+                  <VIcon icon="mdi-delete-outline" size="17" color="#D9604A" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="state.history_total > historyItems.length" class="mcg-more">
+            <button
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line"
+              :disabled="Boolean(busyAction)"
+              @click="handleHistoryMore"
+            >
+              显示更多（还有 {{ state.history_total - historyItems.length }} 张）
+            </button>
+          </div>
+        </template>
+      </section>
+
+      <!-- Tab 4: 维护与检查 -->
+      <section v-show="activeTab === 'maintain'" role="tabpanel">
+        <div class="mcg-cols">
+          <div>
+            <div class="mcg-sub">运行检查</div>
+            <div v-for="(item, idx) in checks" :key="idx" class="mcg-check">
+              <VIcon
+                :icon="item.ok ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline'"
+                :color="item.ok ? '#2FA97C' : '#D9604A'"
+                size="18"
+                aria-hidden="true"
+              />
+              <div>
+                <div>{{ item.title }}</div>
+                <div v-if="item.note" class="mcg-check-note">{{ item.note }}</div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="mcg-sub">缓存清理</div>
+            <div class="mcg-care">
+              <div class="mcg-care-title">
+                <span>封面与素材</span>
+                <span class="mcg-care-size">{{ state.cache_images }}</span>
+              </div>
+              <div class="mcg-care-note">
+                删除下载的素材和历史封面。媒体库里已经生效的封面不受影响；自定义保存目录中只会删除插件生成的文件。
+              </div>
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--danger mcg-action-btn--sm"
+                :disabled="Boolean(busyAction)"
+                @click="handleCleanCache('images')"
+              >
+                <VIcon icon="mdi-image-remove-outline" size="15" aria-hidden="true" />
+                <span>清理封面与素材</span>
+              </button>
+            </div>
+
+            <div class="mcg-care">
+              <div class="mcg-care-title">
+                <span>字体</span>
+                <span class="mcg-care-size">{{ state.cache_fonts }}</span>
+              </div>
+              <div class="mcg-care-note">
+                字体损坏或想重新下载时使用，下次生成时自动重新获取。
+              </div>
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--danger mcg-action-btn--sm"
+                :disabled="Boolean(busyAction)"
+                @click="handleCleanCache('fonts')"
+              >
+                <VIcon icon="mdi-format-font" size="15" aria-hidden="true" />
+                <span>清理字体缓存</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Web 端保留「咔嗒」插件宠物加载器（App 端原生容器跳过） -->
+      <iframe
+        v-if="!host.isAppRuntime.value && state.pet"
+        class="mcg-pet-frame"
+        :src="host.normalizePluginUrl(state.pet.url)"
+        title="咔嗒"
+        tabindex="-1"
+        aria-hidden="true"
+        :data-state="JSON.stringify(state.pet.state)"
+      />
+    </template>
+
+    <!-- 封面原图预览 Lightbox -->
+    <VDialog
+      :model-value="Boolean(lightboxItem)"
+      max-width="760"
+      @update:model-value="val => { if (!val) lightboxItem = null }"
+    >
+      <VCard v-if="lightboxItem">
+        <VCardTitle class="d-flex align-center justify-space-between">
+          <span class="text-truncate">{{ lightboxItem.title }}</span>
+          <VBtn icon="mdi-close" variant="text" size="small" aria-label="关闭预览" @click="lightboxItem = null" />
+        </VCardTitle>
+        <VCardText class="mcg-lightbox-body">
+          <img
+            class="mcg-lightbox-img"
+            :src="host.normalizePluginUrl(lightboxItem.raw_url || lightboxItem.src)"
+            :alt="lightboxItem.title"
+          >
+          <div class="text-caption text-medium-emphasis">
+            {{ lightboxItem.mtime }}<template v-if="lightboxItem.size"> · {{ lightboxItem.size }}</template>
+          </div>
+        </VCardText>
+        <VCardActions v-if="!lightboxItem.readonly" class="flex-wrap ga-2 px-4 pb-4">
+          <VBtn
+            color="error"
+            variant="text"
+            prepend-icon="mdi-delete-outline"
+            :disabled="Boolean(busyAction)"
+            @click="handleDeleteCover(lightboxItem)"
+          >
+            删除
+          </VBtn>
+          <VSpacer />
+          <VBtn
+            v-if="host.isAppRuntime.value && host.canShare.value"
+            variant="tonal"
+            prepend-icon="mdi-share-variant-outline"
+            :loading="sharingMedia"
+            @click="handleShareLightbox"
+          >
+            分享
+          </VBtn>
+          <VBtn
+            color="primary"
+            variant="flat"
+            :prepend-icon="host.isAppRuntime.value ? 'mdi-content-save-outline' : 'mdi-download-outline'"
+            :loading="savingMedia"
+            @click="handleSaveLightbox"
+          >
+            {{ host.isAppRuntime.value ? '保存到相册' : '下载原图' }}
+          </VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
+
+    <!-- 宿主无 confirm 时的内置确认弹窗兜底 -->
+    <VDialog
+      :model-value="fallbackConfirm.open"
+      max-width="440"
+      @update:model-value="val => { if (!val) resolveFallbackConfirm(false) }"
+    >
+      <VCard>
+        <VCardTitle>{{ fallbackConfirm.title }}</VCardTitle>
+        <VCardText>{{ fallbackConfirm.content }}</VCardText>
+        <VCardActions>
+          <VSpacer />
+          <VBtn variant="text" @click="resolveFallbackConfirm(false)">{{ fallbackConfirm.cancelText }}</VBtn>
+          <VBtn
+            :color="fallbackConfirm.destructive ? 'error' : 'primary'"
+            variant="flat"
+            @click="resolveFallbackConfirm(true)"
+          >
+            {{ fallbackConfirm.confirmText }}
+          </VBtn>
+        </VCardActions>
+      </VCard>
+    </VDialog>
+  </div>
+</template>

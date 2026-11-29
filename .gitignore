@@ -166,3 +166,8 @@ plugins.v2/.DS_Store
 
 # Local visual verification and cached media
 .review/
+
+# Vue federation frontend dependencies (keep built plugin dist assets)
+node_modules/
+!plugins.v3/mediacovergenerator/dist/
+!plugins.v3/mediacovergenerator/dist/**
