@@ -18,6 +18,8 @@ const props = defineProps({
 const emit = defineEmits(['close', 'switch', 'action', 'layout', 'minimize'])
 
 const host = usePluginHost(props)
+const isWebAppPage = computed(() => props.appFullscreen && !host.isAppRuntime.value)
+const leavingWorkshop = ref(false)
 
 const TABS = [
   { key: 'style', label: '风格', icon: 'mdi-palette-swatch-outline' },
@@ -425,11 +427,15 @@ function stopPolling() {
 }
 
 function openSettings() {
-  if (!host.isAppRuntime.value || !host.canSaveConfig.value) {
+  if (disposed || settingsOpen.value || leavingWorkshop.value) return
+  if (isWebAppPage.value && !host.canSaveConfig.value) {
+    showMessage('error', '当前宿主不支持保存插件设置')
+    return
+  }
+  if ((!props.appFullscreen && !host.isAppRuntime.value) || !host.canSaveConfig.value) {
     emit('switch')
     return
   }
-  if (disposed || settingsOpen.value) return
   let scroller = settingsButton.value?.parentElement
   while (scroller && !/auto|scroll/.test(window.getComputedStyle(scroller).overflowY)) {
     scroller = scroller.parentElement
@@ -449,6 +455,23 @@ function openSettings() {
   initialSettingsMeta.value = host.apiGet('form_meta', { params: { view: 'basic' }, signal: initialSettingsRequest.signal })
   initialSettingsMeta.value.catch(() => {})
   void loadSettingsComponent()
+}
+
+async function exitWebWorkshop() {
+  if (leavingWorkshop.value) return
+  const navigation = host.sdk?.navigation
+  const target = { path: '/plugins' }
+  leavingWorkshop.value = true
+  try {
+    const result = typeof navigation?.replace === 'function'
+      ? await navigation.replace(target)
+      : await navigation?.push?.(target)
+    if (result?.success !== true) showMessage('error', '未能返回插件中心，请重试')
+  } catch {
+    showMessage('error', '未能返回插件中心，请重试')
+  } finally {
+    leavingWorkshop.value = false
+  }
 }
 
 async function closeSettings({ saved = false } = {}) {
@@ -804,7 +827,18 @@ onBeforeUnmount(() => {
         </button>
 
         <button
-          v-if="(showClose && !host.isAppRuntime.value) || (appFullscreen && host.isAppRuntime.value)"
+          v-if="isWebAppPage"
+          type="button"
+          class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+          :disabled="leavingWorkshop"
+          @click="exitWebWorkshop"
+        >
+          <VIcon icon="mdi-arrow-left" size="16" aria-hidden="true" />
+          <span>返回插件中心</span>
+        </button>
+
+        <button
+          v-else-if="(showClose && !host.isAppRuntime.value) || (appFullscreen && host.isAppRuntime.value)"
           type="button"
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
           aria-label="关闭"
