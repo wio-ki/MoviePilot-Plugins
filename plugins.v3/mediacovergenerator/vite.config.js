@@ -44,9 +44,9 @@ export default defineConfig({
         './AgentPet': './src/components/AgentPet.vue',
       },
       shared: {
-        vue: { requiredVersion: false, generate: false, singleton: true },
-        vuetify: { requiredVersion: false, generate: false, singleton: true },
-        'vuetify/styles': { requiredVersion: false, generate: false, singleton: true },
+        vue: { requiredVersion: false, import: false, generate: false },
+        vuetify: { requiredVersion: false, import: false, generate: false },
+        'vuetify/styles': { requiredVersion: false, import: false, generate: false },
       },
       format: 'esm',
     }),
@@ -55,17 +55,7 @@ export default defineConfig({
     target: 'esnext',
     minify: true,
     cssCodeSplit: true,
-    rollupOptions: {
-      output: {
-        onlyExplicitManualChunks: true,
-        manualChunks(id) {
-          const path = id.replaceAll('\\', '/').split('?')[0]
-          if (/\/src\/components\/(?:Page|AppPage|Config|WorkshopPage|WorkshopConfig|StyleGallery)\.vue$/.test(path)) {
-            return 'workshop'
-          }
-        },
-      },
-    },
+    modulePreload: false,
   },
   css: {
     postcss: {

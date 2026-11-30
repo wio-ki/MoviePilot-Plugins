@@ -1,4 +1,4 @@
-import { computed, inject, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, onBeforeUnmount } from 'vue'
 
 const MAX_NATIVE_BASE64_BYTES = 15 * 1024 * 1024
 
@@ -45,8 +45,9 @@ function arrayBufferToBase64(buffer) {
 }
 
 export function usePluginHost(props) {
-  const sdk = props.hostSdk ?? inject('moviepilot:sdk', null)
-  const native = props.nativeHost ?? sdk?.native ?? inject('moviepilot:native', null)
+  const candidate = props.hostSdk ?? inject('moviepilot:sdk', null)
+  const sdk = candidate?.apiVersion == null || candidate.apiVersion === 1 ? candidate : null
+  const native = sdk?.native ?? props.nativeHost ?? inject('moviepilot:native', null)
   const toast = sdk?.ui?.toast ?? inject('moviepilot:toast', null)
   const confirmDialog = sdk?.ui?.confirm ?? inject('moviepilot:confirm', null)
 
@@ -55,22 +56,17 @@ export function usePluginHost(props) {
   const sourcePluginId = computed(() => props.sourcePluginId || sdk?.context?.sourcePluginId || pluginId.value)
   const sourceSlug = computed(() => String(sourcePluginId.value || 'mediacovergenerator').toLowerCase())
 
-  const envSnapshot = ref(sdk?.environment?.getSnapshot?.() || null)
-  const deviceCapabilities = ref(new Set())
-  const devicePlatform = ref('')
-
   const activeControllers = new Set()
   const cleanups = []
+  let minimized = false
 
   const apiClient = computed(() => props.api ?? sdk?.api ?? null)
   const canSaveConfig = computed(() => typeof apiClient.value?.put === 'function')
 
   const canMinimize = computed(() => Boolean(sdk?.supports?.('shell.minimize') && sdk?.shell?.minimize))
   const canBack = computed(() => Boolean(sdk?.supports?.('navigation.back') && sdk?.navigation?.onBack))
-  const canWidget = computed(() => Boolean(sdk?.supports?.('native.widget') && native?.widget?.update))
   const canHaptic = computed(() => Boolean(native?.device?.haptic))
-  const canSaveMedia = computed(() => Boolean(native?.device?.saveMedia && (deviceCapabilities.value.size === 0 || deviceCapabilities.value.has('device.saveMedia') || isAppRuntime.value)))
-  const canShare = computed(() => Boolean(native?.device?.share && (deviceCapabilities.value.size === 0 || deviceCapabilities.value.has('device.share') || isAppRuntime.value)))
+  const canShare = computed(() => typeof native?.device?.share === 'function')
 
   function endpoint(path) {
     const clean = String(path || '').replace(/^\/+/, '')
@@ -82,6 +78,9 @@ export function usePluginHost(props) {
     if (url.startsWith('/api/v1/plugin/file/')) return url
     const match = url.match(/^(\/api\/v1\/plugin\/)([^/?#]+)(.*)$/)
     if (!match) return url
+    let owner
+    try { owner = decodeURIComponent(match[2]) } catch { return '' }
+    if (owner.toLowerCase() !== sourceSlug.value && owner !== pluginId.value) return url
     const targetId = encodeURIComponent(pluginId.value)
     return `${match[1]}${targetId}${match[3]}`
   }
@@ -96,53 +95,38 @@ export function usePluginHost(props) {
     activeControllers.delete(controller)
   }
 
-  async function apiGet(path, options = {}) {
-    const api = apiClient.value
-    if (!api?.get) throw new Error('宿主 API 不可用')
+  async function request(run, { timeout = 20000, signal, ...options } = {}) {
     const controller = trackedController()
+    const abort = () => controller.abort()
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
     try {
-      const raw = await api.get(endpoint(path), {
-        timeout: 20000,
-        feedback: 'silent',
-        ...options,
-        signal: options.signal ?? controller.signal,
-      })
-      return raw
+      if (controller.signal.aborted) throw new DOMException('请求已取消', 'AbortError')
+      const result = await run({ timeout, feedback: 'silent', ...options, signal: controller.signal })
+      if (controller.signal.aborted) throw new DOMException('请求已取消', 'AbortError')
+      return result
     } finally {
+      signal?.removeEventListener('abort', abort)
       releaseController(controller)
     }
   }
 
+  async function apiGet(path, options) {
+    const api = apiClient.value
+    if (typeof api?.get !== 'function') throw new Error('宿主 API 不可用')
+    return request(config => api.get(endpoint(path), config), options)
+  }
+
   async function apiPost(path, data = {}, options = {}) {
     const api = apiClient.value
-    if (!api?.post) throw new Error('宿主 API 不可用')
-    const controller = trackedController()
-    try {
-      const raw = await api.post(endpoint(path), data, {
-        timeout: 30000,
-        feedback: 'silent',
-        ...options,
-        signal: options.signal ?? controller.signal,
-      })
-      return raw
-    } finally {
-      releaseController(controller)
-    }
+    if (typeof api?.post !== 'function') throw new Error('宿主 API 不可用')
+    return request(config => api.post(endpoint(path), data, config), { timeout: 30000, ...options })
   }
 
   async function saveConfig(config) {
     const api = apiClient.value
     if (!canSaveConfig.value) throw new Error('宿主不支持保存插件设置')
-    const controller = trackedController()
-    try {
-      return await api.put(`plugin/${encodeURIComponent(pluginId.value)}`, config, {
-        timeout: 20000,
-        feedback: 'silent',
-        signal: controller.signal,
-      })
-    } finally {
-      releaseController(controller)
-    }
+    return request(options => api.put(`plugin/${encodeURIComponent(pluginId.value)}`, config, options))
   }
 
   function haptic(style = 'light') {
@@ -240,7 +224,8 @@ export function usePluginHost(props) {
     haptic('light')
     try {
       const result = await sdk.shell.minimize(buildCapsulePayload(state))
-      if (!result?.minimized) {
+      minimized = Boolean(result?.minimized)
+      if (!minimized) {
         notify('info', '当前容器暂未进入最小化胶囊模式')
       }
       return result || { minimized: false }
@@ -251,9 +236,9 @@ export function usePluginHost(props) {
   }
 
   function updateCapsule(state) {
-    if (!canMinimize.value || !sdk?.shell?.updateCapsule) return
+    if (!minimized || !canMinimize.value || !sdk?.shell?.updateCapsule) return
     try {
-      sdk.shell.updateCapsule(buildCapsulePayload(state))
+      Promise.resolve(sdk.shell.updateCapsule(buildCapsulePayload(state))).catch(() => {})
     } catch {
       // ignore when not minimized
     }
@@ -303,7 +288,8 @@ export function usePluginHost(props) {
         notify('success', '封面已开始下载')
         return true
       }
-    } catch {
+    } catch (error) {
+      if (error?.code === 'ABORTED' || error?.name === 'AbortError') return false
       // fallback below
     }
 
@@ -342,68 +328,9 @@ export function usePluginHost(props) {
       haptic('light')
       return true
     } catch (error) {
-      if (error?.code === 'ABORTED') return false
+      if (error?.code === 'ABORTED' || error?.name === 'AbortError') return false
       notify('error', error?.message || '分享失败')
       return false
-    }
-  }
-
-  async function syncNativeWidget(state) {
-    if (!canWidget.value || !state) return
-    try {
-      const styles = state.styles || []
-      const info = styles.find(s => s.index === state.style_index)
-      const styleTitle = info ? `${String(info.index).padStart(2, '0')} ${info.name}` : `风格 ${state.style_index || 1}`
-      const variantLabel = state.style_variant === 'animated' ? '动态' : '静态'
-      const task = state.task || {}
-      const running = Boolean(task.running)
-      const done = Number(task.done || 0)
-      const total = Math.max(1, Number(task.total || 1))
-      const artworkUrl = `/api/v1/plugin/file/${sourceSlug.value}/examples/style_${state.style_index || 1}.webp`
-
-      const children = [
-        {
-          type: 'row',
-          gap: 8,
-          align: 'center',
-          children: [
-            { type: 'image', url: artworkUrl, width: 96, height: 54, cornerRadius: 8 },
-            {
-              type: 'column',
-              gap: 3,
-              children: [
-                { type: 'text', text: `${styleTitle} · ${variantLabel}`, size: 'md', weight: 'bold', maxLines: 1 },
-                { type: 'text', text: `${(state.libraries || []).length} 个媒体库`, size: 'sm', tone: 'secondary', maxLines: 1 },
-                {
-                  type: 'badge',
-                  text: running ? (task.total ? `生成中 ${done}/${task.total}` : '生成中…') : (state.last_run_text ? `上次 ${state.last_run_text}` : '就绪'),
-                  tone: running ? 'accent' : (state.enabled ? 'success' : 'warning'),
-                },
-              ],
-            },
-          ],
-        },
-      ]
-      if (running) {
-        children.push({
-          type: 'progress',
-          label: task.library ? `正在处理：${task.library}` : '正在生成封面…',
-          value: task.total ? Math.min(1, Math.max(0.05, done / total)) : 0.15,
-          valueText: task.total ? `${done}/${task.total}` : '进行中',
-          tone: 'accent',
-        })
-      }
-      await native.widget.update({
-        widgetKey: 'overview',
-        title: '动态封面工坊',
-        subtitle: `${styleTitle} · ${variantLabel}`,
-        kind: 'custom',
-        accentHex: '#2FA97C',
-        artworkPath: artworkUrl,
-        layout: { type: 'column', gap: 6, children },
-      })
-    } catch {
-      // Widget sync is best-effort
     }
   }
 
@@ -418,28 +345,6 @@ export function usePluginHost(props) {
     }
     return false
   }
-
-  onMounted(async () => {
-    if (sdk?.environment?.subscribe) {
-      const offEnv = sdk.environment.subscribe(snapshot => {
-        envSnapshot.value = snapshot
-      })
-      if (typeof offEnv === 'function') cleanups.push(offEnv)
-    }
-    if (native?.device?.getCapabilities) {
-      try {
-        const report = await native.device.getCapabilities()
-        if (Array.isArray(report?.capabilities)) {
-          deviceCapabilities.value = new Set(report.capabilities)
-        }
-        if (typeof report?.platform === 'string') {
-          devicePlatform.value = report.platform
-        }
-      } catch {
-        // ignore capability probe errors
-      }
-    }
-  })
 
   onBeforeUnmount(() => {
     for (const controller of activeControllers) {
@@ -466,13 +371,9 @@ export function usePluginHost(props) {
     pluginId,
     sourcePluginId,
     sourceSlug,
-    envSnapshot,
-    devicePlatform,
     canMinimize,
     canBack,
-    canWidget,
     canHaptic,
-    canSaveMedia,
     canShare,
     canSaveConfig,
     endpoint,
@@ -489,7 +390,6 @@ export function usePluginHost(props) {
     updateCapsule,
     saveCover,
     shareCover,
-    syncNativeWidget,
     openPluginPage,
   }
 }

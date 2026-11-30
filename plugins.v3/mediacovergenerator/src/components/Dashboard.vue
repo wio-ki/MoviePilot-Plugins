@@ -27,7 +27,7 @@ const currentStyle = computed(() => {
 const previewSrc = computed(() => {
   const index = state.value?.style_index || 1
   if (!state.value) return ''
-  if (imgFallback.value && state.value.static_asset_base) {
+  if (!imgFallback.value && state.value.static_asset_base) {
     return `${state.value.static_asset_base}style_${index}.webp`
   }
   return host.normalizePluginUrl(`${state.value.asset_base}style_${index}.webp`)
@@ -36,14 +36,14 @@ const previewSrc = computed(() => {
 const running = computed(() => Boolean(state.value?.task?.running))
 
 async function loadStatus() {
-  if (!props.allowRefresh && state.value) return
+  if (loading.value || (!props.allowRefresh && state.value)) return
   loading.value = true
   try {
-    const raw = await host.apiGet('state')
+    const raw = await host.apiGet('state', { params: { view: 'dashboard' } })
     const data = unwrapEnvelope(raw)
     if (data && typeof data === 'object') {
+      if (data.style_index !== state.value?.style_index) imgFallback.value = false
       state.value = data
-      imgFallback.value = false
     }
   } catch {
     // keep previous state on transient network glitch

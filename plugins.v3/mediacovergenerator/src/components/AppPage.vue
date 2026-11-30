@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import '../styles/workshop.css'
 import WorkshopPage from './WorkshopPage.vue'
 
 defineProps({

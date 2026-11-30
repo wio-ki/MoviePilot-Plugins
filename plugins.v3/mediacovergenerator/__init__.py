@@ -67,6 +67,7 @@ from app.plugins.mediacovergenerator.ui_presets import TYPOGRAPHY_PRESETS
 from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
 from app.plugins.mediacovergenerator.utils.network_helper import NetworkHelper, validate_font_file
 from app.plugins.mediacovergenerator.utils.performance_helper import memory_efficient_operation
+from app.plugins.mediacovergenerator.utils.preview_motion import prepare_lossless_motion
 
 STATIC_STYLES = {f"static_{index}" for index in range(1, STYLE_COUNT + 1)}
 ANIMATED_STYLES = {f"animated_{index}" for index in range(1, STYLE_COUNT + 1)}
@@ -157,7 +158,7 @@ class MediaCoverGenerator(_PluginBase):
     # 插件图标（前端按地址缓存图标，换图时要换文件名）
     plugin_icon = "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/animated-cover.png"
     # 插件版本
-    plugin_version = "2.5.0"
+    plugin_version = "2.6.0"
     # 插件作者
     plugin_author = "Kioo"
     # 作者主页
@@ -745,14 +746,14 @@ class MediaCoverGenerator(_PluginBase):
         logger.info("封面风格已全部更新，字体排版改为跟随风格，可以在设置的「字体排版」页调整")
         return True
 
-    def __get_font_presets(self) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], Dict[str, Optional[str]], Dict[str, Optional[str]]]:
+    def __get_font_presets(self, *, resolve_files: bool = True) -> Tuple[List[Dict[str, str]], List[Dict[str, str]], Dict[str, Optional[str]], Dict[str, Optional[str]]]:
         items: List[Dict[str, str]] = []
         paths: Dict[str, Optional[str]] = {}
         exts = [".ttf", ".otf", ".woff2", ".woff"]
         for spec in self.__font_specs():
             suffix = "" if spec["cjk"] else "（仅英文）"
             items.append({"title": f"{spec['title']}{suffix}", "value": spec["value"]})
-            if spec["value"] == AUTO_FONT:
+            if spec["value"] == AUTO_FONT or not resolve_files:
                 continue
             aliases = [*spec["aliases"], spec["value"].lower(), spec["title"].lower()]
             paths[spec["value"]] = self.__find_font_file(aliases, exts)
@@ -890,7 +891,7 @@ class MediaCoverGenerator(_PluginBase):
             "summary": "API说明"
         }]
         """
-        routes = [
+        actions = [
             ("/clean_images", self.api_clean_images, "立即清理封面图片缓存"),
             ("/clean_fonts", self.api_clean_fonts, "立即清理字体缓存"),
             ("/delete_saved_cover", self.api_delete_saved_cover, "删除一张已保存封面"),
@@ -909,50 +910,25 @@ class MediaCoverGenerator(_PluginBase):
             ("/clear_preview", self.api_clear_preview, "删除本地预览，恢复示例图"),
         ]
         response_model = self.__response_model()
-        result: List[Dict[str, Any]] = []
-        for path, endpoint, summary in routes:
-            # 部分 MoviePilot 版本要求路径不带前导斜杠，两种写法都注册
-            for route_path in (path, path.lstrip("/")):
-                route: Dict[str, Any] = {
-                    "path": route_path,
-                    "endpoint": endpoint,
-                    "auth": "bear",
-                    "methods": ["POST"],
-                    "summary": summary,
-                }
-                if response_model is not None:
-                    route["response_model"] = response_model
-                result.append(route)
-        # Vue 前端（Web 端与 App 端）使用的 Bearer 鉴权结构化接口
-        for path, endpoint, summary, resp_model in (
-            ("/state", self.api_state, "获取封面工坊详情页状态", response_model),
-            ("/task_state", self.api_task_state, "轮询封面生成实时进度", response_model),
-            ("/agent_pet_state", self.api_agent_pet_state, "获取助手咔嗒的封面任务状态", response_model),
-            ("/form_meta", self.api_form_meta, "获取封面工坊配置页元数据", response_model),
-            ("/form_libraries", self.api_form_libraries, "获取媒体库选项及标题模板", response_model),
-            ("/cover_file", self.api_saved_cover_image, "下载已保存封面原图（Bearer鉴权）", None),
-        ):
-            for route_path in (path, path.lstrip("/")):
-                route = {
-                    "path": route_path,
-                    "endpoint": endpoint,
-                    "auth": "bear",
-                    "methods": ["GET"],
-                    "summary": summary,
-                }
-                if resp_model is not None:
-                    route["response_model"] = resp_model
-                else:
-                    route["response_model"] = None
-                result.append(route)
-        for route_path in ("/saved_cover_image", "saved_cover_image"):
-            result.append({
-                "path": route_path,
-                "endpoint": self.api_saved_cover_image,
-                "methods": ["GET"],
-                "response_model": None,
-                "summary": "获取已保存封面图片",
-            })
+        reads = [
+            ("/state", self.api_state, "获取封面工坊详情页状态"),
+            ("/task_state", self.api_task_state, "轮询封面生成实时进度"),
+            ("/agent_pet_state", self.api_agent_pet_state, "获取助手咔嗒的封面任务状态"),
+            ("/form_meta", self.api_form_meta, "获取封面工坊配置页元数据"),
+            ("/form_libraries", self.api_form_libraries, "获取媒体库选项及标题模板"),
+        ]
+        result = [
+            {"path": path, "endpoint": endpoint, "methods": [method], "auth": "bear",
+             "response_model": response_model, "summary": summary}
+            for method, routes in (("POST", actions), ("GET", reads))
+            for path, endpoint, summary in routes
+        ]
+        result.extend([
+            {"path": "/cover_file", "endpoint": self.api_saved_cover_image, "methods": ["GET"],
+             "auth": "bear", "response_model": None, "summary": "下载已保存封面原图"},
+            {"path": "/saved_cover_image", "endpoint": self.api_saved_cover_image, "methods": ["GET"],
+             "auth": "apikey", "response_model": None, "summary": "获取已保存封面图片"},
+        ])
         # 图片标签带不了登录凭据，动态预览走匿名路由，靠每次生成都换的随机令牌保护，只能取到生成好的预览。
         # 不支持匿名路由的 MoviePilot 版本不注册，页面上仍有内嵌的静态预览
         if self.__supports_anonymous_route():
@@ -960,20 +936,11 @@ class MediaCoverGenerator(_PluginBase):
                 ("/example", self.api_example, "获取风格示例图"),
                 ("/thumb", self.api_thumb, "获取封面缩略图"),
                 ("/cover_raw", self.api_cover_raw, "获取历史封面原图预览"),
+                ("/local_preview", self.api_local_preview, "获取本地生成的风格预览"),
             ):
-                for route_path in (path, path.lstrip("/")):
-                    result.append({
-                        "path": route_path, "endpoint": endpoint, "methods": ["GET"],
-                        "allow_anonymous": True, "response_model": None, "summary": summary,
-                    })
-            for route_path in ("/local_preview", "local_preview"):
                 result.append({
-                    "path": route_path,
-                    "endpoint": self.api_local_preview,
-                    "methods": ["GET"],
-                    "allow_anonymous": True,
-                    "response_model": None,
-                    "summary": "获取本地生成的风格预览",
+                    "path": path, "endpoint": endpoint, "methods": ["GET"],
+                    "allow_anonymous": True, "response_model": None, "summary": summary,
                 })
         return result
 
@@ -1403,18 +1370,20 @@ class MediaCoverGenerator(_PluginBase):
             headers={"Cache-Control": "private, max-age=604800"},
         )
 
-    def api_local_preview(self, token: str = "", index: int = 0, still: int = 0):
+    def api_local_preview(self, token: str = "", index: int = 0, still: int = 0, webp: int = 0):
         """路径只由保存的令牌和序号组成，不接受外部传入的路径。"""
         from fastapi.responses import FileResponse, Response
         meta = self.__local_preview_meta()
         if not meta or not hmac.compare_digest(str(token), meta["token"]) or index not in meta["styles"]:
             return Response(status_code=404)
-        extension = "jpg" if still == 1 else "gif"
+        extension, mime = ("jpg", "image/jpeg") if still == 1 else (
+            ("webp", "image/webp") if webp == 1 else ("gif", "image/gif")
+        )
         target = self.__preview_root() / meta["token"] / f"style_{index}.{extension}"
         if not target.is_file():
             return Response(status_code=404)
-        return FileResponse(path=str(target), media_type="image/jpeg" if still == 1 else "image/gif",
-                            headers={"Cache-Control": "private, max-age=86400"})
+        return FileResponse(path=str(target), media_type=mime,
+                            headers={"Cache-Control": "private, max-age=86400, immutable"})
 
     def api_agent_pet_state(self) -> Dict[str, Any]:
         """
@@ -1492,12 +1461,23 @@ class MediaCoverGenerator(_PluginBase):
                 still = self.__thumbnail(still_path, (320, 180), 62)
             if not still:
                 continue
-            gif_path = folder / f"style_{index}.gif"
-            has_gif = anonymous and gif_path.is_file()
-            revision = gif_path.stat().st_mtime_ns if has_gif else 0
+            asset_url = f"/api/v1/{self.__api_prefix()}/local_preview?token={meta['token']}&index={index}"
+            gif = motion = None
+            if anonymous:
+                try:
+                    revision = (folder / f"style_{index}.gif").stat().st_mtime_ns
+                    gif = f"{asset_url}&v={revision}"
+                except OSError:
+                    pass
+                try:
+                    revision = (folder / f"style_{index}.webp").stat().st_mtime_ns
+                    motion = f"{asset_url}&webp=1&v={revision}"
+                except OSError:
+                    pass
             styles[index] = {
                 "still": still,
-                "gif": f"/api/v1/{self.__api_prefix()}/local_preview?token={meta['token']}&index={index}&v={revision}" if has_gif else None,
+                "gif": gif,
+                "motion": motion,
             }
         if not styles:
             return None
@@ -1610,7 +1590,12 @@ class MediaCoverGenerator(_PluginBase):
             still = image.convert("RGB")
             still.save(folder / f"style_{index}.jpg", quality=88)
         if raw[:3] == b"GIF":
-            (folder / f"style_{index}.gif").write_bytes(raw)
+            source = folder / f"style_{index}.gif"
+            source.write_bytes(raw)
+            try:
+                prepare_lossless_motion(source)
+            except (OSError, ValueError, RuntimeError) as error:
+                logger.warning(f"预览：风格 {index} 的无损缓存未生成，保留原 GIF：{error}")
         return True
 
     def api_saved_cover_image(self, file: str = ""):
@@ -1727,12 +1712,14 @@ class MediaCoverGenerator(_PluginBase):
         others = "、".join(name if name == label else f"{name}（{label}）" for name, label in labels)
         return f"本插件支持 Emby、Jellyfin 和极影视，MoviePilot 里配置的 {others} 不受支持"
 
-    def __libraries_for_form(self) -> List[Dict[str, str]]:
+    def __libraries_for_form(self, servers: Optional[List[str]] = None) -> List[Dict[str, str]]:
         """列出所有已配置服务器的媒体库，这样勾选新服务器后无需先保存就能选媒体库。"""
         result: List[Dict[str, str]] = []
         now = time.monotonic()
         for config in self.__server_configs():
             name = config.name
+            if servers is not None and name not in servers:
+                continue
             cached = self._library_cache.get(name)
             if cached and now - cached[0] < LIBRARY_CACHE_SECONDS:
                 result.extend(cached[1])
@@ -2050,30 +2037,12 @@ class MediaCoverGenerator(_PluginBase):
                 image_bytes += self.__dir_size(custom_dir, COVER_NAME_PATTERN)
         return self.__format_size(image_bytes), self.__format_size(self.__dir_size(data_path / "fonts"))
 
-    def __build_page_state(self, *, for_json: bool = False, history_limit_override: int = 0) -> Dict[str, Any]:
-        if self._selected_servers and not self._servers:
-            self.__refresh_missing_servers()
+    def __history_view(self, all_covers, *, for_json: bool, anonymous: bool, visible: int) -> Dict[str, Any]:
         limit = self.__clamp_value(self._covers_page_history_limit, 1, 500, 50,
                                    "covers_page_history_limit[get_page]", int)
-        style_variant, style_index = self.__get_cover_style_parts()
-
-        warnings: List[str] = []
-        if not self._enabled:
-            warnings.append("插件尚未启用，请在设置中启用并保存")
-        if not self._selected_servers:
-            warnings.append(self.__server_hint() or "还没有选择媒体服务器，请在设置中选择并保存")
-        elif not self._servers:
-            warnings.append("已保存媒体服务器选择，但暂不可用；请确认 MoviePilot 中的服务器已启用并连接")
-        if self._title_config_error:
-            warnings.append("标题配置无法解析，暂时只会使用媒体库名称作为标题")
-
-        page_tab = self._page_tab if self._page_tab in {item[0] for item in PAGE_TABS} else "style"
-        all_covers = self.__list_saved_covers()
-        anonymous = self.__supports_anonymous_route()
-        visible_cap = history_limit_override if history_limit_override > 0 else self._history_visible
         history = []
-        if for_json or anonymous or page_tab == "history":
-            for cover in all_covers[:min(limit, visible_cap)]:
+        if visible:
+            for cover in all_covers[:min(limit, visible)]:
                 source = self.__thumb_url(cover, 640) if anonymous else self.__thumbnail(cover["file"])
                 if not source:
                     continue
@@ -2097,18 +2066,18 @@ class MediaCoverGenerator(_PluginBase):
                     })
                 else:
                     history.append({**cover, "src": source, "encoded_name": encoded_name})
+        return {"history": history, "history_total": min(limit, len(all_covers))}
 
+    def __library_view(self, *, all_covers=(), anonymous: bool = False, discover: bool = False) -> Dict[str, Any]:
+        if discover and self._selected_servers and not self._all_libraries:
+            self.__refresh_missing_servers()
+            self._all_libraries = self.__libraries_for_form(self._selected_servers)
         status_map = self.get_data("library_status") or {}
         if not isinstance(status_map, dict):
             status_map = {}
         latest_by_library: Dict[str, Dict[str, Any]] = {}
         for cover in all_covers:
             latest_by_library.setdefault(cover["library"], cover)
-
-        if not self._all_libraries and self._selected_servers:
-            # 插件加载时媒体服务器不可用，这里补一次（带缓存，不会每次刷新都请求）
-            self._all_libraries = [library for library in self.__libraries_for_form()
-                                   if library["server"] in self._selected_servers]
 
         libraries = []
         for library in self._all_libraries:
@@ -2133,6 +2102,38 @@ class MediaCoverGenerator(_PluginBase):
                 entry_dict["own_variant"], entry_dict["own_index"] = own_variant, own_index
             libraries.append(entry_dict)
         style_target = self._style_target if any(item["key"] == self._style_target for item in libraries) else ""
+        return {
+            "libraries": libraries,
+            "library_active": sum(1 for library in libraries if library["active"]),
+            "style_target": style_target,
+            "libraries_pending": bool(self._selected_servers and not self._all_libraries),
+        }
+
+    def __maintenance_view(self) -> Dict[str, Any]:
+        image_cache, font_cache = self.__cache_sizes()
+        return {"checks": self.__page_checks(), "cache_images": image_cache, "cache_fonts": font_cache}
+
+    def __page_warnings(self) -> List[str]:
+        warnings = []
+        if not self._enabled:
+            warnings.append("插件尚未启用，请在设置中启用并保存")
+        if not self._selected_servers:
+            warnings.append(self.__server_hint() or "还没有选择媒体服务器，请在设置中选择并保存")
+        elif not self._servers:
+            warnings.append("已保存媒体服务器选择，但暂不可用；请确认 MoviePilot 中的服务器已启用并连接")
+        if self._title_config_error:
+            warnings.append("标题配置无法解析，暂时只会使用媒体库名称作为标题")
+        return warnings
+
+    def __build_page_state(self, *, for_json: bool = False, history_limit_override: int = 0,
+                           summary_only: bool = False, include_preview: bool = True) -> Dict[str, Any]:
+        if not summary_only and self._selected_servers and not self._servers:
+            self.__refresh_missing_servers()
+        style_variant, style_index = self.__get_cover_style_parts()
+        page_tab = self._page_tab if self._page_tab in {item[0] for item in PAGE_TABS} else "style"
+        anonymous = self.__supports_anonymous_route()
+        all_covers = () if summary_only else self.__list_saved_covers()
+        library_view = self.__library_view(all_covers=all_covers, anonymous=anonymous, discover=not summary_only)
 
         # 先读运行状态再读结果：任务恰好在两次读取之间结束时，也不会显示空闲却配上一轮的结果
         task = dict(self._task)
@@ -2141,8 +2142,7 @@ class MediaCoverGenerator(_PluginBase):
         current_raw = str(task.get("current") or "")
         task["library"] = current_raw.split("：", 1)[-1].replace("（入库更新）", "").strip()
         last_time, last_message = self.__run_summary()
-        image_cache, font_cache = self.__cache_sizes()
-        local_preview = self.__local_preview_context() if (for_json or page_tab == "style") else None
+        local_preview = self.__local_preview_context() if include_preview and (for_json or page_tab == "style") else None
         if for_json and local_preview and isinstance(local_preview.get("styles"), dict):
             local_preview = {
                 **local_preview,
@@ -2160,35 +2160,46 @@ class MediaCoverGenerator(_PluginBase):
             "local_preview": local_preview,
             "api_prefix": self.__api_prefix(),
             "enabled": self._enabled,
-            "warnings": warnings,
+            "warnings": self.__page_warnings(),
             "style_index": style_index,
             "style_variant": style_variant,
-            "style_target": style_target,
             "style_count": STYLE_COUNT,
             "task": task,
             "page_tab": page_tab,
-            "libraries": libraries,
-            "library_active": sum(1 for library in libraries if library["active"]),
             "last_run_text": last_time,
             "last_result": last_message,
-            "history": history,
-            "history_total": min(limit, len(all_covers)),
             "history_limit": self._covers_history_limit_per_library,
-            "checks": self.__page_checks(),
             "clean_armed": self._clean_armed,
-            "cache_images": image_cache,
-            "cache_fonts": font_cache,
+            **library_view,
         }
+        if not summary_only:
+            visible = (history_limit_override or self._history_visible) if (for_json or anonymous or page_tab == "history") else 0
+            state.update(self.__history_view(all_covers, for_json=for_json, anonymous=anonymous, visible=visible))
+            state.update(self.__maintenance_view())
         if for_json:
             state["styles"] = self.__style_catalog_payload()
         else:
             state["hero_image"] = self.__thumbnail(all_covers[0]["file"], (160, 90), 50) if all_covers else None
         return state
 
-    def api_state(self, history_limit: int = 0):
-        """Vue 联邦详情页与仪表盘使用的结构化状态快照。"""
+    def api_state(self, history_limit: int = 0, view: str = "full"):
+        """按界面提供快照，保留旧联邦产物使用的完整状态。"""
         try:
-            data = self.__build_page_state(for_json=True, history_limit_override=max(0, int(history_limit or 0)))
+            if view == "history":
+                data = self.__history_view(self.__list_saved_covers(), for_json=True,
+                                           anonymous=self.__supports_anonymous_route(),
+                                           visible=max(1, history_limit or HISTORY_PAGE_SIZE))
+            elif view == "maintain":
+                data = self.__maintenance_view()
+            elif view in ("libraries", "targets"):
+                data = self.__library_view(all_covers=self.__list_saved_covers() if view == "libraries" else (),
+                                           anonymous=self.__supports_anonymous_route(), discover=True)
+                data["warnings"] = self.__page_warnings()
+            elif view in ("full", "summary", "dashboard"):
+                data = self.__build_page_state(for_json=True, history_limit_override=max(0, history_limit),
+                                               summary_only=view != "full", include_preview=view != "dashboard")
+            else:
+                return self.__api_response(False, "未知的详情视图")
             return self.__api_response(True, "", data)
         except Exception as error:
             logger.error(f"【MediaCoverGenerator】读取状态快照失败: {error}", exc_info=True)
@@ -2216,37 +2227,56 @@ class MediaCoverGenerator(_PluginBase):
             "library_status": status_map,
         })
 
-    def api_form_meta(self):
+    def api_form_meta(self, include_config: bool = True, view: str = "full"):
         """Vue 联邦配置页使用的选项与示例元数据。"""
         try:
-            zh_font_items, en_font_items, _, _ = self.__get_font_presets()
-            saved = self.get_config(getattr(self, "plugin_id", None)) or {}
-            names = dict.fromkeys([*(item.name for item in self.__server_configs()), *self._selected_servers])
-            data = {
-                "plugin_version": self.plugin_version,
-                "source_plugin_slug": self.__source_plugin_slug(),
-                "asset_base": self.__asset_base(),
-                "static_asset_base": f"/api/v1/plugin/file/{self.__source_plugin_slug()}/examples/",
-                "server_items": [{"title": name, "value": name} for name in names],
-                "server_hint": self.__server_hint() or "支持 Emby、Jellyfin 和极影视",
-                "saved_config": saved,
-                "title_example": TITLE_EXAMPLE,
-                "zh_font_items": zh_font_items,
-                "en_font_items": en_font_items,
-                "styles": self.__style_catalog_payload(),
-                "typography_presets": TYPOGRAPHY_PRESETS,
-                "default_model": default_form_model(),
-            }
+            if view not in ("full", "basic", "advanced"):
+                return self.__api_response(False, "未知的设置视图")
+            data: Dict[str, Any] = {}
+            if view in ("full", "basic"):
+                configs = self.__server_configs()
+                names = dict.fromkeys([*(item.name for item in configs), *self._selected_servers])
+                data.update({
+                    "plugin_version": self.plugin_version,
+                    "source_plugin_slug": self.__source_plugin_slug(),
+                    "server_items": [{"title": name, "value": name} for name in names],
+                    "server_hint": (self.__server_hint() if not configs else "") or "支持 Emby、Jellyfin 和极影视",
+                    "style_count": STYLE_COUNT,
+                })
+                if include_config:
+                    data["saved_config"] = self.get_config(getattr(self, "plugin_id", None)) or {}
+                    data["default_model"] = default_form_model()
+            if view in ("full", "advanced"):
+                zh_font_items, en_font_items, _, _ = self.__get_font_presets(resolve_files=False)
+                data.update({
+                    "asset_base": self.__asset_base(),
+                    "static_asset_base": f"/api/v1/plugin/file/{self.__source_plugin_slug()}/examples/",
+                    "title_example": TITLE_EXAMPLE,
+                    "zh_font_items": zh_font_items,
+                    "en_font_items": en_font_items,
+                    "styles": self.__style_catalog_payload(),
+                    "typography_presets": TYPOGRAPHY_PRESETS,
+                })
+            if view == "full" and "default_model" not in data:
+                data["default_model"] = default_form_model()
             return self.__api_response(True, "", data)
         except Exception as error:
             logger.error(f"【MediaCoverGenerator】读取配置元数据失败: {error}", exc_info=True)
             return self.__api_response(False, f"读取配置元数据失败: {error}")
 
-    def api_form_libraries(self):
+    def api_form_libraries(self, servers: Optional[str] = None):
         """
         在设置首屏之外读取媒体库，并为各库提供可独立合并的标题块。
         """
-        libraries = self.__libraries_for_form()
+        selected = None
+        if servers is not None:
+            try:
+                selected = json.loads(servers)
+                if not isinstance(selected, list) or not all(isinstance(name, str) for name in selected):
+                    raise ValueError()
+            except ValueError:
+                return self.__api_response(False, "媒体服务器选项无效")
+        libraries = self.__libraries_for_form(selected) if selected != [] else []
         return self.__api_response(True, "", {"library_items": [
             {"title": item["name"], "value": item["value"], "server": item["server"],
              "name": item["library"], "template": self.__title_config_from_libraries([item], existing="")}

@@ -1,8 +1,7 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import '../styles/workshop.css'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { unwrapEnvelope, usePluginHost } from '../utils/host'
-import StyleGallery from './StyleGallery.vue'
+import { scheduleBackground } from '../utils/background'
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) },
@@ -14,6 +13,7 @@ const props = defineProps({
   inline: { type: Boolean, default: false },
   saving: { type: Boolean, default: false },
   saveError: { type: String, default: '' },
+  initialMeta: { type: Promise, default: null },
 })
 
 const emit = defineEmits(['save', 'close', 'switch', 'layout'])
@@ -31,6 +31,15 @@ const CONFIG_TABS = [
   { key: 'storage', label: '目录与历史', icon: 'mdi-folder-outline' },
 ]
 
+const PANEL_LOADERS = {
+  style: () => import('./ConfigStyle.vue'),
+  title: () => import('./ConfigTitle.vue'),
+  typography: () => import('./ConfigTypography.vue'),
+  motion: () => import('./ConfigMotion.vue'),
+  storage: () => import('./ConfigStorage.vue'),
+}
+const METADATA_PANELS = new Set(['style', 'title', 'typography'])
+
 const CRON_PRESETS = [
   { label: '每天 03:00', value: '0 3 * * *' },
   { label: '每周一 03:00', value: '0 3 * * 1' },
@@ -38,43 +47,10 @@ const CRON_PRESETS = [
   { label: '清空', value: '' },
 ]
 
-const COLOR_SWATCHES = ['#58DDA3', '#2FA97C', '#3B82F6', '#8B5CF6', '#EC4899', '#F59E0B', '#EF4444', '#B5845C']
-
 const SORT_ITEMS = [
   { title: '随机', value: 'Random' },
   { title: '最新入库', value: 'DateCreated' },
   { title: '最新发行', value: 'PremiereDate' },
-]
-
-const RESOLUTION_ITEMS = [
-  { title: '1080p（1920×1080）', value: '1080p' },
-  { title: '720p（1280×720，推荐）', value: '720p' },
-  { title: '480p（854×480）', value: '480p' },
-]
-
-const PRIMARY_ITEMS = [
-  { title: '自动匹配（推荐）', value: 'auto' },
-  { title: '强制横版背景图', value: false },
-  { title: '强制竖版海报', value: true },
-]
-
-const BG_COLOR_MODES = [
-  { title: '风格默认', value: 'auto' },
-  { title: '从图片提取', value: 'image' },
-  { title: '统一使用自定义颜色', value: 'custom' },
-  { title: '从标题配置读取', value: 'config' },
-]
-
-const ANIM_RES_ITEMS = [
-  { title: '480×270（最清晰，部分客户端会变静态）', value: '480x270' },
-  { title: '400×225（推荐）', value: '400x225' },
-  { title: '320×180（体积最小，兼容最好）', value: '320x180' },
-]
-
-const ANIM_COLOR_ITEMS = [
-  { title: '256 色（画质最好）', value: 'off' },
-  { title: '192 色（推荐）', value: 'medium' },
-  { title: '96 色（体积最小）', value: 'strong' },
 ]
 
 const NULLABLE_NUMERIC_KEYS = [
@@ -93,7 +69,18 @@ const loadingMeta = ref(true)
 const metaError = ref('')
 const loadingLibraries = ref(false)
 const librariesError = ref('')
-const showTitleRequirements = ref(false)
+const loadedLibraryKey = ref(null)
+let libraryRequest = null
+let basicRequest = null
+let usedInitialMeta = false
+let advancedRequest = null
+let stopWarmup = null
+let disposed = false
+const basicReady = ref(false)
+const advancedReady = ref(false)
+const loadedPanels = shallowReactive({})
+const panelRequests = new Map()
+const panelError = ref(false)
 const persistedConfig = ref(null)
 const meta = ref({
   plugin_version: '',
@@ -109,7 +96,6 @@ const meta = ref({
   typography_presets: [],
   default_model: {},
 })
-const typeImgFallback = reactive({})
 
 const draft = reactive({
   enabled: true,
@@ -187,10 +173,24 @@ function hydrateDraft(sourceConfig) {
 }
 
 const selectedStyleIndex = computed(() => parseStyleIndex(draft.cover_style_base, draft.cover_style))
+const libraryKey = computed(() => JSON.stringify([...draft.selected_servers].sort()))
+const panelProps = computed(() => ({
+  style: { draft, meta: meta.value, host, selectedStyleIndex: selectedStyleIndex.value, selectStyleIndex, setStyleVariant },
+  title: { draft, meta: meta.value, host, loadingLibraries: loadingLibraries.value, librariesError: librariesError.value, handleTitleTemplate },
+  typography: { draft, meta: meta.value, host },
+  motion: { draft },
+  storage: { draft },
+}))
 
 const filteredLibraryItems = computed(() => {
   const servers = Array.isArray(draft.selected_servers) ? draft.selected_servers : []
   return (meta.value.library_items || []).filter(item => !item.server || servers.includes(item.server))
+})
+
+const librarySelectItems = computed(() => {
+  const items = filteredLibraryItems.value
+  const known = new Set(items.map(item => item.value))
+  return [...items, ...draft.include_libraries.filter(value => !known.has(value)).map(value => ({ title: value, value }))]
 })
 
 const cronError = computed(() => {
@@ -211,42 +211,6 @@ function setStyleVariant(variant) {
   draft.cover_style_variant = variant === 'static' ? 'static' : 'animated'
   draft.cover_style = `${draft.cover_style_variant}_${selectedStyleIndex.value}`
   host.haptic('light')
-}
-
-function isPresetActive(preset) {
-  if (draft.zh_font_custom || draft.en_font_custom) return false
-  return Object.entries(preset.values || {}).every(([k, v]) => draft[k] === v)
-}
-
-function applyTypographyPreset(preset) {
-  Object.entries(preset.values || {}).forEach(([k, v]) => {
-    draft[k] = v
-  })
-  draft.zh_font_custom = ''
-  draft.en_font_custom = ''
-  if (preset.key === 'auto') {
-    NULLABLE_NUMERIC_KEYS.forEach(k => {
-      draft[k] = null
-    })
-    draft.title_scale = 1.0
-  }
-  host.haptic('light')
-}
-
-function typePreviewUrl(key) {
-  if (typeImgFallback[key] && meta.value.static_asset_base) {
-    return `${meta.value.static_asset_base}type_${key}.webp`
-  }
-  if (meta.value.asset_base) {
-    return host.normalizePluginUrl(`${meta.value.asset_base}type_${key}.webp`)
-  }
-  return meta.value.static_asset_base ? `${meta.value.static_asset_base}type_${key}.webp` : ''
-}
-
-function onTypeImgError(key) {
-  if (!typeImgFallback[key] && meta.value.static_asset_base) {
-    typeImgFallback[key] = true
-  }
 }
 
 function fillTitleFromLibraries() {
@@ -281,11 +245,6 @@ function fillTitleFromLibraries() {
     return
   }
   draft.title_config = [lines.join('\n'), ...blocks].filter(Boolean).join('\n\n') + '\n'
-  host.haptic('light')
-}
-
-function fillTitleExample() {
-  showTitleRequirements.value = !showTitleRequirements.value
   host.haptic('light')
 }
 
@@ -337,7 +296,7 @@ function buildCompleteConfig() {
 }
 
 function handleSave() {
-  if (props.saving || loadingMeta.value || metaError.value || !persistedConfig.value) return
+  if (props.saving || !persistedConfig.value) return
   if (cronError.value) {
     activeTab.value = 'basic'
     host.haptic('error')
@@ -349,40 +308,150 @@ function handleSave() {
 }
 
 async function loadMeta() {
+  if (basicRequest || disposed) return
   loadingMeta.value = true
   metaError.value = ''
+  const request = new AbortController()
+  basicRequest = request
   try {
-    const raw = await host.apiGet('form_meta')
+    const needsConfig = !persistedConfig.value
+    const initial = !usedInitialMeta && props.initialMeta
+    usedInitialMeta = true
+    const raw = await (initial || host.apiGet('form_meta', {
+      params: { view: 'basic', include_config: needsConfig }, signal: request.signal,
+    }))
+    if (request.signal.aborted) return
     const data = unwrapEnvelope(raw)
-    if (!data?.saved_config || typeof data.saved_config !== 'object') throw new Error('未能确认已保存的插件配置')
+    if (!Array.isArray(data?.server_items)) throw new Error('无法加载配置选项')
     const { saved_config: savedConfig, ...metadata } = data
-    meta.value = { ...meta.value, ...metadata }
-    persistedConfig.value = { ...props.initialConfig, ...savedConfig }
-    hydrateDraft(persistedConfig.value)
-    void loadLibraries()
+    if (needsConfig && !persistedConfig.value) {
+      if (!savedConfig || typeof savedConfig !== 'object' || Array.isArray(savedConfig)) {
+        throw new Error('未能确认已保存的插件配置')
+      }
+      meta.value = { ...meta.value, ...metadata }
+      persistedConfig.value = { ...metadata.default_model, ...savedConfig }
+      hydrateDraft(persistedConfig.value)
+    } else {
+      meta.value = { ...meta.value, ...metadata }
+    }
+    basicReady.value = true
+    await nextTick()
+    queueBasicWarmup()
   } catch (error) {
-    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return
+    if (request.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') return
     metaError.value = error?.message || '无法加载配置选项'
   } finally {
+    basicRequest = null
     loadingMeta.value = false
   }
 }
 
-async function loadLibraries() {
-  if (loadingLibraries.value) return
+function loadLibraries() {
+  const key = libraryKey.value
+  if (!draft.selected_servers.length || key === loadedLibraryKey.value) return Promise.resolve(true)
+  if (libraryRequest) return libraryRequest.promise
+  const request = { controller: new AbortController() }
+  libraryRequest = request
   loadingLibraries.value = true
   librariesError.value = ''
+  request.promise = fetchLibraries(key, request)
+  return request.promise
+}
+
+async function fetchLibraries(key, request) {
+  const { signal } = request.controller
   try {
-    const data = unwrapEnvelope(await host.apiGet('form_libraries'))
+    const data = unwrapEnvelope(await host.apiGet('form_libraries', { params: { servers: key }, signal }))
+    if (signal.aborted) return false
     if (!Array.isArray(data?.library_items)) throw new Error('无法加载媒体库')
     meta.value.library_items = data.library_items
+    loadedLibraryKey.value = key
+    return true
   } catch (error) {
-    if (error?.name !== 'AbortError' && error?.code !== 'ABORTED') {
+    if (!signal.aborted && error?.name !== 'AbortError' && error?.code !== 'ABORTED') {
       librariesError.value = error?.message || '无法加载媒体库'
     }
+    return false
   } finally {
-    loadingLibraries.value = false
+    if (libraryRequest === request) {
+      libraryRequest = null
+      loadingLibraries.value = false
+    }
   }
+}
+
+function loadAdvancedMetadata() {
+  if (advancedReady.value) return Promise.resolve()
+  if (advancedRequest) return advancedRequest
+  advancedRequest = host.apiGet('form_meta', { params: { view: 'advanced', include_config: false } })
+    .then(unwrapEnvelope)
+    .then(data => {
+      if (!Array.isArray(data?.styles)) throw new Error('无法加载高级设置选项')
+      if (!disposed) {
+        meta.value = { ...meta.value, ...data }
+        advancedReady.value = true
+      }
+    })
+    .finally(() => { advancedRequest = null })
+  return advancedRequest
+}
+
+function loadPanel(tab) {
+  if (loadedPanels[tab]) return Promise.resolve()
+  if (!panelRequests.has(tab)) {
+    const request = PANEL_LOADERS[tab]()
+      .then(module => { if (!disposed) loadedPanels[tab] = module.default })
+      .finally(() => panelRequests.delete(tab))
+    panelRequests.set(tab, request)
+  }
+  return panelRequests.get(tab)
+}
+
+function panelReady(tab) {
+  return !METADATA_PANELS.has(tab) || advancedReady.value
+}
+
+async function loadActivePanel() {
+  const tab = activeTab.value
+  panelError.value = false
+  if (tab === 'basic' || !persistedConfig.value) return
+  try {
+    await Promise.all([loadPanel(tab), METADATA_PANELS.has(tab) && loadAdvancedMetadata()])
+  } catch {
+    if (!disposed && activeTab.value === tab) panelError.value = true
+  }
+}
+
+function queueBasicWarmup() {
+  if (!basicReady.value || disposed || stopWarmup) return
+  stopWarmup = scheduleBackground(() => {
+    stopWarmup = null
+    void loadLibraries().then(ready => {
+      if (ready && !disposed) queueAdvancedWarmup()
+    })
+  })
+}
+
+const attemptedPanels = new Set()
+let attemptedAdvanced = false
+
+function queueAdvancedWarmup() {
+  if (disposed || stopWarmup || (draft.selected_servers.length && loadedLibraryKey.value !== libraryKey.value)) return
+  const needsMetadata = !advancedReady.value && !attemptedAdvanced
+  const tab = Object.keys(PANEL_LOADERS).find(key => !loadedPanels[key] && !attemptedPanels.has(key))
+  if (!needsMetadata && !tab) return
+  stopWarmup = scheduleBackground(() => {
+    stopWarmup = null
+    if (needsMetadata) attemptedAdvanced = true
+    else attemptedPanels.add(tab)
+    const request = needsMetadata ? loadAdvancedMetadata() : loadPanel(tab)
+    void request.catch(() => {}).finally(queueAdvancedWarmup)
+  })
+}
+
+async function handleTitleTemplate() {
+  const key = libraryKey.value
+  if (await loadLibraries() && key === libraryKey.value && !disposed) fillTitleFromLibraries()
 }
 
 function handleBackPress() {
@@ -402,10 +471,35 @@ defineExpose({ onBack: handleBackPress, focusHeading })
 watch(
   () => props.initialConfig,
   next => {
-    if (!persistedConfig.value) hydrateDraft(next)
+    if (!persistedConfig.value && next && Object.keys(next).length) {
+      persistedConfig.value = { ...next }
+      hydrateDraft(persistedConfig.value)
+      meta.value.server_items = draft.selected_servers.map(name => ({ title: name, value: name }))
+    }
   },
   { deep: true, immediate: true },
 )
+
+watch(libraryKey, () => {
+  stopWarmup?.()
+  stopWarmup = null
+  libraryRequest?.controller.abort()
+  libraryRequest = null
+  loadingLibraries.value = false
+  librariesError.value = ''
+  loadedLibraryKey.value = null
+  meta.value.library_items = []
+  nextTick(queueBasicWarmup)
+}, { flush: 'sync' })
+
+watch([activeTab, persistedConfig], () => { void loadActivePanel() })
+
+onBeforeUnmount(() => {
+  disposed = true
+  stopWarmup?.()
+  basicRequest?.abort()
+  libraryRequest?.controller.abort()
+})
 
 onMounted(() => {
   if (!props.inline) {
@@ -557,7 +651,7 @@ onMounted(() => {
               <VSwitch
                 v-model="draft.rotate_style"
                 label="定时轮换风格"
-                :hint="`每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.styles.length || 16} 款循环`"
+                :hint="`每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.style_count || 16} 款循环`"
                 persistent-hint
                 :color="ACCENT"
               />
@@ -585,6 +679,7 @@ onMounted(() => {
                 v-model="draft.selected_servers"
                 label="媒体服务器"
                 :items="meta.server_items"
+                :loading="loadingMeta"
                 :hint="meta.server_hint"
                 persistent-hint
                 multiple
@@ -613,7 +708,8 @@ onMounted(() => {
               <VSelect
                 v-model="draft.include_libraries"
                 label="批量更新的媒体库"
-                :items="filteredLibraryItems"
+                :items="librarySelectItems"
+                :loading="loadingLibraries"
                 hint="留空表示全部媒体库；电视直播不包含在内，需要时单独勾选"
                 persistent-hint
                 multiple
@@ -623,420 +719,34 @@ onMounted(() => {
                 density="comfortable"
                 variant="outlined"
                 :color="ACCENT"
-              />
-            </VCol>
-          </VRow>
-        </div>
-      </section>
-
-      <!-- 2. 风格 -->
-      <section v-if="activeTab === 'style'" role="tabpanel">
-        <div class="mcg-section">
-          <div class="mcg-bar">
-            <div class="mcg-section-head mb-0">
-              <div class="mcg-section-title">封面风格</div>
-              <div class="mcg-section-note">这里是所有媒体库的默认风格；保存后也可以在详情页给某个媒体库单独换风格</div>
-            </div>
-            <div class="mcg-seg" role="group" aria-label="默认封面形态">
-              <button
-                type="button"
-                class="mcg-seg-item"
-                :class="{ 'mcg-seg-item--on': draft.cover_style_variant === 'animated' }"
-                @click="setStyleVariant('animated')"
+                @update:menu="open => { if (open) loadLibraries() }"
               >
-                <span>动态</span>
-                <span class="mcg-rec">推荐</span>
-              </button>
-              <button
-                type="button"
-                class="mcg-seg-item"
-                :class="{ 'mcg-seg-item--on': draft.cover_style_variant === 'static' }"
-                @click="setStyleVariant('static')"
-              >
-                <span>静态</span>
-              </button>
-            </div>
-          </div>
-
-          <StyleGallery
-            :styles="meta.styles"
-            :selected-index="selectedStyleIndex"
-            :variant="draft.cover_style_variant"
-            :asset-base="meta.asset_base"
-            :static-asset-base="meta.static_asset_base"
-            :normalize-url="host.normalizePluginUrl"
-          :viewport-only="host.isAppRuntime.value"
-            @select="selectStyleIndex"
-          />
-        </div>
-
-        <div v-if="draft.cover_style_variant === 'static'" class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">静态图输出</div>
-            <div class="mcg-section-note">动态封面尺寸请在「GIF 动图」页调整</div>
-          </div>
-          <VRow>
-            <VCol cols="12" md="6">
-              <VSelect
-                v-model="draft.resolution"
-                label="分辨率"
-                :items="RESOLUTION_ITEMS"
-                prepend-inner-icon="mdi-aspect-ratio"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" md="6">
-              <VSelect
-                v-model="draft.use_primary"
-                label="素材图片偏好"
-                :items="PRIMARY_ITEMS"
-                hint="默认按风格自动匹配海报或横版背景图"
-                persistent-hint
-                prepend-inner-icon="mdi-image-filter-frames"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-          </VRow>
-        </div>
-
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">点缀色</div>
-            <div class="mcg-section-note">标题线条、胶囊标签等处使用的颜色；海报系列默认跟随每张海报主色</div>
-          </div>
-          <VRow>
-            <VCol cols="12" md="6">
-              <VSelect
-                v-model="draft.bg_color_mode"
-                label="颜色来源"
-                :items="BG_COLOR_MODES"
-                prepend-inner-icon="mdi-eyedropper-variant"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" md="6">
-              <VTextField
-                v-model="draft.color_ratio"
-                label="底色和压暗强度"
-                hint="0 到 1，默认 0.8。越大底色越贴近图片色调，图上压暗越重"
-                persistent-hint
-                type="number"
-                min="0"
-                max="1"
-                step="0.05"
-                prepend-inner-icon="mdi-format-color-fill"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol v-if="draft.bg_color_mode === 'custom'" cols="12">
-              <VTextField
-                v-model="draft.custom_bg_color"
-                label="自定义颜色"
-                placeholder="#58DDA3"
-                hint="支持 #十六进制、rgb(...)、颜色英文名"
-                persistent-hint
-                prepend-inner-icon="mdi-eyedropper"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-              <div class="mcg-swatch-row">
-                <button
-                  v-for="hex in COLOR_SWATCHES"
-                  :key="hex"
-                  type="button"
-                  class="mcg-swatch"
-                  :class="{ 'mcg-swatch--on': String(draft.custom_bg_color || '').toUpperCase() === hex }"
-                  :style="{ backgroundColor: hex }"
-                  :aria-label="`选择颜色 ${hex}`"
-                  @click="draft.custom_bg_color = hex"
-                />
-              </div>
-              <VColorPicker
-                v-model="draft.custom_bg_color"
-                mode="hexa"
-                show-swatches
-                hide-inputs
-                elevation="0"
-                class="mt-3"
-                style="background: transparent;"
-              />
+                <template #no-data>
+                  <div class="mcg-section-note px-4 py-2" role="status">
+                    {{ loadingLibraries ? '正在读取媒体库…' : librariesError ? '读取失败，重新打开列表可重试' : draft.selected_servers.length ? '没有可选的媒体库' : '请先选择媒体服务器' }}
+                  </div>
+                </template>
+              </VSelect>
+              <div v-if="librariesError" class="mcg-section-note" role="alert">{{ librariesError }}，重新打开列表可重试。</div>
             </VCol>
           </VRow>
         </div>
       </section>
 
-      <!-- 3. 标题 -->
-      <section v-if="activeTab === 'title'" role="tabpanel">
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">封面标题（YAML）</div>
-            <div class="mcg-section-note">未配置的媒体库直接使用媒体库名称，副标题留空；第三项可选点缀色</div>
-          </div>
-          <div class="mcg-banner-actions mb-3">
-            <button type="button" class="mcg-action-btn mcg-action-btn--sm" :disabled="loadingLibraries" @click="librariesError ? loadLibraries() : fillTitleFromLibraries()">
-              <VIcon icon="mdi-auto-fix" size="15" aria-hidden="true" />
-              <span>{{ loadingLibraries ? '加载媒体库…' : librariesError ? '重试加载媒体库' : '标题模板' }}</span>
-            </button>
-            <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="fillTitleExample">
-              <VIcon icon="mdi-text-box-outline" size="15" aria-hidden="true" />
-              <span>填写要求</span>
-            </button>
-          </div>
-          <pre v-if="showTitleRequirements" class="mb-3" style="white-space: pre-wrap">{{ meta.title_example }}</pre>
-          <VTextarea
-            v-model="draft.title_config"
-            class="mcg-yaml-field"
-            label="媒体库标题配置"
-            rows="12"
-            auto-grow
-            variant="outlined"
-            :color="ACCENT"
-            spellcheck="false"
-          />
-        </div>
-      </section>
-
-      <!-- 4. 字体排版 -->
-      <section v-if="activeTab === 'typography'" role="tabpanel">
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">字体搭配</div>
-            <div class="mcg-section-note">每款风格都有设计好的字体和字号；选「跟随风格」会恢复原始排版参数</div>
-          </div>
-          <div class="mcg-gallery">
-            <button
-              v-for="preset in meta.typography_presets"
-              :key="preset.key"
-              type="button"
-              class="mcg-style-card"
-              :class="{ 'mcg-style-card--on': isPresetActive(preset) }"
-              :aria-pressed="isPresetActive(preset)"
-              @click="applyTypographyPreset(preset)"
-            >
-              <div class="mcg-style-media">
-                <img
-                  :src="typePreviewUrl(preset.key)"
-                  :alt="preset.name"
-                  loading="lazy"
-                  decoding="async"
-                  @error="onTypeImgError(preset.key)"
-                >
-                <span v-if="isPresetActive(preset)" class="mcg-flag">使用中</span>
-              </div>
-              <div class="mcg-style-meta">
-                <div class="mcg-style-name">
-                  <span>{{ preset.name }}</span>
-                  <span v-if="preset.recommended" class="mcg-rec">推荐</span>
-                </div>
-                <div class="mcg-style-desc">{{ preset.desc }}</div>
-              </div>
-            </button>
-          </div>
-        </div>
-
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">字体选择</div>
-            <div class="mcg-section-note">内置字体会自动下载；也可以填字体链接或容器内的本地路径</div>
-          </div>
-          <VRow>
-            <VCol cols="12" md="6">
-              <VSelect
-                v-model="draft.zh_font_preset"
-                label="主标题字体"
-                :items="meta.zh_font_items"
-                hint="标题含中文时请选中文字体"
-                persistent-hint
-                prepend-inner-icon="mdi-ideogram-cjk"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" md="6">
-              <VSelect
-                v-model="draft.en_font_preset"
-                label="副标题字体"
-                :items="meta.en_font_items"
-                hint="副标题含中文而字体不支持时会自动切换"
-                persistent-hint
-                prepend-inner-icon="mdi-format-font"
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" md="6">
-              <VTextField
-                v-model="draft.zh_font_custom"
-                label="自定义主标题字体"
-                hint="链接或本地路径，留空使用上面选择"
-                persistent-hint
-                prepend-inner-icon="mdi-link-variant"
-                density="comfortable"
-                variant="outlined"
-                clearable
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" md="6">
-              <VTextField
-                v-model="draft.en_font_custom"
-                label="自定义副标题字体"
-                hint="链接或本地路径，留空使用上面选择"
-                persistent-hint
-                prepend-inner-icon="mdi-link-variant"
-                density="comfortable"
-                variant="outlined"
-                clearable
-                :color="ACCENT"
-              />
-            </VCol>
-          </VRow>
-        </div>
-
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">精细调整</div>
-            <div class="mcg-section-note">以 1080p 为基准等比缩放；全部留空即跟随各风格默认排版</div>
-          </div>
-          <VRow>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.title_scale" label="整体缩放" hint="默认 1.0" persistent-hint type="number" min="0.1" step="0.05" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.zh_font_size" label="主标题字号" hint="留空跟随风格" persistent-hint type="number" min="1" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.en_font_size" label="副标题字号" hint="留空跟随风格" persistent-hint type="number" min="1" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.zh_letter_spacing" label="主标题字距" hint="字号百分比，可负" persistent-hint type="number" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.en_letter_spacing" label="副标题字距" hint="字号百分比，可负" persistent-hint type="number" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.title_spacing" label="主副标题间距" hint="留空跟随风格" persistent-hint type="number" min="0" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.en_line_spacing" label="副标题行距" hint="折行时使用" persistent-hint type="number" min="0" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.zh_font_offset" label="标题上下偏移" hint="上移填负值" persistent-hint type="number" clearable density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.blur_size" label="背景虚化强度" hint="默认 50" persistent-hint type="number" min="0" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-          </VRow>
-        </div>
-      </section>
-
-      <!-- 5. GIF 动图 -->
-      <section v-if="activeTab === 'motion'" role="tabpanel">
-        <div class="mcg-banner">
-          <div class="mcg-banner-text">
-            Hills、yamby、小幻影视都能播放。客户端请求宽度小于动图宽度时，Emby 会压成静态图，因此尺寸越小越容易动起来。首帧即完整封面，容器内无 ffmpeg 时自动退回静态封面。
-          </div>
-        </div>
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">GIF 动图参数</div>
-            <div class="mcg-section-note">仅在使用动态封面时生效，320×180 一张通常 1.5–3.5 MB</div>
-          </div>
-          <VRow>
-            <VCol cols="12" md="4">
-              <VSelect v-model="draft.animation_resolution" label="尺寸" :items="ANIM_RES_ITEMS" prepend-inner-icon="mdi-aspect-ratio" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="12" md="4">
-              <VSelect v-model="draft.animation_reduce_colors" label="颜色数量" :items="ANIM_COLOR_ITEMS" prepend-inner-icon="mdi-palette-outline" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="12" md="4">
-              <VTextField v-model="draft.animation_image_count" label="轮播图片数量" hint="3 到 12 张，默认 6" persistent-hint type="number" min="3" max="12" prepend-inner-icon="mdi-image-multiple" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6">
-              <VTextField v-model="draft.animation_duration" label="循环时长（秒）" hint="默认 12，范围 1–60" persistent-hint type="number" min="1" max="60" prepend-inner-icon="mdi-clock-outline" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6">
-              <VTextField v-model="draft.animation_fps" label="帧率" hint="默认 15，范围 1–30" persistent-hint type="number" min="1" max="30" prepend-inner-icon="mdi-speedometer" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-          </VRow>
-        </div>
-      </section>
-
-      <!-- 6. 目录与历史 -->
-      <section v-if="activeTab === 'storage'" role="tabpanel">
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">自定义图片</div>
-            <div class="mcg-section-note">不想用媒体库图片时可指定自己的素材目录（与媒体库同名的子目录）</div>
-          </div>
-          <VRow>
-            <VCol cols="12">
-              <VTextField
-                v-model="draft.covers_input"
-                label="自定义图片目录"
-                hint="如 /mnt/custom/电影/a.jpg 则填 /mnt/custom，插件不会改动该目录"
-                persistent-hint
-                prepend-inner-icon="mdi-folder-image"
-                clearable
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-          </VRow>
-        </div>
-
-        <div class="mcg-section">
-          <div class="mcg-section-head">
-            <div class="mcg-section-title">历史封面</div>
-            <div class="mcg-section-note">生成结果的本地备份，可在详情页查看、下载、保存到相册或删除</div>
-          </div>
-          <VRow>
-            <VCol cols="12" md="4">
-              <VSwitch v-model="draft.save_recent_covers" label="保存生成的封面" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.covers_history_limit_per_library" label="每个媒体库保留" hint="1 到 100 张，默认 10" persistent-hint type="number" min="1" max="100" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="6" md="4">
-              <VTextField v-model="draft.covers_page_history_limit" label="详情页最多显示" hint="1 到 500 张，默认 50" persistent-hint type="number" min="1" max="500" density="comfortable" variant="outlined" :color="ACCENT" />
-            </VCol>
-            <VCol cols="12">
-              <VTextField
-                v-model="draft.covers_output"
-                label="保存目录"
-                hint="留空保存到插件数据目录；清理缓存时只删除插件生成的文件"
-                persistent-hint
-                prepend-inner-icon="mdi-folder-download"
-                clearable
-                density="comfortable"
-                variant="outlined"
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12">
-              <VSwitch
-                v-model="draft.zspace_scheduled_local"
-                label="极空间暂停上传时，定时生成本地 GIF"
-                hint="默认跳过这些库；开启后定时任务会把 GIF 写入保存目录"
-                persistent-hint
-                :color="ACCENT"
-              />
-            </VCol>
-          </VRow>
-        </div>
-      </section>
+      <component
+        :is="loadedPanels[activeTab]"
+        v-else-if="loadedPanels[activeTab] && panelReady(activeTab)"
+        :key="activeTab"
+        v-bind="panelProps[activeTab]"
+      />
+      <div v-else-if="panelError" class="mcg-banner mcg-banner--error" role="alert">
+        <span>无法加载当前设置页签。</span>
+        <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadActivePanel">重试</button>
+      </div>
+      <div v-else class="py-4" role="status">
+        <div class="mcg-section-note">正在打开设置页签…</div>
+        <VSkeletonLoader aria-hidden="true" type="list-item-two-line, article" />
+      </div>
     </template>
 
     <!-- 底部安全区吸底保存栏 -->
@@ -1050,7 +760,7 @@ onMounted(() => {
         <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('close')">
           取消
         </button>
-        <button type="button" class="mcg-action-btn mcg-action-btn--solid" :disabled="saving || loadingMeta || !!metaError || !persistedConfig" @click="handleSave">
+        <button type="button" class="mcg-action-btn mcg-action-btn--solid" :disabled="saving || !persistedConfig" @click="handleSave">
           <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
           <span>{{ saving ? '正在保存…' : '保存设置' }}</span>
         </button>

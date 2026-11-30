@@ -1303,13 +1303,13 @@ ${MOUTHS.map(m=>`.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
  let seen=false;try{seen=host.sessionStorage.getItem('mcgk-hi')==='1';host.sessionStorage.setItem('mcgk-hi','1');}catch{}
  if(!seen){
   // 第一次见面：从左边走进来，拍一下板，挥挥手打招呼
-  if(!reduced&&!nativeStage){const tx=k.x;k.x=-SIZE;k.mode='enter';walk(tx,()=>{if(!k.act)act('wave',1400);});}
+  if(!reduced&&!nativeStage){const tx=k.x;k.x=0;k.mode='enter';walk(tx,()=>{if(!k.act)act('wave',1400);});}
   later(()=>{clap();later(()=>say(GREET,3200,3),330);},700);
   if(dayLine&&mem.note!==dayKey)later(()=>{if(say(dayLine,5200,3)){mem.note=dayKey;saveMem();if(dayAcc==='party')confetti(14);}},5200);
  }
  if(!prefs.hinted)later(()=>{if(say('右键点我有个小菜单：能喂我爆米花，也能让我安静点。',4800,3)){prefs.hinted=1;savePrefs();}},seen?5000:11500);
- if(nativeStage)root.style.transform=`translate(${k.x}px,0px)`;
- findReel();surroundings();if(stage)restoreAnchor();k.raf=host.requestAnimationFrame(tick);sync();later(poll,1500);
+ root.style.transform=`translate(${k.x}px,0px)`;
+ surroundings();if(stage)restoreAnchor();k.raf=host.requestAnimationFrame(tick);later(sync,400);later(poll,1500);
  return k;
 }
 if(window.parent===window)mcgKada(true);

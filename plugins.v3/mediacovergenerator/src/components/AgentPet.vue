@@ -1,6 +1,8 @@
 <script setup>
 import { inject, onBeforeUnmount, onMounted, ref } from 'vue'
 import mountKada from 'virtual:kada-engine'
+import { scheduleBackground } from '../utils/background'
+import { getNativeWorkshopLoaders } from '../utils/nativeWarmup'
 
 const props = defineProps({
   agent: { type: Object, required: true },
@@ -15,6 +17,35 @@ const container = ref(null)
 const cleanups = []
 const requests = new AbortController()
 let kada = null
+let warmupFrame = 0
+let stopWarmup = null
+
+function warmWorkshop(nativeStage) {
+  const connection = navigator.connection
+  if (connection?.saveData || /^(slow-)?2g$/.test(connection?.effectiveType || '')) return
+  const entries = nativeStage
+    ? [async () => {
+      const loaders = await getNativeWorkshopLoaders(props.api, props.pluginId, import.meta.url, requests.signal)
+      if (!requests.signal.aborted) entries.push(...loaders)
+    }]
+    : [() => import('./WorkshopConfig.vue'), () => import('./WorkshopPage.vue')]
+  const loadNext = () => {
+    if (requests.signal.aborted) return
+    if (!entries.length) return
+    if (document.hidden) {
+      document.addEventListener('visibilitychange', loadNext, { once: true, signal: requests.signal })
+      return
+    }
+    stopWarmup = scheduleBackground(() => {
+      stopWarmup = null
+      if (document.hidden) return loadNext()
+      void entries.shift()().catch(() => {}).finally(loadNext)
+    })
+  }
+  warmupFrame = requestAnimationFrame(() => {
+    warmupFrame = requestAnimationFrame(loadNext)
+  })
+}
 
 onMounted(() => {
   const sdk = props.hostSdk ?? injectedSdk
@@ -51,11 +82,14 @@ onMounted(() => {
     kada?.dev.face('happy', 1500)
     kada?.dev.clap()
   }))
+  warmWorkshop(nativeStage)
 })
 
 onBeforeUnmount(() => {
   for (const stop of cleanups) stop()
   requests.abort()
+  cancelAnimationFrame(warmupFrame)
+  stopWarmup?.()
   kada?.destroy()
 })
 </script>

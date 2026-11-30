@@ -1,9 +1,8 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import '../styles/workshop.css'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { extractEnvelopeMessage, unwrapEnvelope, usePluginHost } from '../utils/host'
 import StyleGallery from './StyleGallery.vue'
-import WorkshopConfig from './WorkshopConfig.vue'
+import { scheduleBackground } from '../utils/background'
 
 const props = defineProps({
   api: { type: Object, default: null },
@@ -27,14 +26,32 @@ const TABS = [
   { key: 'maintain', label: '维护', icon: 'mdi-wrench-outline' },
 ]
 
+const SECTION_LOADERS = {
+  libraries: () => import('./DetailLibraries.vue'),
+  history: () => import('./DetailHistory.vue'),
+  maintain: () => import('./DetailMaintain.vue'),
+}
+
 const loading = ref(true)
 const busyAction = ref('')
 const errorText = ref('')
 const inlineFeedback = ref(null)
 const activeTab = ref('style')
 const state = ref(null)
+const sections = ref({})
+const sectionPanels = shallowReactive({})
+const panelRequests = new Map()
+const sectionLoading = ref('')
+const sectionError = ref('')
+const historyLimit = ref(8)
+const galleryReady = ref(false)
+let stopWarmup = null
+let stopSettingsWarmup = null
+const attemptedWarmup = new Set()
 const settingsOpen = ref(false)
 const settingsSaving = ref(false)
+const settingsComponent = shallowRef(null)
+const settingsLoadError = ref('')
 const settingsRef = ref(null)
 const settingsButton = ref(null)
 const settingsError = ref('')
@@ -59,18 +76,46 @@ let pollTimer = null
 let feedbackTimer = null
 let wasRunning = false
 let stateRequest = null
+let sectionRequest = null
+let initialSettingsRequest = null
+const initialSettingsMeta = shallowRef(null)
 let taskRequest = null
 let savedScroll = null
 let disposed = false
 
+async function loadSettingsComponent() {
+  settingsLoadError.value = ''
+  if (settingsComponent.value) return
+  try {
+    const module = await import('./WorkshopConfig.vue')
+    if (!disposed) settingsComponent.value = module.default
+  } catch (error) {
+    if (!disposed) settingsLoadError.value = error?.message || '无法打开设置'
+  }
+}
+
 const task = computed(() => state.value?.task || { running: false, done: 0, total: 0, current: '', library: '' })
 const running = computed(() => Boolean(task.value.running))
 const styles = computed(() => state.value?.styles || [])
-const libraries = computed(() => state.value?.libraries || [])
-const historyItems = computed(() => state.value?.history || [])
-const checks = computed(() => state.value?.checks || [])
+const libraries = computed(() => (activeTab.value === 'libraries' ? sections.value.libraries?.libraries : null) || state.value?.libraries || [])
+const historyItems = computed(() => sections.value.history?.history || [])
+const checks = computed(() => sections.value.maintain?.checks || [])
 const warnings = computed(() => state.value?.warnings || [])
 const localPreview = computed(() => state.value?.local_preview || null)
+
+const sectionProps = computed(() => ({
+  libraries: {
+    libraries: libraries.value, ownStyleCount: ownStyleCount.value, state: state.value, formatStyleLabel,
+    busyAction: busyAction.value, running: running.value, handleResetAllStyles, handleAssignStyles,
+    handleSelectTarget, handleGenerateLibrary, openLibraryCover, host,
+  },
+  history: {
+    historyItems: historyItems.value, state: state.value, historyTotal: sections.value.history?.history_total || 0,
+    historyLimit: historyLimit.value, busyAction: busyAction.value, sectionLoading: sectionLoading.value,
+    host, openLightbox, handleDeleteCover, handleHistoryMore,
+  },
+  maintain: { checks: checks.value, maintenance: sections.value.maintain, busyAction: busyAction.value, handleCleanCache },
+}))
 
 const selectedTarget = computed(() => {
   const key = state.value?.style_target || ''
@@ -141,7 +186,7 @@ const statusNote = computed(() => {
 
 const tabCounts = computed(() => ({
   libraries: libraries.value.length,
-  history: state.value?.history_total || 0,
+  history: sections.value.history?.history_total || 0,
 }))
 
 function formatStyleLabel(index, variant) {
@@ -186,17 +231,22 @@ function resolveFallbackConfirm(answer) {
 
 async function loadState({ silent = false } = {}) {
   if (disposed || settingsOpen.value) return
+  cancelWarmup()
+  cancelSection()
+  stopPolling()
   stateRequest?.abort()
   const request = new AbortController()
   stateRequest = request
   if (!silent) loading.value = true
   errorText.value = ''
   try {
-    const raw = await host.apiGet('state', { signal: request.signal })
+    const raw = await host.apiGet('state', { params: { view: 'summary' }, signal: request.signal })
     if (request.signal.aborted) return
     const data = unwrapEnvelope(raw)
     if (data && typeof data === 'object') {
       state.value = data
+      sections.value = {}
+      attemptedWarmup.clear()
       if (data.task?.running) {
         startPolling()
       } else {
@@ -204,7 +254,6 @@ async function loadState({ silent = false } = {}) {
       }
       wasRunning = Boolean(data.task?.running)
       host.updateCapsule(data)
-      host.syncNativeWidget(data)
     }
   } catch (error) {
     if (request.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') return
@@ -213,6 +262,104 @@ async function loadState({ silent = false } = {}) {
     if (stateRequest === request) {
       stateRequest = null
       loading.value = false
+      if (running.value) startPolling()
+      void loadSection()
+    }
+  }
+}
+
+function cancelWarmup() {
+  stopWarmup?.()
+  stopWarmup = null
+}
+
+function warmSections() {
+  if (!galleryReady.value || stopWarmup || sectionRequest || stateRequest || !state.value || disposed || settingsOpen.value) return
+  const tab = TABS.find(item => item.key !== 'style' && !sections.value[item.key] && !attemptedWarmup.has(item.key))?.key
+  if (!tab) return
+  stopWarmup = scheduleBackground(() => {
+    stopWarmup = null
+    if (sectionRequest || stateRequest || disposed || settingsOpen.value) return
+    attemptedWarmup.add(tab)
+    void loadSection({ tab, background: true })
+  })
+}
+
+function onGalleryReady() {
+  if (!galleryReady.value && host.isAppRuntime.value && host.canSaveConfig.value) {
+    stopSettingsWarmup = scheduleBackground(() => {
+      stopSettingsWarmup = null
+      if (!disposed && !settingsOpen.value) void import('./WorkshopConfig.vue').catch(() => {})
+    })
+  }
+  galleryReady.value = true
+  warmSections()
+}
+
+function loadSectionPanel(tab) {
+  if (!SECTION_LOADERS[tab] || sectionPanels[tab]) return Promise.resolve()
+  if (!panelRequests.has(tab)) {
+    const request = SECTION_LOADERS[tab]()
+      .then(module => { if (!disposed) sectionPanels[tab] = module.default })
+      .finally(() => panelRequests.delete(tab))
+    panelRequests.set(tab, request)
+  }
+  return panelRequests.get(tab)
+}
+
+function cancelSection() {
+  sectionRequest?.controller.abort()
+  sectionRequest = null
+  sectionLoading.value = ''
+  sectionError.value = ''
+}
+
+async function loadSection({ tab = activeTab.value, background = false, force = false, requestedHistoryLimit = historyLimit.value } = {}) {
+  if (!state.value || disposed || settingsOpen.value || stateRequest) return
+  if (!background) {
+    cancelWarmup()
+    sectionError.value = ''
+    if (!force && sectionRequest?.tab === tab) {
+      sectionLoading.value = tab
+      return
+    }
+    cancelSection()
+  }
+  if ((tab === 'style' && !state.value.libraries_pending) || (!force && sections.value[tab] && sectionPanels[tab])) {
+    warmSections()
+    return
+  }
+  const view = tab === 'style' ? 'targets' : tab
+  const request = { tab, controller: new AbortController() }
+  const { signal } = request.controller
+  sectionRequest = request
+  if (!background) sectionLoading.value = tab
+  try {
+    const params = { view }
+    if (view === 'history') params.history_limit = requestedHistoryLimit
+    const [raw] = await Promise.all([
+      host.apiGet('state', { params, signal }),
+      loadSectionPanel(tab),
+    ])
+    const data = unwrapEnvelope(raw)
+    if (signal.aborted) return
+    if (!data || typeof data !== 'object') throw new Error('详情数据不可用')
+    if (view === 'libraries' || view === 'targets') {
+      if (!Array.isArray(data.libraries)) throw new Error('媒体库数据不可用')
+      if (view === 'targets' || (activeTab.value === tab && state.value.libraries_pending)) state.value = { ...state.value, ...data }
+    }
+    if (view === 'history') historyLimit.value = requestedHistoryLimit
+    sections.value = { ...sections.value, [tab]: data }
+  } catch (error) {
+    if (activeTab.value === tab && sectionLoading.value === tab && !signal.aborted && error?.code !== 'ABORTED' && error?.name !== 'AbortError') {
+      sectionError.value = error?.message || '无法加载当前页签，请重试'
+    }
+  } finally {
+    request.controller.abort()
+    if (sectionRequest === request) {
+      sectionRequest = null
+      sectionLoading.value = ''
+      warmSections()
     }
   }
 }
@@ -241,6 +388,12 @@ async function pollTaskState() {
         ...lib,
         status: data.library_status?.[lib.key] ?? lib.status,
       })),
+    }
+    if (sections.value.libraries && data.library_status) {
+      sections.value.libraries = {
+        ...sections.value.libraries,
+        libraries: sections.value.libraries.libraries.map(lib => ({ ...lib, status: data.library_status[lib.key] ?? lib.status })),
+      }
     }
     host.updateCapsule(state.value)
     if (wasRunning && !data.running) {
@@ -285,19 +438,32 @@ function openSettings() {
   savedScroll = scroller ? { element: scroller, top: scroller.scrollTop } : null
   settingsError.value = ''
   settingsOpen.value = true
+  cancelWarmup()
+  stopSettingsWarmup?.()
+  stopSettingsWarmup = null
   stateRequest?.abort()
   stateRequest = null
+  cancelSection()
   stopPolling()
-  void nextTick(() => settingsRef.value?.focusHeading())
+  initialSettingsRequest = new AbortController()
+  initialSettingsMeta.value = host.apiGet('form_meta', { params: { view: 'basic' }, signal: initialSettingsRequest.signal })
+  initialSettingsMeta.value.catch(() => {})
+  void loadSettingsComponent()
 }
 
 async function closeSettings({ saved = false } = {}) {
   if (!settingsOpen.value || disposed || (settingsSaving.value && !saved)) return
   settingsOpen.value = false
+  initialSettingsRequest?.abort()
+  initialSettingsRequest = null
+  initialSettingsMeta.value = null
   const scroll = savedScroll
   savedScroll = null
   if (saved || !state.value) void loadState({ silent: Boolean(state.value) })
-  else if (running.value) startPolling()
+  else {
+    void loadSection()
+    if (running.value) startPolling()
+  }
   await nextTick()
   if (disposed || settingsOpen.value) return
   settingsButton.value?.focus({ preventScroll: true })
@@ -438,7 +604,9 @@ async function handleDeleteCover(item) {
 }
 
 async function handleHistoryMore() {
-  await runPost('history_more', 'history_more?tab=history', { silentSuccess: true })
+  if (sectionLoading.value) return
+  const requestedHistoryLimit = Math.min(sections.value.history?.history_total || historyLimit.value, historyLimit.value + 16)
+  await loadSection({ force: true, requestedHistoryLimit })
 }
 
 async function handleCleanCache(kind) {
@@ -521,11 +689,24 @@ function handleBackPress() {
 defineExpose({ onBack: handleBackPress })
 
 watch(
-  () => props.pluginId,
+  host.pluginId,
   () => {
+    settingsOpen.value = false
+    initialSettingsRequest?.abort()
+    initialSettingsMeta.value = null
+    galleryReady.value = false
+    activeTab.value = 'style'
+    state.value = null
+    sections.value = {}
+    historyLimit.value = 8
+    lightboxItem.value = null
+    stopPolling()
     loadState({ silent: false })
   },
 )
+
+watch(activeTab, () => { void loadSection() })
+watch(settingsRef, instance => instance?.focusHeading())
 
 onMounted(() => {
   emit('layout', { maxWidth: '78rem' })
@@ -539,30 +720,56 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  stopSettingsWarmup?.()
   disposed = true
+  cancelWarmup()
+  initialSettingsRequest?.abort()
   stateRequest?.abort()
+  cancelSection()
   stopPolling()
+  if (fallbackConfirm.value.open) resolveFallbackConfirm(false)
   if (feedbackTimer) window.clearTimeout(feedbackTimer)
 })
 </script>
 
 <template>
-  <WorkshopConfig
-    v-if="settingsOpen"
-    ref="settingsRef"
-    :api="api"
-    :host-sdk="hostSdk"
-    :native-host="nativeHost"
-    :plugin-id="pluginId"
-    :source-plugin-id="sourcePluginId"
-    inline
-    :saving="settingsSaving"
-    :save-error="settingsError"
-    @save="saveSettings"
-    @close="closeSettings()"
-    @switch="closeSettings()"
-  />
-  <div v-else id="mcg-page" class="mcg-shell" :class="{ 'mcg-app-runtime': host.isAppRuntime.value }">
+  <template v-if="settingsOpen">
+    <component
+      :is="settingsComponent"
+      v-if="settingsComponent"
+      ref="settingsRef"
+      :api="api"
+      :host-sdk="hostSdk"
+      :native-host="nativeHost"
+      :plugin-id="pluginId"
+      :source-plugin-id="sourcePluginId"
+      inline
+      :saving="settingsSaving"
+      :save-error="settingsError"
+      :initial-meta="initialSettingsMeta"
+      @save="saveSettings"
+      @close="closeSettings()"
+      @switch="closeSettings()"
+    />
+    <div v-else class="mcg-shell">
+      <div v-if="settingsLoadError" role="alert" class="mcg-banner mcg-banner--error">
+        <span>设置组件加载失败，请重试。</span>
+        <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadSettingsComponent">重试</button>
+      </div>
+      <div v-else role="status">
+        <div class="mcg-section-note">正在打开设置…</div>
+        <VSkeletonLoader aria-hidden="true" type="list-item-two-line, article" />
+      </div>
+      <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="closeSettings()">返回详情页</button>
+    </div>
+  </template>
+  <div
+    id="mcg-page"
+    class="mcg-shell"
+    :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-view-inactive': settingsOpen }"
+    :inert="settingsOpen || undefined"
+    :aria-hidden="settingsOpen || undefined"
+  >
     <!-- 顶部栏 -->
     <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
@@ -763,8 +970,24 @@ onBeforeUnmount(() => {
         </button>
       </nav>
 
+      <div v-if="sectionError" class="mcg-banner mcg-banner--error" role="alert">
+        <div class="mcg-banner-text">{{ sectionError }}</div>
+        <div class="mcg-banner-actions">
+          <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadSection({ force: true })">重试</button>
+        </div>
+      </div>
+      <div v-if="activeTab !== 'style' && sectionLoading === activeTab && !sections[activeTab]" class="py-4" role="status">
+        <div class="mcg-section-note">正在读取{{ TABS.find(tab => tab.key === activeTab)?.label }}…</div>
+        <VSkeletonLoader aria-hidden="true" type="list-item-two-line, article" />
+      </div>
+
       <!-- Tab 1: 风格画廊 -->
-      <section v-if="activeTab === 'style'" role="tabpanel">
+      <section
+        role="tabpanel"
+        :class="{ 'mcg-view-inactive': activeTab !== 'style' }"
+        :inert="activeTab !== 'style' || undefined"
+        :aria-hidden="activeTab !== 'style' || undefined"
+      >
         <div class="mcg-bar">
           <div v-if="libraries.length" class="mcg-targets">
             <span class="mcg-targets-label">应用到</span>
@@ -876,9 +1099,11 @@ onBeforeUnmount(() => {
           :static-asset-base="state.static_asset_base"
           :local-styles="localPreview?.styles || null"
           :normalize-url="host.normalizePluginUrl"
-          :viewport-only="host.isAppRuntime.value"
+          :prime="!galleryReady"
+          :motion-concurrency="host.isAppRuntime.value ? 4 : 6"
           :disabled="Boolean(busyAction)"
           @select="handleSelectStyle"
+          @ready="onGalleryReady"
         />
 
         <!-- 尚未生成本地预览时的底部引导条 -->
@@ -895,273 +1120,12 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- Tab 2: 媒体库管理 -->
-      <section v-else-if="activeTab === 'libraries'" role="tabpanel">
-        <div v-if="!libraries.length" class="mcg-empty">
-          <VIcon icon="mdi-folder-off-outline" size="34" aria-hidden="true" />
-          <div>还没有可用的媒体库，请在设置中选择媒体服务器并保存。</div>
-        </div>
-
-        <template v-else>
-          <div class="mcg-bar">
-            <div class="mcg-lead">
-              <template v-if="ownStyleCount">
-                {{ ownStyleCount }} 个媒体库单独设置了风格，其余跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。
-              </template>
-              <template v-else>
-                所有媒体库都跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。
-              </template>
-              <template v-if="state.rotate_style">
-                {{ state.cron ? ' 定时轮换已开启：每次定时更新各换下一款。' : ' 定时轮换已打开，但尚未设置 Cron 表达式。' }}
-              </template>
-            </div>
-            <div class="mcg-banner-actions">
-              <button
-                v-if="ownStyleCount"
-                type="button"
-                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                :disabled="Boolean(busyAction)"
-                @click="handleResetAllStyles"
-              >
-                <VIcon icon="mdi-restore" size="15" aria-hidden="true" />
-                <span>全部恢复默认</span>
-              </button>
-              <button
-                type="button"
-                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                :disabled="Boolean(busyAction)"
-                @click="handleAssignStyles(false)"
-              >
-                <VIcon icon="mdi-format-list-numbered" size="15" aria-hidden="true" />
-                <span>依次分配 01–{{ String(state.style_count || 16).padStart(2, '0') }}</span>
-              </button>
-              <button
-                v-if="!running"
-                type="button"
-                class="mcg-action-btn mcg-action-btn--sm"
-                :disabled="Boolean(busyAction)"
-                @click="handleAssignStyles(true)"
-              >
-                <VIcon icon="mdi-play" size="15" aria-hidden="true" />
-                <span>分配并生成</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="mcg-libs">
-            <div v-for="lib in libraries" :key="lib.key" class="mcg-lib">
-              <button
-                v-if="lib.thumb"
-                type="button"
-                class="mcg-lib-art mcg-lib-art--clickable"
-                :title="`预览 ${lib.name} 当前封面`"
-                @click="openLibraryCover(lib)"
-              >
-                <img :src="host.normalizePluginUrl(lib.thumb)" :alt="lib.name" loading="lazy">
-              </button>
-              <div v-else class="mcg-lib-art" aria-hidden="true">
-                <VIcon icon="mdi-image-outline" size="22" />
-              </div>
-
-              <div class="mcg-lib-info">
-                <div class="mcg-lib-name" :title="lib.name">{{ lib.name }}</div>
-                <div class="mcg-lib-note" :title="lib.status?.message || ''">
-                  <template v-if="lib.status && !lib.status.ok && lib.status.message">
-                    {{ lib.status.message }}
-                  </template>
-                  <template v-else-if="lib.status">
-                    {{ lib.status.time || '' }} · {{ lib.status.style || '' }}
-                  </template>
-                  <template v-else>
-                    {{ lib.server || '' }} · 尚未生成
-                  </template>
-                </div>
-                <div class="mcg-lib-tags">
-                  <span v-if="lib.own_style" class="mcg-chip mcg-chip--accent">
-                    {{ formatStyleLabel(lib.own_index, lib.own_variant) }}
-                  </span>
-                  <span v-else class="mcg-chip">跟随默认</span>
-
-                  <span
-                    v-if="lib.status"
-                    class="mcg-chip"
-                    :class="{
-                      'mcg-chip--ok': (lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')) === 'uploaded',
-                      'mcg-chip--bad': (lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')) === 'failed',
-                    }"
-                  >
-                    {{
-                      ({ uploaded: '已上传', failed: '失败', local: '已保存到本地', skipped: '已跳过' })[
-                        lib.status.outcome || (lib.status.ok ? 'uploaded' : 'failed')
-                      ] || lib.status.outcome
-                    }}
-                  </span>
-                  <span v-if="!lib.active" class="mcg-chip">不参与批量更新</span>
-                </div>
-              </div>
-
-              <div class="mcg-lib-actions">
-                <button
-                  type="button"
-                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                  :disabled="Boolean(busyAction)"
-                  @click="handleSelectTarget(lib.encoded_key)"
-                >
-                  换风格
-                </button>
-                <button
-                  v-if="!running"
-                  type="button"
-                  class="mcg-action-btn mcg-action-btn--sm"
-                  :disabled="Boolean(busyAction)"
-                  @click="handleGenerateLibrary(lib, 'update')"
-                >
-                  生成
-                </button>
-                <template v-if="!running && lib.zspace">
-                  <button
-                    type="button"
-                    class="mcg-action-btn mcg-action-btn--sm"
-                    :disabled="Boolean(busyAction)"
-                    @click="handleGenerateLibrary(lib, 'local')"
-                  >
-                    仅生成 GIF
-                  </button>
-                  <button
-                    type="button"
-                    class="mcg-action-btn mcg-action-btn--sm"
-                    :disabled="Boolean(busyAction)"
-                    @click="handleGenerateLibrary(lib, 'retry')"
-                  >
-                    重试上传
-                  </button>
-                </template>
-              </div>
-            </div>
-          </div>
-        </template>
-      </section>
-
-      <!-- Tab 3: 历史封面 -->
-      <section v-else-if="activeTab === 'history'" role="tabpanel">
-        <div class="mcg-bar">
-          <div class="mcg-lead">
-            每个媒体库最多保留 {{ state.history_limit }} 张，点击封面可查看大图、{{ host.isAppRuntime.value ? '保存到相册或分享' : '下载原图' }}。
-          </div>
-        </div>
-
-        <div v-if="!historyItems.length" class="mcg-empty">
-          <VIcon icon="mdi-image-multiple-outline" size="34" aria-hidden="true" />
-          <div>还没有生成记录，生成一次封面后会出现在这里。</div>
-        </div>
-
-        <template v-else>
-          <div class="mcg-history">
-            <div v-for="item in historyItems" :key="item.name" class="mcg-cover-card">
-              <button
-                type="button"
-                class="mcg-cover-thumb-btn"
-                :aria-label="`查看 ${item.title} 封面大图`"
-                @click="openLightbox(item)"
-              >
-                <img :src="host.normalizePluginUrl(item.src)" :alt="item.title" loading="lazy" decoding="async">
-                <span v-if="item.is_animated" class="mcg-cover-badge">GIF</span>
-              </button>
-              <div class="mcg-cover-meta">
-                <div class="mcg-cover-text">
-                  <div class="mcg-cover-name" :title="item.title">{{ item.title }}</div>
-                  <div class="mcg-cover-sub">{{ item.mtime }} · {{ item.size }}</div>
-                </div>
-                <button
-                  type="button"
-                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
-                  aria-label="删除封面"
-                  title="删除"
-                  :disabled="Boolean(busyAction)"
-                  @click="handleDeleteCover(item)"
-                >
-                  <VIcon icon="mdi-delete-outline" size="17" color="#D9604A" aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div v-if="state.history_total > historyItems.length" class="mcg-more">
-            <button
-              type="button"
-              class="mcg-action-btn mcg-action-btn--line"
-              :disabled="Boolean(busyAction)"
-              @click="handleHistoryMore"
-            >
-              显示更多（还有 {{ state.history_total - historyItems.length }} 张）
-            </button>
-          </div>
-        </template>
-      </section>
-
-      <!-- Tab 4: 维护与检查 -->
-      <section v-else-if="activeTab === 'maintain'" role="tabpanel">
-        <div class="mcg-cols">
-          <div>
-            <div class="mcg-sub">运行检查</div>
-            <div v-for="(item, idx) in checks" :key="idx" class="mcg-check">
-              <VIcon
-                :icon="item.ok ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline'"
-                :color="item.ok ? '#2FA97C' : '#D9604A'"
-                size="18"
-                aria-hidden="true"
-              />
-              <div>
-                <div>{{ item.title }}</div>
-                <div v-if="item.note" class="mcg-check-note">{{ item.note }}</div>
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <div class="mcg-sub">缓存清理</div>
-            <div class="mcg-care">
-              <div class="mcg-care-title">
-                <span>封面与素材</span>
-                <span class="mcg-care-size">{{ state.cache_images }}</span>
-              </div>
-              <div class="mcg-care-note">
-                删除下载的素材和历史封面。媒体库里已经生效的封面不受影响；自定义保存目录中只会删除插件生成的文件。
-              </div>
-              <button
-                type="button"
-                class="mcg-action-btn mcg-action-btn--danger mcg-action-btn--sm"
-                :disabled="Boolean(busyAction)"
-                @click="handleCleanCache('images')"
-              >
-                <VIcon icon="mdi-image-remove-outline" size="15" aria-hidden="true" />
-                <span>清理封面与素材</span>
-              </button>
-            </div>
-
-            <div class="mcg-care">
-              <div class="mcg-care-title">
-                <span>字体</span>
-                <span class="mcg-care-size">{{ state.cache_fonts }}</span>
-              </div>
-              <div class="mcg-care-note">
-                字体损坏或想重新下载时使用，下次生成时自动重新获取。
-              </div>
-              <button
-                type="button"
-                class="mcg-action-btn mcg-action-btn--danger mcg-action-btn--sm"
-                :disabled="Boolean(busyAction)"
-                @click="handleCleanCache('fonts')"
-              >
-                <VIcon icon="mdi-format-font" size="15" aria-hidden="true" />
-                <span>清理字体缓存</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- Web 端保留「咔嗒」插件宠物加载器（App 端原生容器跳过） -->
+      <component
+        :is="sectionPanels[activeTab]"
+        v-if="activeTab !== 'style' && sectionPanels[activeTab] && sections[activeTab]"
+        :key="activeTab"
+        v-bind="sectionProps[activeTab]"
+      />
     </template>
 
     <!-- 封面原图预览 Lightbox -->
