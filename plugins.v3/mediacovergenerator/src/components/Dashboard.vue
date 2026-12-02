@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import '../styles/workshop.css'
-import { unwrapEnvelope, usePluginHost } from '../utils/host'
+import { unwrapEnvelope, usePluginHost, versionedStaticUrl } from '../utils/host'
 
 const props = defineProps({
   api: { type: Object, default: null },
@@ -28,7 +28,7 @@ const previewSrc = computed(() => {
   const index = state.value?.style_index || 1
   if (!state.value) return ''
   if (!imgFallback.value && state.value.static_asset_base) {
-    return `${state.value.static_asset_base}style_${index}.webp`
+    return versionedStaticUrl(state.value.static_asset_base, `style_${index}.webp`, state.value.plugin_version)
   }
   return host.normalizePluginUrl(`${state.value.asset_base}style_${index}.webp`)
 })
@@ -36,6 +36,7 @@ const previewSrc = computed(() => {
 const running = computed(() => Boolean(state.value?.task?.running))
 
 async function loadStatus() {
+  if (document.hidden) return
   if (loading.value || (!props.allowRefresh && state.value)) return
   loading.value = true
   try {
@@ -44,6 +45,7 @@ async function loadStatus() {
     if (data && typeof data === 'object') {
       if (data.style_index !== state.value?.style_index) imgFallback.value = false
       state.value = data
+      host.syncDesktopWidget(data)
     }
   } catch {
     // keep previous state on transient network glitch
@@ -52,20 +54,42 @@ async function loadStatus() {
   }
 }
 
+function startTimer() {
+  if (refreshTimer) return
+  refreshTimer = window.setInterval(loadStatus, 20000)
+}
+
+function stopTimer() {
+  if (!refreshTimer) return
+  window.clearInterval(refreshTimer)
+  refreshTimer = null
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    stopTimer()
+  } else {
+    void loadStatus()
+    startTimer()
+  }
+}
+
 watch(
   () => props.allowRefresh,
   enabled => {
-    if (enabled) loadStatus()
+    if (enabled && !document.hidden) void loadStatus()
   },
 )
 
 onMounted(() => {
-  loadStatus()
-  refreshTimer = window.setInterval(loadStatus, 20000)
+  void loadStatus()
+  if (!document.hidden) startTimer()
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
-  if (refreshTimer) window.clearInterval(refreshTimer)
+  stopTimer()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 </script>
 
@@ -94,8 +118,15 @@ onBeforeUnmount(() => {
       <div v-else class="mcg-dash-line">
         {{ state?.enabled ? '已就绪' : '未启用' }}
       </div>
-      <VProgressLinear v-if="loading || running" :indeterminate="!state?.task?.total" :model-value="state?.task?.total ? Math.round((state.task.done * 100) / state.task.total) : 0" color="#2FA97C" height="3" rounded class="mt-1" />
+      <VProgressLinear
+        v-if="loading || running"
+        :indeterminate="!state?.task?.total"
+        :model-value="state?.task?.total ? Math.round((state.task.done * 100) / state.task.total) : 0"
+        :color="host.accentColor"
+        height="3"
+        rounded
+        class="mt-1"
+      />
     </div>
-
   </div>
 </template>

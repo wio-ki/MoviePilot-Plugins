@@ -7,7 +7,7 @@ import threading
 from typing import Tuple, Optional, Callable, Any
 from PIL import Image, ImageFilter
 import numpy as np
-from app.log import logger
+from app.sdk.logging import logger
 
 
 class PerformanceMonitor:

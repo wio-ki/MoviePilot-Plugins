@@ -15,7 +15,7 @@ defineProps({
         <div v-for="(item, idx) in checks" :key="idx" class="mcg-check">
           <VIcon
             :icon="item.ok ? 'mdi-check-circle-outline' : 'mdi-alert-circle-outline'"
-            :color="item.ok ? '#2FA97C' : '#D9604A'"
+            :color="item.ok ? 'var(--mp-accent, #2FA97C)' : '#D9604A'"
             size="18"
             aria-hidden="true"
           />

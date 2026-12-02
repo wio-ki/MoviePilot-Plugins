@@ -7,7 +7,7 @@ import threading
 from contextlib import contextmanager
 from typing import Optional, Tuple, Union, List
 from PIL import Image
-from app.log import logger
+from app.sdk.logging import logger
 
 
 class ImageResourceManager:

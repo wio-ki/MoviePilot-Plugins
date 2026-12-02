@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
-from app.log import logger
+from app.sdk.logging import logger
 from app.plugins.mediacovergenerator.style.catalog import style_info
 from app.plugins.mediacovergenerator.style.faces import DETECT_SIZE
 from app.plugins.mediacovergenerator.style.framing import load_pictures
@@ -1314,19 +1314,23 @@ def encode_jpeg(image, quality=92):
     return base64.b64encode(buffer.getvalue()).decode("utf-8")
 
 
-def _run_ffmpeg(command, stop_event):
-    """运行 ffmpeg，可被停止信号打断。返回 (退出码, 错误输出)，被打断时退出码为 None。"""
+def _run_ffmpeg(command, stop_event, timeout=180.0):
+    """运行 ffmpeg，可被停止信号打断，并带最长超时保护防止进程僵死。"""
     # 错误输出写到文件：写进管道又没人读的话，管道一满 ffmpeg 就会卡死
+    started = time.monotonic()
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors)
         while process.poll() is None:
-            if stop_event and stop_event.is_set():
+            if (stop_event and stop_event.is_set()) or (timeout and time.monotonic() - started > timeout):
+                timed_out = not (stop_event and stop_event.is_set())
                 process.terminate()
                 try:
                     process.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait(timeout=2)
+                if timed_out:
+                    return -1, f"ffmpeg 超过 {int(timeout)} 秒超时已终止"
                 return None, ""
             time.sleep(0.05)
         errors.seek(0)
@@ -1388,8 +1392,12 @@ def _compose_gif(listing, output, colors, stop_event):
                  f"[b][p] paletteuse=new=1:dither=none")
     shared = (f"[0:v] split [a][b]; [a] palettegen=max_colors={colors}:stats_mode=full [p]; "
               f"[b][p] paletteuse=dither=bayer:bayer_scale=4")
-    attempts = ((["-fps_mode", "vfr"], per_frame), (["-vsync", "vfr"], per_frame), (["-fps_mode", "vfr"], per_frame),
-                (["-fps_mode", "vfr"], shared), (["-vsync", "vfr"], shared))
+    attempts = (
+        (["-fps_mode", "vfr"], per_frame),
+        (["-vsync", "vfr"], per_frame),
+        (["-fps_mode", "vfr"], shared),
+        (["-vsync", "vfr"], shared),
+    )
     failure = ""
     for sync, graph in attempts:
         output.unlink(missing_ok=True)

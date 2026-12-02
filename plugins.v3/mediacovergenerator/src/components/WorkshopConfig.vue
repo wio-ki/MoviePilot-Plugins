@@ -20,7 +20,7 @@ const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 
 const host = usePluginHost(props)
 
-const ACCENT = '#2FA97C'
+const ACCENT = 'var(--mp-accent, #2FA97C)'
 
 const CONFIG_TABS = [
   { key: 'basic', label: '基础', icon: 'mdi-tune-variant' },
@@ -179,7 +179,7 @@ const panelProps = computed(() => ({
   title: { draft, meta: meta.value, host, loadingLibraries: loadingLibraries.value, librariesError: librariesError.value, handleTitleTemplate },
   typography: { draft, meta: meta.value, host },
   motion: { draft },
-  storage: { draft },
+  storage: { draft, host },
 }))
 
 const filteredLibraryItems = computed(() => {
@@ -304,6 +304,7 @@ function handleSave() {
     return
   }
   const complete = buildCompleteConfig()
+  host.emitAgent('mcg.config.saved', { enabled: complete.enabled, cover_style: complete.cover_style })
   emit('save', complete)
 }
 

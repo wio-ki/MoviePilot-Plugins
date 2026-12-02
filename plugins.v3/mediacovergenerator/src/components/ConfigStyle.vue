@@ -10,7 +10,7 @@ defineProps({
   setStyleVariant: { type: Function, required: true },
 })
 
-const ACCENT = '#2FA97C'
+const ACCENT = 'var(--mp-accent, #2FA97C)'
 const COLOR_SWATCHES = ['#58DDA3', '#2FA97C', '#3B82F6', '#8B5CF6', '#EC4899', '#F59E0B', '#EF4444', '#B5845C']
 const RESOLUTION_ITEMS = [
   { title: '1080p（1920×1080）', value: '1080p' },
@@ -65,6 +65,7 @@ const BG_COLOR_MODES = [
         :variant="draft.cover_style_variant"
         :asset-base="meta.asset_base"
         :static-asset-base="meta.static_asset_base"
+        :plugin-version="meta.plugin_version"
         :normalize-url="host.normalizePluginUrl"
         @select="selectStyleIndex"
       />

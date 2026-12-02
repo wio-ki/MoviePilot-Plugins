@@ -11,7 +11,7 @@ from typing import List, Tuple, Optional, Union
 from PIL import Image
 import numpy as np
 
-from app.log import logger
+from app.sdk.logging import logger
 
 
 class ColorHelper:

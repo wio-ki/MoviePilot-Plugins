@@ -60,8 +60,14 @@ const settingsError = ref('')
 
 // Lightbox 大图预览状态
 const lightboxItem = ref(null)
+const lightboxTargetKey = ref('')
 const savingMedia = ref(false)
 const sharingMedia = ref(false)
+const applyingCover = ref(false)
+const sseConnected = ref(false)
+let sseSub = null
+let unregisterHeaderBtn = null
+let lastHoverEmitAt = 0
 
 // 宿主缺少 confirm 时的内置弹窗兜底
 const fallbackConfirm = ref({
@@ -109,12 +115,12 @@ const sectionProps = computed(() => ({
   libraries: {
     libraries: libraries.value, ownStyleCount: ownStyleCount.value, state: state.value, formatStyleLabel,
     busyAction: busyAction.value, running: running.value, handleResetAllStyles, handleAssignStyles,
-    handleSelectTarget, handleGenerateLibrary, openLibraryCover, host,
+    handleSelectTarget, handleGenerateLibrary, handleSaveLibraryOverride, handleUploadMaterial, openLibraryCover, host,
   },
   history: {
     historyItems: historyItems.value, state: state.value, historyTotal: sections.value.history?.history_total || 0,
     historyLimit: historyLimit.value, busyAction: busyAction.value, sectionLoading: sectionLoading.value,
-    host, openLightbox, handleDeleteCover, handleHistoryMore,
+    host, openLightbox, handleApplyCover, handleDeleteCover, handleHistoryMore,
   },
   maintain: { checks: checks.value, maintenance: sections.value.maintain, busyAction: busyAction.value, handleCleanCache },
 }))
@@ -250,12 +256,15 @@ async function loadState({ silent = false } = {}) {
       sections.value = {}
       attemptedWarmup.clear()
       if (data.task?.running) {
-        startPolling()
+        if (!sseConnected.value) startPolling()
       } else {
         stopPolling()
       }
       wasRunning = Boolean(data.task?.running)
+      host.setKeepAwake(wasRunning)
       host.updateCapsule(data)
+      host.syncDesktopWidget(data)
+      emitPetTaskSnapshot(data)
     }
   } catch (error) {
     if (request.signal.aborted || error?.name === 'AbortError' || error?.code === 'ABORTED') return
@@ -264,7 +273,7 @@ async function loadState({ silent = false } = {}) {
     if (stateRequest === request) {
       stateRequest = null
       loading.value = false
-      if (running.value) startPolling()
+      if (running.value && !sseConnected.value) startPolling()
       void loadSection()
     }
   }
@@ -366,6 +375,67 @@ async function loadSection({ tab = activeTab.value, background = false, force = 
   }
 }
 
+function emitPetTaskSnapshot(currentState) {
+  if (!currentState) return
+  const t = currentState.task || {}
+  const lastMsg = String(currentState.last_result || '')
+  const failedMatch = lastMsg.match(/失败\s*(\d+)/)
+  const styleEntry = (currentState.styles || []).find(s => s.index === currentState.style_index)
+  host.emitAgent('mcg.task.update', {
+    enabled: currentState.enabled !== false,
+    noServer: !(currentState.libraries || []).length && (currentState.warnings || []).some(w => w.includes('服务器')),
+    running: Boolean(t.running),
+    done: Number(t.done || 0),
+    total: Number(t.total || 0),
+    failed: failedMatch ? Number(failedMatch[1]) : 0,
+    style: styleEntry?.name || '',
+    library: String(t.library || ''),
+    auto: String(t.current || '').includes('入库更新'),
+    ts: Date.now() / 1000,
+  })
+}
+
+async function applyTaskStatePayload(data) {
+  if (!data || !state.value) return
+  state.value = {
+    ...state.value,
+    last_run_text: data.last_run_text || state.value.last_run_text,
+    last_result: data.last_result || state.value.last_result,
+    task: {
+      running: Boolean(data.running),
+      done: Number(data.done || 0),
+      total: Number(data.total || 0),
+      current: data.current || '',
+      library: data.library || '',
+    },
+    libraries: (state.value.libraries || []).map(lib => ({
+      ...lib,
+      status: data.library_status?.[lib.key] ?? lib.status,
+    })),
+  }
+  if (sections.value.libraries && data.library_status) {
+    sections.value.libraries = {
+      ...sections.value.libraries,
+      libraries: sections.value.libraries.libraries.map(lib => ({ ...lib, status: data.library_status[lib.key] ?? lib.status })),
+    }
+  }
+  host.setKeepAwake(Boolean(data.running))
+  host.updateCapsule(state.value)
+  host.syncDesktopWidget(state.value)
+  emitPetTaskSnapshot(state.value)
+  if (wasRunning && !data.running) {
+    wasRunning = false
+    stopPolling()
+    host.haptic('success')
+    host.notifyLocal('动态封面工坊', data.last_result || '媒体库封面生成已完成')
+    await loadState({ silent: true })
+  } else if (data.running) {
+    wasRunning = true
+  } else {
+    stopPolling()
+  }
+}
+
 async function pollTaskState() {
   if (taskRequest || disposed || settingsOpen.value) return
   const request = new AbortController()
@@ -374,42 +444,30 @@ async function pollTaskState() {
     const raw = await host.apiGet('task_state', { signal: request.signal })
     if (request.signal.aborted) return
     const data = unwrapEnvelope(raw)
-    if (!data || !state.value) return
-    state.value = {
-      ...state.value,
-      last_run_text: data.last_run_text || state.value.last_run_text,
-      last_result: data.last_result || state.value.last_result,
-      task: {
-        running: Boolean(data.running),
-        done: Number(data.done || 0),
-        total: Number(data.total || 0),
-        current: data.current || '',
-        library: data.library || '',
-      },
-      libraries: (state.value.libraries || []).map(lib => ({
-        ...lib,
-        status: data.library_status?.[lib.key] ?? lib.status,
-      })),
-    }
-    if (sections.value.libraries && data.library_status) {
-      sections.value.libraries = {
-        ...sections.value.libraries,
-        libraries: sections.value.libraries.libraries.map(lib => ({ ...lib, status: data.library_status[lib.key] ?? lib.status })),
-      }
-    }
-    host.updateCapsule(state.value)
-    if (wasRunning && !data.running) {
-      wasRunning = false
-      stopPolling()
-      host.haptic('success')
-      await loadState({ silent: true })
-    } else if (!data.running) {
-      stopPolling()
-    }
+    await applyTaskStatePayload(data)
   } catch {
     // 轮询偶发超时不中断界面
   } finally {
     if (taskRequest === request) taskRequest = null
+  }
+}
+
+function handleSseEvent(eventName, payload) {
+  if (disposed || settingsOpen.value) return
+  if (eventName === 'task_state') {
+    void applyTaskStatePayload(payload)
+  } else if (eventName === 'state_changed') {
+    if (!stateRequest) void loadState({ silent: true })
+  }
+}
+
+function handleSseStatus(status) {
+  const connected = status === 'open'
+  sseConnected.value = connected
+  if (connected) {
+    stopPolling()
+  } else if (running.value && !disposed && !settingsOpen.value) {
+    startPolling()
   }
 }
 
@@ -550,6 +608,8 @@ async function handleRefresh() {
 async function handleSelectTarget(encodedKey = '') {
   const query = encodedKey ? `library=${encodedKey}&tab=style` : 'tab=style'
   activeTab.value = 'style'
+  const matched = libraries.value.find(lib => lib.encoded_key === encodedKey)
+  if (matched) host.emitAgent('mcg.library.select', { libraryName: matched.name, key: matched.key })
   await runPost(`target:${encodedKey}`, `style_target?${query}`, { silentSuccess: true })
 }
 
@@ -559,8 +619,84 @@ async function handleSetVariant(variant) {
 }
 
 async function handleSelectStyle(index) {
+  const entry = styles.value.find(s => s.index === Number(index))
+  if (entry) host.emitAgent('mcg.style.pick', { styleIndex: entry.index, styleName: entry.name })
   const targetQuery = selectedTarget.value ? `&library=${selectedTarget.value.encoded_key}` : ''
   await runPost(`style:${index}`, `select_style?index=${index}&tab=style${targetQuery}`, { silentSuccess: false })
+}
+
+function handleHoverStyle(entry) {
+  const nowMs = Date.now()
+  if (!entry || nowMs - lastHoverEmitAt < 4500) return
+  lastHoverEmitAt = nowMs
+  host.emitAgent('mcg.style.hover', { styleIndex: entry.index, styleName: entry.name })
+}
+
+async function handleSaveLibraryOverride(payload) {
+  if (!payload?.library) return false
+  busyAction.value = `override:${payload.library}`
+  try {
+    const raw = await host.apiPost('library_override', payload)
+    unwrapEnvelope(raw)
+    host.haptic('success')
+    showMessage('success', extractEnvelopeMessage(raw) || '已保存单库独立覆写')
+    await loadState({ silent: true })
+    return true
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return false
+    host.haptic('error')
+    showMessage('error', error?.message || '保存单库覆写失败')
+    return false
+  } finally {
+    busyAction.value = ''
+  }
+}
+
+async function handleUploadMaterial(library) {
+  if (!library?.key) return false
+  try {
+    const uploaded = await host.pickAndUploadMaterial(library.key)
+    if (uploaded) {
+      await loadState({ silent: true })
+      return true
+    }
+    return false
+  } catch (error) {
+    if (error?.name === 'AbortError' || error?.code === 'ABORTED') return false
+    host.haptic('error')
+    showMessage('error', error?.message || '上传素材失败')
+    return false
+  }
+}
+
+async function handleApplyCover(item, explicitTargetKey = '') {
+  if (!item?.name || applyingCover.value) return false
+  const targetKey = explicitTargetKey || item.target_library_key || ''
+  if (!targetKey) {
+    openLightbox(item)
+    showMessage('info', '请在预览弹窗中选择要应用的目标媒体库')
+    return false
+  }
+  const targetLib = libraries.value.find(lib => lib.key === targetKey)
+  const targetLabel = targetLib ? targetLib.name : item.library || targetKey
+  const confirmed = await askConfirm({
+    title: '重新应用历史封面',
+    content: `将历史封面「${item.title}」（${item.mtime}）直接重新上传并设为媒体库「${targetLabel}」的当前封面？`,
+    confirmText: '立即应用',
+    type: 'info',
+  })
+  if (!confirmed) return false
+  applyingCover.value = true
+  try {
+    const query = `apply_saved_cover?file=${item.encoded_name}&library=${encodeURIComponent(targetKey)}&tab=history`
+    const ok = await runPost(`apply:${item.name}`, query, { hapticStyle: 'success' })
+    if (ok) {
+      host.emitAgent('mcg.cover.applied', { library: targetLabel, file: item.name })
+    }
+    return ok
+  } finally {
+    applyingCover.value = false
+  }
 }
 
 async function handleClearLibraryStyle(library) {
@@ -646,13 +782,14 @@ async function handleCleanCache(kind) {
   await runPost(`clean:${kind}`, `${isImages ? 'clean_images' : 'clean_fonts'}?tab=maintain&confirmed=1`, { hapticStyle: 'warning' })
 }
 
-async function handleMinimize() {
+async function handleMinimize({ outsideApp = false } = {}) {
   if (!state.value) return
-  await host.minimizeToCapsule(state.value)
+  await host.minimizeToCapsule(state.value, { outsideApp })
 }
 
 function openLightbox(item) {
   lightboxItem.value = item
+  lightboxTargetKey.value = item?.target_library_key || libraries.value[0]?.key || ''
 }
 
 function openLibraryCover(library) {
@@ -728,21 +865,61 @@ watch(
   },
 )
 
-watch(activeTab, () => { void loadSection() })
+function syncShellHeaderButton() {
+  unregisterHeaderBtn?.()
+  unregisterHeaderBtn = null
+  if (!isWebAppPage.value || !host.canHeaderButton.value || !state.value) return
+  unregisterHeaderBtn = host.registerHeaderButton(
+    running.value
+      ? {
+          icon: 'mdi-stop',
+          title: '停止生成封面',
+          color: 'error',
+          action: () => { void handleStopTask() },
+        }
+      : {
+          icon: 'mdi-play',
+          title: '生成全部封面',
+          color: 'primary',
+          disabled: !state.value.enabled || Boolean(busyAction.value),
+          action: () => { void handleGenerateAll() },
+        },
+  )
+}
+
+watch(activeTab, nextTab => {
+  void loadSection()
+  void host.setPreference('active_tab', nextTab)
+})
 watch(settingsRef, instance => instance?.focusHeading())
+watch([isWebAppPage, running, () => state.value?.enabled, busyAction], syncShellHeaderButton)
 
 onMounted(() => {
   emit('layout', { maxWidth: '78rem' })
   host.registerBack(handleBackPress)
-  host.registerCapsuleAction(({ actionId }) => {
-    if (actionId === 'generate') handleGenerateAll()
-    else if (actionId === 'stop') handleStopTask()
-    else if (actionId === 'refresh') loadState({ silent: true })
+  const dispatchExternalAction = ({ actionId }) => {
+    if (actionId === 'generate') void handleGenerateAll()
+    else if (actionId === 'stop') void handleStopTask()
+    else if (actionId === 'refresh') void loadState({ silent: true })
+  }
+  host.registerCapsuleAction(dispatchExternalAction)
+  host.registerWidgetAction(dispatchExternalAction)
+
+  void host.getPreference('active_tab').then(savedTab => {
+    if (!disposed && typeof savedTab === 'string' && TABS.some(t => t.key === savedTab)) {
+      activeTab.value = savedTab
+    }
   })
-  loadState({ silent: false })
+
+  sseSub = host.subscribeEvents(handleSseEvent, handleSseStatus)
+  void loadState({ silent: false })
 })
 
 onBeforeUnmount(() => {
+  unregisterHeaderBtn?.()
+  unregisterHeaderBtn = null
+  sseSub?.close?.()
+  sseSub = null
   stopSettingsWarmup?.()
   disposed = true
   cancelWarmup()
@@ -796,10 +973,13 @@ onBeforeUnmount(() => {
     <!-- 顶部栏 -->
     <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
-        <VIcon icon="mdi-palette-swatch-outline" color="#2FA97C" size="22" aria-hidden="true" />
+        <VIcon icon="mdi-palette-swatch-outline" :color="host.accentColor" size="22" aria-hidden="true" />
         <div>
           <h1 class="mcg-brand-title">动态封面工坊</h1>
-          <div v-if="state?.plugin_version" class="mcg-brand-sub">v{{ state.plugin_version }}</div>
+          <div v-if="state?.plugin_version" class="mcg-brand-sub">
+            v{{ state.plugin_version }}
+            <span v-if="sseConnected" class="mcg-live-badge" title="实时事件流已连接">LIVE</span>
+          </div>
         </div>
       </div>
 
@@ -808,8 +988,8 @@ onBeforeUnmount(() => {
           v-if="host.canMinimize.value"
           type="button"
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-          title="最小化为悬浮胶囊"
-          @click="handleMinimize"
+          title="最小化为悬浮胶囊（Android 已授悬浮窗权限时自动支持桌面悬浮）"
+          @click="handleMinimize()"
         >
           <VIcon icon="mdi-picture-in-picture-bottom-right-outline" size="16" aria-hidden="true" />
           <span>悬浮窗</span>
@@ -991,6 +1171,7 @@ onBeforeUnmount(() => {
         <button
           v-for="tab in TABS"
           :key="tab.key"
+          :data-mcg-tab="tab.key"
           type="button"
           role="tab"
           class="mcg-nav-tab"
@@ -1131,12 +1312,14 @@ onBeforeUnmount(() => {
           :variant="activeVariant"
           :asset-base="state.asset_base"
           :static-asset-base="state.static_asset_base"
+          :plugin-version="state.plugin_version"
           :local-styles="localPreview?.styles || null"
           :normalize-url="host.normalizePluginUrl"
           :prime="!galleryReady"
           :motion-concurrency="host.isAppRuntime.value ? 4 : 6"
           :disabled="Boolean(busyAction)"
           @select="handleSelectStyle"
+          @hover="handleHoverStyle"
           @ready="onGalleryReady"
         />
 
@@ -1182,18 +1365,39 @@ onBeforeUnmount(() => {
           <div class="text-caption text-medium-emphasis">
             {{ lightboxItem.mtime }}<template v-if="lightboxItem.size"> · {{ lightboxItem.size }}</template>
           </div>
+          <VSelect
+            v-if="!lightboxItem.readonly && libraries.length"
+            v-model="lightboxTargetKey"
+            label="应用到目标媒体库"
+            :items="libraries.map(lib => ({ title: `${lib.name}${lib.server ? `（${lib.server}）` : ''}`, value: lib.key }))"
+            density="compact"
+            variant="outlined"
+            :color="host.accentColor"
+            hide-details
+          />
         </VCardText>
         <VCardActions v-if="!lightboxItem.readonly" class="flex-wrap ga-2 px-4 pb-4">
           <VBtn
             color="error"
             variant="text"
             prepend-icon="mdi-delete-outline"
-            :disabled="Boolean(busyAction)"
+            :disabled="Boolean(busyAction) || applyingCover"
             @click="handleDeleteCover(lightboxItem)"
           >
             删除
           </VBtn>
           <VSpacer />
+          <VBtn
+            v-if="libraries.length && lightboxTargetKey"
+            :color="host.accentColor"
+            variant="tonal"
+            prepend-icon="mdi-restore"
+            :loading="applyingCover"
+            :disabled="Boolean(busyAction)"
+            @click="handleApplyCover(lightboxItem, lightboxTargetKey)"
+          >
+            设为当前封面
+          </VBtn>
           <VBtn
             v-if="host.isAppRuntime.value && host.canShare.value"
             variant="tonal"
@@ -1201,7 +1405,7 @@ onBeforeUnmount(() => {
             :loading="sharingMedia"
             @click="handleShareLightbox"
           >
-            分享
+            {{ host.isHarmony.value ? '存相册转发' : '分享' }}
           </VBtn>
           <VBtn
             color="primary"

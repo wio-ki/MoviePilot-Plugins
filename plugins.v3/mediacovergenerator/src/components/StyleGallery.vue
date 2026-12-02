@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { versionedStaticUrl } from '../utils/host'
 
 const props = defineProps({
   styles: { type: Array, default: () => [] },
@@ -7,6 +8,7 @@ const props = defineProps({
   variant: { type: String, default: 'animated' },
   assetBase: { type: String, default: '' },
   staticAssetBase: { type: String, default: '' },
+  pluginVersion: { type: String, default: '' },
   localStyles: { type: Object, default: null },
   normalizeUrl: { type: Function, default: url => url },
   disabled: { type: Boolean, default: false },
@@ -14,7 +16,7 @@ const props = defineProps({
   motionConcurrency: { type: Number, default: 0 },
 })
 
-const emit = defineEmits(['select', 'ready'])
+const emit = defineEmits(['select', 'hover', 'ready'])
 
 const stillFallback = reactive({})
 const motionLoads = reactive({})
@@ -49,7 +51,9 @@ function isLead(entry) {
 
 function onStillLoad(entry, event) {
   stillReady[entry.index] = event.target.getAttribute('src')
-  if (isLead(entry) && (!playMotion.value || !motionSources(entry).length || motionLoads[entry.index]?.status === 'failed')) finishOpening()
+  if (isLead(entry) && (!playMotion.value || !motionSources(entry).length || motionLoads[entry.index]?.status === 'failed')) {
+    finishOpening()
+  }
 }
 
 function updateMotionPreference() {
@@ -96,7 +100,7 @@ onBeforeUnmount(() => {
   motionPreference?.removeEventListener?.('change', updateMotionPreference)
 })
 
-watch(() => JSON.stringify([props.localStyles, props.assetBase, props.staticAssetBase]), () => {
+watch(() => JSON.stringify([props.localStyles, props.assetBase, props.staticAssetBase, props.pluginVersion]), () => {
   for (const key of Object.keys(stillFallback)) delete stillFallback[key]
   for (const key of Object.keys(stillReady)) delete stillReady[key]
   for (const key of Object.keys(motionLoads)) delete motionLoads[key]
@@ -106,14 +110,24 @@ function stillUrl(entry) {
   const local = props.localStyles?.[String(entry.index)] || props.localStyles?.[entry.index]
   const fallback = stillFallback[entry.index]
   if (local?.still && !fallback) return props.normalizeUrl(local.still)
-  if (props.staticAssetBase && fallback !== 'static') return `${props.staticAssetBase}style_${entry.index}.webp`
+  if (props.staticAssetBase && fallback !== 'static') {
+    return versionedStaticUrl(props.staticAssetBase, `style_${entry.index}.webp`, props.pluginVersion)
+  }
   return props.assetBase ? props.normalizeUrl(`${props.assetBase}style_${entry.index}.webp`) : ''
 }
 
 function motionSources(entry) {
   const local = props.localStyles?.[String(entry.index)] || props.localStyles?.[entry.index]
   if (local) return [...new Set([local.motion, local.gif].filter(Boolean).map(props.normalizeUrl).filter(Boolean))]
-  return props.assetBase ? [props.normalizeUrl(`${props.assetBase}style_${entry.index}_motion.webp`)].filter(Boolean) : []
+  const urls = []
+  // 优先走宿主带 ?v={plugin_version} 的静态产物路由，命中 1 年 immutable 强缓存；失败时自动降级到 /example
+  if (props.staticAssetBase) {
+    urls.push(versionedStaticUrl(props.staticAssetBase, `style_${entry.index}_motion.webp`, props.pluginVersion))
+  }
+  if (props.assetBase) {
+    urls.push(props.normalizeUrl(`${props.assetBase}style_${entry.index}_motion.webp`))
+  }
+  return [...new Set(urls.filter(Boolean))]
 }
 
 function fillMotionQueue() {
@@ -122,8 +136,11 @@ function fillMotionQueue() {
     ? props.motionConcurrency - Object.values(motionLoads).filter(load => load.status === 'loading').length
     : Infinity
   const entries = props.styles
-  const order = [entries[0], ...entries.slice(1).filter(entry => visible.has(entry.index)),
-    ...entries.slice(1).filter(entry => !visible.has(entry.index))]
+  const order = [
+    entries[0],
+    ...entries.slice(1).filter(entry => visible.has(entry.index)),
+    ...entries.slice(1).filter(entry => !visible.has(entry.index)),
+  ]
   for (const entry of order) {
     if (!entry || slots <= 0 || motionLoads[entry.index]) continue
     if (!props.motionConcurrency && (!canPlayVisible(entry) || stillReady[entry.index] !== stillUrl(entry))) continue
@@ -134,13 +151,27 @@ function fillMotionQueue() {
   }
 }
 
-watch(() => [playMotion.value, props.motionConcurrency, priming.value, props.selectedIndex,
-  ...props.styles.map(entry => [entry.index, visible.has(entry.index), stillReady[entry.index],
-    motionLoads[entry.index]?.status, ...motionSources(entry)]),
-], fillMotionQueue, { immediate: true })
+watch(
+  () => [
+    playMotion.value,
+    props.motionConcurrency,
+    priming.value,
+    props.selectedIndex,
+    ...props.styles.map(entry => [
+      entry.index,
+      visible.has(entry.index),
+      stillReady[entry.index],
+      motionLoads[entry.index]?.status,
+      ...motionSources(entry),
+    ]),
+  ],
+  fillMotionQueue,
+  { immediate: true },
+)
 
 function canPlayVisible(entry) {
-  return (priming.value && isLead(entry)) || (observeViewport ? visible.has(entry.index) : entry.index === props.selectedIndex)
+  return (priming.value && isLead(entry))
+    || (observeViewport ? visible.has(entry.index) : entry.index === props.selectedIndex)
 }
 
 watch(playMotion, enabled => {
@@ -177,7 +208,13 @@ function onMotionError(entry, event) {
 </script>
 
 <template>
-  <div class="mcg-gallery" role="group" aria-label="封面风格">
+  <div
+    class="mcg-gallery"
+    role="group"
+    aria-label="封面风格"
+    data-glass-optical-surface
+    data-glass-optical-mode="dynamic"
+  >
     <button
       v-for="entry in styles"
       :key="entry.index"
@@ -189,6 +226,7 @@ function onMotionError(entry, event) {
       :aria-pressed="entry.index === selectedIndex"
       :disabled="disabled"
       @click="emit('select', entry.index)"
+      @mouseenter="emit('hover', entry)"
     >
       <div class="mcg-style-media">
         <img
@@ -223,7 +261,7 @@ function onMotionError(entry, event) {
         <span v-if="entry.index === selectedIndex" class="mcg-flag">使用中</span>
       </div>
       <div class="mcg-style-meta">
-        <div class="mcg-style-name">
+        <div class="mcg-style-name mcg-style-title">
           <span class="mcg-no">{{ String(entry.index).padStart(2, '0') }}</span>
           <span>{{ entry.name }}</span>
           <span v-if="entry.is_new" class="mcg-new">NEW</span>

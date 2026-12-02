@@ -1,15 +1,16 @@
 {
     "MediaCoverGenerator": {
         "name": "动态封面工坊",
-        "description": "让媒体库封面动起来：16 款 GIF 动态风格，Hills、yamby、小幻影视都能播放，支持 Emby/Jellyfin",
-        "labels": "动态封面,GIF,媒体库,Emby,Jellyfin",
-        "version": "2.6.1",
+        "description": "自带智能助手「咔嗒」可 AI 一键全权操作，无需手动点选；16 款 GIF 动态封面风格，支持 Emby/Jellyfin",
+        "labels": "动态封面,GIF,智能助手,AI,媒体库,Emby,Jellyfin",
+        "version": "2.7.0",
         "icon": "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/animated-cover.png",
         "author": "Kioo",
         "level": 1,
         "release": false,
         "system_version": ">=3.0.0",
         "history": {
+            "v2.7.0": "重磅升级智能助手「咔嗒」AI 全托管能力：动态封面工坊自带智能助手「咔嗒」全面接入 MoviePilot V3 Agent 工具集，现在直接用自然语言就能让 AI 一键完成封面工坊的全部操作，不用再逐项手动点选！支持一句话查询全库状态与历史封面、按库切换或顺序分配 16 款动静风格、一键生成/停止任务与 16 款本地预览、单库锁定/排序/点缀色/素材目录设置、修改全部 6 大设置页参数（含免手写 YAML 改标题、9 款字体排版预设、GIF 动图与定时 Cron）、恢复或删除历史封面以及清理缓存。同时全面按 MoviePilot V3 与 App 最新规范升级架构（强类型 API、SSE 实时进度流、原生工作流动作节点、三端桌面小组件与 @module-federation/vite 模块联邦）；修复 Web 与 App 切换宠物形象时无图片的问题，合并精简 App 端重复悬浮窗按钮并修复 Android 悬浮窗权限识别，优化 App 端宠物菜单跳转工坊为呼出助手代管提示，并将宠物「靠边休息」与手动贴边统一改为贴左右下角。",
             "v2.6.1": "修复 Web V3 从咔嗒菜单进入动态封面工坊后无法退出、点击设置无响应的问题。全页入口新增「返回插件中心」，并可直接打开工坊设置。",
             "v2.6.0": "优化 MoviePilot Web V3 与 App 的详情和设置首屏：先加载风格或基础选项，其余页签后台准备。选用「咔嗒」时，宠物优先显示，随后预热插件组件。动态预览首图优先、其余并行加载，切换页签保留已加载的动图；内置 16 张动态示例，本地预览支持无损 WebP，保留原 GIF 兜底。",
             "v2.5.0": "「咔嗒」可在 Web 和 App 中选作智能助手形象，不再随工坊页面单独出现。保留拖动、贴边探头和互动菜单，支持随机自动念台词，台词段落切换速度为 140%。修复安卓端咔嗒遮挡页面触摸、工坊设置白屏及快速返回重开报错；优化详情首屏和预览加载，改善媒体服务器及标题配置的读取与保存。",

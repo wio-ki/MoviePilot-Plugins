@@ -3,7 +3,7 @@ defineProps({
   draft: { type: Object, required: true },
 })
 
-const ACCENT = '#2FA97C'
+const ACCENT = 'var(--mp-accent, #2FA97C)'
 const ANIM_RES_ITEMS = [
   { title: '480×270（最清晰，部分客户端会变静态）', value: '480x270' },
   { title: '400×225（推荐）', value: '400x225' },

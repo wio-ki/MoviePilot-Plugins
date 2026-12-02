@@ -1,0 +1,1 @@
+function n(r){const o=new AbortController,t=()=>{o.signal.aborted||r()};if(typeof globalThis.scheduler?.postTask=="function")return globalThis.scheduler.postTask(t,{priority:"background",signal:o.signal}).catch(()=>{}),()=>o.abort();const e=setTimeout(t,0);return()=>clearTimeout(e)}export{n as s};

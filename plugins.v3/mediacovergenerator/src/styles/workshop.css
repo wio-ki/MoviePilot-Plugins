@@ -5,7 +5,7 @@
 .mcg-shell {
   --mcg-mint: #58DDA3;
   --mcg-mint-ink: #05281A;
-  --mcg-accent: #2FA97C;
+  --mcg-accent: var(--mp-accent, #2FA97C);
   --mcg-bad: #D9604A;
   --mcg-warn: #C98A1B;
   --mcg-ink: var(--mp-text-primary, rgb(var(--v-theme-on-surface)));
@@ -34,7 +34,7 @@
 
 @supports (color: color-mix(in srgb, red, blue)) {
   .mcg-shell {
-    --mcg-accent: color-mix(in srgb, #58DDA3 55%, var(--mcg-ink));
+    --mcg-accent: color-mix(in srgb, var(--mp-accent, #58DDA3) 60%, var(--mcg-ink));
   }
 }
 
@@ -1309,4 +1309,152 @@
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
   }
+}
+
+/* V3 新增样式：实时流徽章、单库覆写面板、可视化标题卡片与目录/字体上传行 */
+.mcg-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  background: rgba(88, 221, 163, 0.18);
+  color: var(--mcg-accent);
+  vertical-align: middle;
+}
+
+.mcg-live-badge::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--mcg-mint);
+}
+
+.mcg-action-btn--active {
+  border-color: var(--mcg-accent);
+  color: var(--mcg-accent);
+  background: rgba(88, 221, 163, 0.1);
+}
+
+.mcg-chip--warn {
+  background: rgba(201, 138, 27, 0.16);
+  color: var(--mcg-warn);
+  font-weight: 600;
+}
+
+.mcg-color-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.mcg-lib-group {
+  border-bottom: 1px solid var(--mcg-rule);
+}
+
+.mcg-lib-group .mcg-lib {
+  border-bottom: 0;
+}
+
+.mcg-override-panel {
+  margin: 0 0 12px;
+  padding: 14px;
+  border-radius: var(--mcg-radius);
+  background: var(--mcg-fill);
+  border: 1px solid var(--mcg-rule);
+  backdrop-filter: blur(var(--mcg-blur));
+  -webkit-backdrop-filter: blur(var(--mcg-blur));
+}
+
+.mcg-override-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 12px;
+  font-size: 13px;
+}
+
+.mcg-override-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.mcg-inline-field {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.mcg-inline-field > :first-child {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.mcg-swatch--sm {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--mcg-fill-2);
+  color: var(--mcg-ink-2);
+}
+
+.mcg-quick-libs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.mcg-title-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.mcg-title-card {
+  padding: 14px;
+  border-radius: var(--mcg-radius);
+  background: var(--mcg-fill);
+  border: 1px solid var(--mcg-rule);
+}
+
+.mcg-title-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.mcg-title-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mcg-code-hint {
+  white-space: pre-wrap;
+  padding: 12px 14px;
+  border-radius: var(--mcg-radius);
+  background: var(--mcg-fill);
+  border: 1px solid var(--mcg-rule);
+  font-family: var(--mcg-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--mcg-ink-2);
 }

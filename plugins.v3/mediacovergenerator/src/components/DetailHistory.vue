@@ -8,6 +8,7 @@ defineProps({
   sectionLoading: { type: String, required: true },
   host: { type: Object, required: true },
   openLightbox: { type: Function, required: true },
+  handleApplyCover: { type: Function, required: true },
   handleDeleteCover: { type: Function, required: true },
   handleHistoryMore: { type: Function, required: true },
 })
@@ -17,7 +18,7 @@ defineProps({
   <section role="tabpanel">
     <div class="mcg-bar">
       <div class="mcg-lead">
-        每个媒体库最多保留 {{ state.history_limit }} 张，点击封面可查看大图、{{ host.isAppRuntime.value ? '保存到相册或分享' : '下载原图' }}。
+        每个媒体库最多保留 {{ state.history_limit }} 张，点击封面可查看大图、一键重新应用到媒体库、{{ host.isAppRuntime.value ? '保存到相册或分享' : '下载原图' }}。
       </div>
     </div>
 
@@ -43,6 +44,17 @@ defineProps({
               <div class="mcg-cover-name" :title="item.title">{{ item.title }}</div>
               <div class="mcg-cover-sub">{{ item.mtime }} · {{ item.size }}</div>
             </div>
+            <button
+              v-if="item.target_library_key"
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
+              aria-label="重新应用到媒体库"
+              title="重新应用到媒体库"
+              :disabled="Boolean(busyAction)"
+              @click="handleApplyCover(item)"
+            >
+              <VIcon icon="mdi-restore" size="17" :color="host.accentColor" aria-hidden="true" />
+            </button>
             <button
               type="button"
               class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
