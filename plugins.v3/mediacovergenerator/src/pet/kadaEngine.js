@@ -10,284 +10,43 @@
  * - 台词剧本按需动态导入 `./quotes.js`，显著缩减 AgentPet 首屏加载体积。
  */
 
-const VERSION = 20
-const INK = '#2c3141'
-const MINT = '#58dda3'
-const CHALK = '#f2f2f5'
-const PINK = '#ff7aa2'
-const GOLD = '#f5b942'
-const SIZES = { s: 68, m: 88, l: 112 }
-const G = 1900
-const CHAR_MS = 28
-const QUOTE_SWITCH_SPEED = 1.4
-const IDLE_POLL_MS = 90000
-const RUNNING_POLL_MS = 2500
-
-const LEVELS = [0, 10, 30, 70, 140]
-const TITLES = ['新搭档', '熟面孔', '老搭档', '金牌搭档', '最佳拍档']
-const EGGS = [
-  'orbit', 'shake', 'full', 'action', 'konami',
-  'perch', 'roll', 'photo', 'lullaby', 'cite',
-  'name', 'fly', 'moon', 'streak', 'jump',
-]
-const EYES = [
-  'open', 'happy', 'sleep', 'wow', 'angry', 'dizzy',
-  'love', 'back', 'star', 'wink', 'squeeze', 'sleepy', 'sad',
-]
-const MOUTHS = ['smile', 'open', 'frown', 'cat', 'yawn', 'flat', 'wavy']
-const MOUTH_OF = {
-  love: 'cat',
-  wink: 'cat',
-  star: 'open',
-  wow: 'open',
-  angry: 'frown',
-  sad: 'frown',
-  dizzy: 'wavy',
-  squeeze: 'wavy',
-  sleep: 'flat',
-  sleepy: 'flat',
-  back: 'flat',
-}
-
-const STYLE_LINES = {
-  序幕: '序幕：一排画幅慢慢展开，很有开场感。',
-  巨幕: '巨幕配宋体片名，很电影院。',
-  404: '404！其实什么都没丢，图都在。',
-  预告: '预告这款的斜刻度我一格一格数过。',
-  环幕: '站在环幕中间，会有点晕。',
-  景深: '景深：前面那张飞过来的时候记得眨眼。',
-  详情: '详情页风格，像在挑今晚看什么。',
-  扇面: '扇面转一格，咔哒一下。',
-  百叶: '百叶：片名在左，海报在右，叶片一翻就换片。',
-  对开: '对开：海报往下切，颜色往上涨，每张都换一种颜色。',
-  月洞: '月洞：一扇顶天的拱龛，画就装在龛里，换片时旧画顺着龛口滑上去。',
-  展墙: '展墙：一根横杆上挂着一排画，慢慢往左走，片名竖着写在旁边的说明板上。',
-  焦距: '焦距：半按快门绿框锁定，咔擦一声暗钛双帘闪拍切画！',
-  叠影: '叠影：美术馆典藏卡堆，前卡飞旋抽回牌底，后卡迎光弹性扶正。',
-  胶卷: '胶卷：35mm 镂空齿孔电影胶片，过片那一下太影院了。',
-  窥视: '窥视：别一直盯着中间那只眼睛看……它一眨眼，画就换了。',
-}
-
-const PICK_LINES = ['就决定是「{s}」了？好眼光！', '「{s}」！我也最喜欢这款。', '换成「{s}」，我去通知灯光组。']
-const PET_LINES = ['嘿嘿……再擦擦，黑板要干净。', '别擦掉我的场次号啦。', '舒服，拍板都软了。', '再摸一下……就一下。', '（眯起眼睛）']
-const POKE_LINES = ['咔！', '第一场，第一条！', '在呢在呢。', '要拍什么？', 'NG！……开玩笑的。']
-const POKE_MORE_LINES = ['别戳啦～会戳出洞的。', '再戳我就生气了哦！', '你是不是很闲？']
-const IDLE_LINES = ['今天想做哪个库的封面？', '好封面都是一条过的。', '（在黑板上记场次）', 'Take 2 往往比 Take 1 好。', '封面是片库的脸，得拍好看。', '（数了数封面，一张不少）']
-const DIRECTOR_LINES = ['各部门注意——', '这条保一条。', '灯光再暖一点。', '演员就位，安静！', '我说 Action 才能动。']
-const REEL_LINES = ['《{l}》这条我记得，一条就过。', '坐这儿看《{l}》的封面，刚刚好。', '《{l}》的片名排得真稳。', '（低头数封面：{l}……在的）']
-const SLEEP_TALK = ['……再来一条……', '……Cut……呼……', '……爆米花……别抢……', '……这条保一条……']
-const ROUTES = [
-  [/dashboard|^\/?#?\/?$/, '回到首页啦，今天也很热闹。'],
-  [/subscribe|rss/, '又在追新剧了？带我一个。'],
-  [/calendar/, '看看这周有什么新片。'],
-  [/rank|discover|recommend|explore/, '推荐里有好看的吗？我帮你挑。'],
-  [/resource|search|torrent/, '搜到好资源记得分我一份。'],
-  [/download/, '下载中……我帮你盯着进度条。'],
-  [/history|transfer/, '翻旧账呢？'],
-  [/plugin/, '插件市场，好多新朋友。'],
-  [/setting|system/, '设置页要小心哦，别手滑。'],
-  [/site/, '站点今天签到了吗？'],
-  [/user|profile/, '这是你的主页？好整齐。'],
-  [/media|library/, '片库好大，每个都想做成封面。'],
-  [/workflow/, '工作流……听起来好专业。'],
-]
-
-const KONAMI = [
-  'arrowup', 'arrowup', 'arrowdown', 'arrowdown',
-  'arrowleft', 'arrowright', 'arrowleft', 'arrowright', 'b', 'a',
-]
-
-const FXS = {
-  heart: '<svg viewBox="0 0 16 16"><path d="M8 14C1.5 9.6 1.6 3.4 5 3.4c1.4 0 2.5.9 3 2.1.5-1.2 1.6-2.1 3-2.1 3.4 0 3.5 6.2-3 10.6z" fill="#ff7aa2"/></svg>',
-  note: '<svg viewBox="0 0 16 16"><path d="M6 12.2V3.3l7-1.6v8.6" fill="none" stroke="#3fcf93" stroke-width="1.7" stroke-linejoin="round"/><ellipse cx="4.3" cy="12.3" rx="2.3" ry="1.8" fill="#3fcf93"/><ellipse cx="11.3" cy="10.4" rx="2.3" ry="1.8" fill="#3fcf93"/></svg>',
-  spark: '<svg viewBox="0 0 16 16"><path d="M8 1q.9 5.3 7 7q-6.1 1.7-7 7q-.9-5.3-7-7q6.1-1.7 7-7z" fill="#f5b942"/></svg>',
-  sweat: '<svg viewBox="0 0 16 16"><path d="M8 2q5 6.6 0 11q-5-4.4 0-11z" fill="#7cc8ff"/></svg>',
-  dust: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5" fill="#a3aabd" fill-opacity=".55"/></svg>',
-  corn: '<svg viewBox="0 0 16 16"><path d="M5 9.8a3 3 0 1 1 1.2-5.5a3.2 3.2 0 0 1 5.4 1.3a2.9 2.9 0 1 1-.6 5.4q-3 1.7-6-1.2z" fill="#fff3cf" stroke="#dcb45e" stroke-width="1"/></svg>',
-  conf: '<svg viewBox="0 0 8 8"><rect y="2" width="8" height="4" rx="1" fill="COLOR"/></svg>',
-  glow: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#fff3cf" fill-opacity=".85"/><circle cx="8" cy="8" r="2.6" fill="#fff"/></svg>',
-  chain: '<svg viewBox="0 0 16 16"><path d="M6.4 9.6l3.2-3.2M5 11a2.8 2.8 0 0 1 0-4l1.6-1.6M11 5a2.8 2.8 0 0 1 0 4l-1.6 1.6" fill="none" stroke="#f5b942" stroke-width="1.5" stroke-linecap="round"/></svg>',
-  ring: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.6" fill="none" stroke="#ffd98a" stroke-width="1.6"/></svg>',
-}
-
-const n2 = v => +v.toFixed(2)
-function stripes(y0, h, lean) {
-  let d = ''
-  for (let x = 10; x < 92; x += 13) d += `M${x} ${y0}h7l${-lean} ${h}h-7z`
-  return d
-}
-const heartAt = (cx, cy, s) =>
-  `M${cx} ${n2(cy + 5.2 * s)}C${n2(cx - 6 * s)} ${n2(cy + 0.7 * s)} ${n2(cx - 5.5 * s)} ${n2(cy - 5.3 * s)} ${n2(cx - 2.4 * s)} ${n2(cy - 5.3 * s)}C${n2(cx - 1.1 * s)} ${n2(cy - 5.3 * s)} ${n2(cx - 0.3 * s)} ${n2(cy - 4.5 * s)} ${cx} ${n2(cy - 3.5 * s)}C${n2(cx + 0.3 * s)} ${n2(cy - 4.5 * s)} ${n2(cx + 1.1 * s)} ${n2(cy - 5.3 * s)} ${n2(cx + 2.4 * s)} ${n2(cy - 5.3 * s)}C${n2(cx + 5.5 * s)} ${n2(cy - 5.3 * s)} ${n2(cx + 6 * s)} ${n2(cy + 0.7 * s)} ${cx} ${n2(cy + 5.2 * s)}Z`
-const star4 = (cx, cy, r) =>
-  `M${cx} ${n2(cy - r)}Q${n2(cx + r * 0.22)} ${n2(cy - r * 0.22)} ${n2(cx + r)} ${cy}Q${n2(cx + r * 0.22)} ${n2(cy + r * 0.22)} ${cx} ${n2(cy + r)}Q${n2(cx - r * 0.22)} ${n2(cy + r * 0.22)} ${n2(cx - r)} ${cy}Q${n2(cx - r * 0.22)} ${n2(cy - r * 0.22)} ${cx} ${n2(cy - r)}Z`
-const spiral = cx =>
-  `M${cx} 58.5m-4.6 0a4.6 4.6 0 1 0 9.2 0a3.4 3.4 0 1 0-6.8 0a2 2 0 1 0 4 0`
-
-function buildKadaSvg() {
-  const EL = 38.75
-  const ER = 61.25
-  const squint = 'M34.5 54.5L42.5 58.5L34.5 62.5M65.5 54.5L57.5 58.5L65.5 62.5'
-  const GLASS_CHALK = '#e4ebf7'
-  const GLASS_INK = '#252d44'
-  const GLASS_RIM = 'rgba(255,255,255,.34)'
-  return `<svg viewBox="0 0 100 100" aria-hidden="true"><defs>
-<clipPath id="mcgk-cb"><rect x="17" y="29.5" width="66" height="9.5" rx="2.5"/></clipPath>
-<clipPath id="mcgk-cs"><rect x="16" y="17.5" width="69" height="10.5" rx="3"/></clipPath>
-<clipPath id="mcgk-bclip"><rect x="17" y="37" width="66" height="52" rx="10"/></clipPath>
-<linearGradient id="mcgk-bd" x1=".12" y1="0" x2=".88" y2="1"><stop offset="0" stop-color="#3c4866" stop-opacity=".86"/><stop offset=".54" stop-color="#29324b" stop-opacity=".93"/><stop offset="1" stop-color="#192033" stop-opacity=".98"/></linearGradient>
-<linearGradient id="mcgk-sheen" x1="0" y1="0" x2=".4" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".24"/><stop offset=".45" stop-color="#a8d8ff" stop-opacity=".06"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
-<linearGradient id="mcgk-boot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2e3752"/><stop offset=".75" stop-color="#1a2135"/><stop offset="1" stop-color="#131929"/></linearGradient>
-<linearGradient id="mcgk-rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".44"/><stop offset=".55" stop-color="#9cb4df" stop-opacity=".2"/><stop offset="1" stop-color="#58dda3" stop-opacity=".34"/></linearGradient>
-<radialGradient id="mcgk-shd" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#070b16" stop-opacity=".38"/><stop offset=".72" stop-color="#070b16" stop-opacity=".14"/><stop offset="1" stop-color="#070b16" stop-opacity="0"/></radialGradient>
-<filter id="mcgk-eglow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
-<ellipse class="k-shadow" data-k="shadow" cx="50" cy="96.5" rx="25" ry="3.5" fill="url(#mcgk-shd)"/>
-<text class="k-z" data-k="z" x="80" y="30">z</text>
-<g data-k="sprite">
- <g data-k="legL">
-  <rect x="35" y="83" width="10" height="13" rx="5" fill="url(#mcgk-boot)" stroke="url(#mcgk-rim)" stroke-width="1.25"/>
-  <path d="M37.5 94.3H42.5" stroke="${MINT}" stroke-opacity=".68" stroke-width="1.6" stroke-linecap="round"/>
- </g>
- <g data-k="legR">
-  <rect x="55" y="83" width="10" height="13" rx="5" fill="url(#mcgk-boot)" stroke="url(#mcgk-rim)" stroke-width="1.25"/>
-  <path d="M57.5 94.3H62.5" stroke="${MINT}" stroke-opacity=".68" stroke-width="1.6" stroke-linecap="round"/>
- </g>
- <g data-k="armL"><ellipse cx="15" cy="65" rx="4.6" ry="6" fill="url(#mcgk-boot)" stroke="url(#mcgk-rim)" stroke-width="1.2"/><path d="M13.3 62.6Q14 61 15.5 61" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1" stroke-linecap="round"/></g>
- <g data-k="armR"><ellipse cx="85" cy="65" rx="4.6" ry="6" fill="url(#mcgk-boot)" stroke="url(#mcgk-rim)" stroke-width="1.2"/><path d="M84.5 61Q86 61 86.7 62.6" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1" stroke-linecap="round"/></g>
- <rect class="k-hit" x="17" y="37" width="66" height="52" rx="10" fill="url(#mcgk-bd)" stroke="url(#mcgk-rim)" stroke-width="1.5"/>
- <g clip-path="url(#mcgk-bclip)" pointer-events="none">
-  <path d="M17 37H83V57C67 50.5 35 58.5 17 52Z" fill="url(#mcgk-sheen)"/>
-  <rect x="17" y="81" width="66" height="8" fill="#101626" fill-opacity=".32"/>
-  <path d="M25 87.6H75" stroke="${MINT}" stroke-opacity=".26" stroke-width="1.4" stroke-linecap="round"/>
- </g>
- <path d="M22.5 50.5V48Q22.5 42.5 28 42.5H38" fill="none" stroke="#fff" stroke-opacity=".26" stroke-width="1.5" stroke-linecap="round"/>
- <path class="k-sticker k-heart" d="${heartAt(75, 46.6, 0.6)}" fill="${PINK}" stroke="#fff" stroke-opacity=".6" stroke-width=".7" transform="rotate(14 75 46.6)"/>
- <path class="k-sticker k-gold" d="${star4(66.4, 44.4, 3.4)}" fill="${GOLD}"/>
- <path class="k-dash" d="M27 81.5H44M56 81.5H73" stroke="#cfe0ff" stroke-opacity=".18" stroke-width="1.6" stroke-linecap="round"/>
- <g class="k-prog"><path d="M27 81.5H73" stroke="#fff" stroke-opacity=".16" stroke-width="2.6" stroke-linecap="round"/><path data-k="bar" d="M27 81.5h0" stroke="${MINT}" stroke-width="2.6" stroke-linecap="round"/></g>
- <g clip-path="url(#mcgk-cb)"><rect x="17" y="29.5" width="66" height="9.5" fill="${GLASS_CHALK}"/><path d="${stripes(29.5, 9.5, 5)}" fill="${GLASS_INK}"/></g>
- <rect x="17" y="29.5" width="66" height="9.5" rx="2.5" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2"/>
- <g data-k="stick"><g class="k-hit" clip-path="url(#mcgk-cs)"><rect x="16" y="17.5" width="69" height="10.5" fill="${GLASS_CHALK}"/><path d="${stripes(17.5, 10.5, -5)}" fill="${GLASS_INK}"/><path d="M17.5 19H83.5" stroke="#fff" stroke-opacity=".42" stroke-width="1"/></g>
-  <rect x="16" y="17.5" width="69" height="10.5" rx="3" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2"/>
-  <g class="k-acc k-acc-santa" transform="rotate(-7 60 17)"><path d="M47.5 16.5C48 7.5 57 1.8 67.5 4.2C74.5 5.8 79.5 10 81 15L74 13.2C72.6 14.2 72 15.4 72 16.5Z" fill="#e5484d"/><path d="M47.5 16.5C48 11 51 7 55 5" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1.6" stroke-linecap="round"/><rect x="45" y="14.4" width="29.5" height="5.6" rx="2.8" fill="#fff"/><circle cx="81.3" cy="15.4" r="3.4" fill="#fff"/></g>
-  <g class="k-acc k-acc-beret"><path d="M39.5 16.4C38.5 9.6 49 6.2 60 7.2C70.5 8.2 77 12 74.5 16.4Z" fill="#c8443c"/><path d="M41 16.3H74" stroke="#8f2f29" stroke-width="2.6" stroke-linecap="round"/><path d="M58.5 7.4l1.6-3.8" stroke="#8f2f29" stroke-width="1.7" stroke-linecap="round"/></g>
-  <g class="k-acc k-acc-party" transform="rotate(9 62 17)"><path d="M54 17.5L62 2L70 17.5Z" fill="${PINK}" stroke="#fff" stroke-opacity=".5" stroke-width=".8" stroke-linejoin="round"/><path d="M57.4 11.4l8.8 3.2M60 6.4l5 1.9" stroke="#fff" stroke-opacity=".85" stroke-width="1.6" stroke-linecap="round"/><circle cx="62" cy="2" r="2.5" fill="${GOLD}"/></g></g>
- <circle cx="19.5" cy="29" r="2.7" fill="#c7d2e8" stroke="${GLASS_INK}" stroke-width="1"/>
- <text class="k-x k-back" x="50" y="67" text-anchor="middle" font-size="15" font-weight="700" fill="${GLASS_CHALK}" fill-opacity=".88">哼</text>
- <g data-k="face">
-  <g data-k="eyes" class="k-x k-open" filter="url(#mcgk-eglow)"><rect x="34.5" y="52" width="8.5" height="13" rx="4.25" fill="${MINT}"/><rect x="57" y="52" width="8.5" height="13" rx="4.25" fill="${MINT}"/><circle cx="37.6" cy="55.6" r="1.5" fill="#fff"/><circle cx="60.1" cy="55.6" r="1.5" fill="#fff"/><circle cx="40.3" cy="61.4" r=".8" fill="#fff" fill-opacity=".75"/><circle cx="62.8" cy="61.4" r=".8" fill="#fff" fill-opacity=".75"/></g>
-  <path class="k-x k-happy" d="M34 61.5Q38.75 54 43.5 61.5M56.5 61.5Q61.25 54 66 61.5" fill="none" stroke="${MINT}" stroke-width="3.2" stroke-linecap="round" filter="url(#mcgk-eglow)"/>
-  <path class="k-x k-sleep" d="M34 59.5Q38.75 63 43.5 59.5M56.5 59.5Q61.25 63 66 59.5" fill="none" stroke="${MINT}" stroke-width="2.6" stroke-linecap="round"/>
-  <g class="k-x k-wow" fill="${MINT}" filter="url(#mcgk-eglow)"><circle cx="${EL}" cy="58.5" r="5.6"/><circle cx="${ER}" cy="58.5" r="5.6"/><circle cx="37" cy="56.6" r="1.7" fill="#fff"/><circle cx="59.5" cy="56.6" r="1.7" fill="#fff"/></g>
-  <g class="k-x k-angry"><path d="${squint}" fill="none" stroke="${MINT}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><path d="M73 41.5l4 4m0-4l-4 4M79 47l3 3m0-3l-3 3" stroke="#ff6b81" stroke-width="2" stroke-linecap="round"/></g>
-  <path class="k-x k-squeeze" d="${squint}" fill="none" stroke="${MINT}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <path class="k-x k-dizzy" d="${spiral(EL)}${spiral(ER)}" fill="none" stroke="${MINT}" stroke-width="1.8" stroke-linecap="round"/>
-  <path class="k-x k-love" d="${heartAt(EL, 58.8, 1)}${heartAt(ER, 58.8, 1)}" fill="${PINK}"/>
-  <g class="k-x k-star"><path d="${star4(EL, 58.5, 6.6)}${star4(ER, 58.5, 6.6)}" fill="${GOLD}"/><circle cx="${EL}" cy="58.5" r="1.3" fill="#fff"/><circle cx="${ER}" cy="58.5" r="1.3" fill="#fff"/></g>
-  <g class="k-x k-wink" filter="url(#mcgk-eglow)"><rect x="34.5" y="52" width="8.5" height="13" rx="4.25" fill="${MINT}"/><circle cx="37.6" cy="55.6" r="1.5" fill="#fff"/><path d="M56.5 61.5Q61.25 54 66 61.5" fill="none" stroke="${MINT}" stroke-width="3.2" stroke-linecap="round"/></g>
-  <g class="k-x k-sleepy"><rect x="34.5" y="57.6" width="8.5" height="7.4" rx="3.6" fill="${MINT}"/><rect x="57" y="57.6" width="8.5" height="7.4" rx="3.6" fill="${MINT}"/><path d="M33.4 56.6H44.1M55.9 56.6H66.6" stroke="${MINT}" stroke-width="2" stroke-linecap="round"/></g>
-  <g class="k-x k-sad"><rect x="34.5" y="54.5" width="8.5" height="10" rx="4.25" fill="${MINT}"/><rect x="57" y="54.5" width="8.5" height="10" rx="4.25" fill="${MINT}"/><circle cx="37.6" cy="57.6" r="1.4" fill="#fff"/><circle cx="60.1" cy="57.6" r="1.4" fill="#fff"/><path d="M33.2 52.2L43 49.6M66.8 52.2L57 49.6" stroke="${GLASS_CHALK}" stroke-opacity=".75" stroke-width="1.6" stroke-linecap="round"/><path d="M41.6 65.5q2 2.8 0 4.2q-2-1.4 0-4.2z" fill="#8fd3ff"/></g>
-  <ellipse class="k-cheek" cx="28.5" cy="68.5" rx="4.6" ry="2.6" fill="#ff8aa0"/><ellipse class="k-cheek" cx="71.5" cy="68.5" rx="4.6" ry="2.6" fill="#ff8aa0"/>
-  <path class="k-m k-m-smile" d="M46.8 69Q50 72.4 53.2 69" fill="none" stroke="${GLASS_CHALK}" stroke-width="2" stroke-linecap="round"/>
-  <path class="k-m k-m-frown" d="M47 71.4Q50 68.4 53 71.4" fill="none" stroke="${GLASS_CHALK}" stroke-width="2" stroke-linecap="round"/>
-  <path class="k-m k-m-cat" d="M45 69q2.5 3.3 5 0q2.5 3.3 5 0" fill="none" stroke="${GLASS_CHALK}" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
-  <path class="k-m k-m-flat" d="M47.2 70.4H52.8" stroke="${GLASS_CHALK}" stroke-width="2" stroke-linecap="round"/>
-  <path class="k-m k-m-wavy" d="M45.4 70.6q1.55-2.2 3.1 0t3.1 0t3.1 0" fill="none" stroke="${GLASS_CHALK}" stroke-width="1.8" stroke-linecap="round"/>
-  <ellipse class="k-m k-m-open" cx="50" cy="70.2" rx="2.8" ry="2.4" fill="${GLASS_CHALK}"/>
-  <ellipse class="k-m k-m-yawn" cx="50" cy="71" rx="3.7" ry="4.6" fill="#141928" stroke="${GLASS_CHALK}" stroke-width="1.6"/>
-  <circle class="k-snot" data-k="snot" cx="56.6" cy="68.4" r="3.6" fill="#bfe6ff" fill-opacity=".34" stroke="#d6efff" stroke-width=".8"/>
- </g>
- <path class="k-spark" d="M91 24.5l7-1.5M89.5 17.5l5.5-5.5M84 13.5l1.5-7" stroke="${GLASS_CHALK}" stroke-width="2.4" stroke-linecap="round"/>
-</g></svg>`
-}
-
-function buildStylesheet() {
-  return `.mcgk{--mcgk-s:88px;--mcgk-mh:0px;--bb:rgba(24,29,44,.86);--bbr:rgba(255,255,255,.14);--bt:#eef2fa;--bd:#58dda3;--bc:#58dda3;--bct:#0e2018;--bp:rgba(255,255,255,.15);--bq:#f6cd78;--bs:0 14px 34px rgba(5,8,18,.48),0 3px 10px rgba(5,8,18,.32),inset 0 1px 0 rgba(255,255,255,.14);--mb:rgba(22,27,42,.9);--mbr:rgba(255,255,255,.13);--mt:#eef2fa;--mt2:#a7b1c9;--mt3:#808ba5;--msep:rgba(255,255,255,.08);--mhov:rgba(255,255,255,.08);--mact:rgba(255,255,255,.14);--mcard:rgba(255,255,255,.055);--mcardh:rgba(88,221,163,.14);--msw:#47506a;--msh:0 18px 42px rgba(4,7,16,.54),0 3px 10px rgba(4,7,16,.34),inset 0 1px 0 rgba(255,255,255,.12);position:fixed;left:0;bottom:6px;width:var(--mcgk-s);height:var(--mcgk-s);z-index:2147483000;pointer-events:none;user-select:none;-webkit-user-select:none;touch-action:none;text-align:left;letter-spacing:normal;font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}
-.mcgk.on-light{--bb:rgba(255,255,255,.9);--bbr:rgba(28,36,56,.12);--bt:#1d2436;--bd:#189e6b;--bc:#189e6b;--bct:#fff;--bp:rgba(28,36,56,.12);--bq:#9a6714;--bs:0 12px 30px rgba(24,32,54,.16),0 2px 8px rgba(24,32,54,.08),inset 0 1px 0 rgba(255,255,255,.95);--mb:rgba(255,255,255,.92);--mbr:rgba(28,36,56,.12);--mt:#1d2436;--mt2:#5a647c;--mt3:#77819a;--msep:rgba(28,36,56,.08);--mhov:rgba(28,36,56,.055);--mact:rgba(28,36,56,.1);--mcard:rgba(28,36,56,.045);--mcardh:rgba(24,158,107,.12);--msw:#c8cfdf;--msh:0 16px 38px rgba(24,32,54,.18),0 3px 10px rgba(24,32,54,.09),inset 0 1px 0 rgba(255,255,255,.95)}
-.mcgk>svg{display:block;width:100%;height:100%;overflow:visible;filter:drop-shadow(0 5px 10px rgba(7,11,22,.28))}
-.mcgk.on-light>svg{filter:drop-shadow(0 5px 9px rgba(20,28,48,.18))}
-.mcgk .k-hit{pointer-events:visiblePainted;cursor:grab}.mcgk.drag .k-hit{cursor:grabbing}
-.mcgk .k-shadow{opacity:.9}
-.mcgk .k-x,.mcgk .k-m,.mcgk .k-acc,.mcgk .k-sticker,.mcgk .k-snot{display:none}
-${EYES.map(e => `.mcgk[data-eyes=${e}] .k-${e}`).join(',')}{display:inline}
-${MOUTHS.map(m => `.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
-.mcgk[data-eyes=back] [data-k=face]{display:none}
-.mcgk[data-eyes=sleep] .k-snot{display:inline}
-.mcgk[data-acc=santa] .k-acc-santa,.mcgk[data-acc=beret] .k-acc-beret,.mcgk[data-acc=party] .k-acc-party{display:inline}
-.mcgk[data-lv="2"] .k-heart,.mcgk[data-lv="3"] .k-heart,.mcgk[data-lv="4"] .k-heart,.mcgk[data-lv="4"] .k-gold{display:inline}
-.mcgk[data-eyes=back] .k-sticker{display:none}
-.mcgk .k-cheek{opacity:.44;transition:opacity .3s}.mcgk[data-eyes=happy] .k-cheek,.mcgk[data-eyes=love] .k-cheek,.mcgk[data-eyes=angry] .k-cheek,.mcgk[data-eyes=wink] .k-cheek,.mcgk[data-eyes=squeeze] .k-cheek{opacity:.88}.mcgk.shy .k-cheek{opacity:1}
-.mcgk .k-spark{opacity:0}.mcgk.spark .k-spark{opacity:1}
-.mcgk .k-z{font:700 12px system-ui,sans-serif;fill:#b8c4de;opacity:0}.mcgk[data-eyes=sleep] .k-z{opacity:.9}
-.mcgk .k-prog{display:none}.mcgk.busy .k-prog{display:inline}.mcgk.busy .k-dash{display:none}
-.mcgk.sit .k-shadow{display:none}
-.mcgk-live{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-.mcgk-bubble{position:absolute;bottom:calc(var(--mcgk-s) + 9px);left:0;box-sizing:border-box;width:max-content;max-width:252px;padding:10px 14px;border-radius:16px;background:var(--bb);border:1px solid var(--bbr);color:var(--bt);font-size:13px;line-height:1.56;font-weight:450;box-shadow:var(--bs);backdrop-filter:blur(16px) saturate(1.45);-webkit-backdrop-filter:blur(16px) saturate(1.45);opacity:0;transform:translateY(6px) scale(.94);transform-origin:var(--tail,50%) 100%;transition:opacity .16s ease,transform .26s cubic-bezier(.2,.9,.3,1.35);pointer-events:none;word-break:break-word;text-wrap:pretty}
-.mcgk-bubble::after{content:'';position:absolute;left:var(--tail,50%);bottom:-5px;width:9px;height:9px;margin-left:-4.5px;background:var(--bb);border-right:1px solid var(--bbr);border-bottom:1px solid var(--bbr);transform:rotate(45deg);border-radius:0 0 2px 0}
-.mcgk-bubble.on{opacity:1;transform:none}
-.mcgk-bubble .b-g{opacity:0}
-.mcgk-bubble.lift{bottom:calc(var(--mcgk-s) + var(--mcgk-mh) + 16px)}.mcgk-bubble.lift::after{display:none}
-.mcgk-bubble.below{bottom:auto;top:calc(var(--mcgk-s) + 9px);transform-origin:var(--tail,50%) 0}.mcgk-bubble.below::after{bottom:auto;top:-5px;transform:rotate(225deg)}
-.mcgk-bubble.side{bottom:calc(var(--mcgk-s)*.2);transform-origin:0 70%}.mcgk-bubble.side::after{left:-5px;bottom:16px;margin:0;transform:rotate(135deg)}
-.mcgk-bubble.side.sl{transform-origin:100% 70%}.mcgk-bubble.side.sl::after{left:auto;right:-5px;transform:rotate(-45deg)}
-.mcgk-bubble.st .b-t::before{content:'';display:inline-block;width:6px;height:6px;margin-right:7px;border-radius:50%;background:var(--bd);box-shadow:0 0 8px var(--bd);vertical-align:2px}
-.mcgk-bubble.bad .b-t::before{background:#ff6b81;box-shadow:0 0 8px rgba(255,107,129,.7)}
-.mcgk-bubble.warm{border-color:rgba(245,185,66,.36);box-shadow:var(--bs),0 0 20px rgba(245,185,66,.12),inset 0 0 0 1px rgba(245,185,66,.16);line-height:1.7}
-.mcgk-bubble.warm .b-t{display:block}
-.mcgk-bubble.warm .b-t::before{content:'';display:block;width:22px;height:2px;margin:0 0 7px;border-radius:1px;background:linear-gradient(90deg,#f5b942,#58dda3 75%,transparent)}
-.mcgk-bubble .b-q{display:none;margin-top:6px;text-align:right;font-size:12px;font-weight:650;letter-spacing:.04em;color:var(--bq);white-space:nowrap}
-.mcgk-bubble.warm .b-q{display:block}
-.mcgk-bubble i{display:none;height:3.5px;margin:8px 0 2px;border-radius:2px;background:var(--bp);overflow:hidden}
-.mcgk-bubble i b{display:block;width:0;height:100%;border-radius:2px;background:linear-gradient(90deg,var(--bd),#89f2c4);transition:width .45s ease}
-.mcgk-bubble.prog{min-width:138px}.mcgk-bubble.prog i{display:block}
-.mcgk-bubble button{all:unset;display:none;box-sizing:border-box;width:max-content;height:25px;margin:8px 0 2px;padding:0 12px;border-radius:12.5px;background:var(--bc);color:var(--bct);font-size:12px;font-weight:650;line-height:25px;cursor:pointer;transition:filter .15s,transform .15s}
-.mcgk-bubble.act button{display:block}.mcgk-bubble.act.on button{pointer-events:auto}
-.mcgk.qt .mcgk-bubble.on{pointer-events:auto;cursor:pointer}
-.mcgk-bubble button:hover{filter:brightness(1.08)}.mcgk-bubble button:active{transform:scale(.97)}.mcgk-bubble button:focus-visible{outline:2px solid var(--bd);outline-offset:2px}
-.mcgk-menu{position:absolute;bottom:calc(var(--mcgk-s) + 9px);left:0;box-sizing:border-box;width:226px;padding:7px;border-radius:16px;background:var(--mb);border:1px solid var(--mbr);color:var(--mt);font-size:13px;line-height:1;box-shadow:var(--msh);backdrop-filter:blur(18px) saturate(1.5);-webkit-backdrop-filter:blur(18px) saturate(1.5);pointer-events:none;visibility:hidden;opacity:0;transform:translateY(6px) scale(.97);transform-origin:50% 100%;transition:opacity .14s ease,transform .2s cubic-bezier(.2,.9,.3,1.2),visibility 0s .2s}
-.mcgk-menu.below{bottom:auto;top:calc(var(--mcgk-s) + 9px);transform:translateY(-6px) scale(.97);transform-origin:50% 0}
-.mcgk-menu.on{pointer-events:auto;visibility:visible;opacity:1;transform:none;transition-delay:0s}
-.mcgk-menu .m-b{display:flex;align-items:center;gap:6px;height:28px;padding:0 10px 7px;margin-bottom:6px;font-size:12px;border-bottom:1px solid var(--msep);white-space:nowrap}
-.mcgk-menu .m-b b{font-weight:650;color:var(--mt);white-space:nowrap}
-.mcgk-menu .m-b em{font-style:normal;font-size:11px;letter-spacing:1px;color:var(--mt3);white-space:nowrap}.mcgk-menu .m-b em u{text-decoration:none;color:#ff7aa2}
-.mcgk-menu .m-b small{margin-left:auto;font-size:11px;color:var(--mt3);font-variant-numeric:tabular-nums;white-space:nowrap}
-.mcgk-menu button{all:unset;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;width:100%;height:32px;padding:0 10px;border-radius:9px;cursor:pointer;color:inherit;font:inherit;transition:background .15s,color .15s}
-.mcgk-menu button:hover{background:var(--mhov)}.mcgk-menu button:active{background:var(--mact)}
-.mcgk-menu button:focus-visible{outline:2px solid var(--bd);outline-offset:-2px}
-.mcgk-menu .m-h{box-sizing:border-box;display:flex;align-items:center;justify-content:flex-start;gap:8px;min-height:36px;padding:0 10px;color:var(--mt);font-size:13px;font-weight:650;border-radius:9px}
-.mcgk-menu .m-h .m-icon{display:grid;place-items:center;flex:none;width:23px;height:23px;border-radius:6px;background:var(--mcard);color:var(--bd)}
-.mcgk-menu .m-h svg{width:14px;height:14px}
-.mcgk-menu .m-h .m-arrow{margin-inline-start:auto;color:var(--mt3)}
-.mcgk-menu button.m-h:hover .m-arrow{color:var(--bd)}
-.mcgk-menu .m-do{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:7px}
-.mcgk-menu .m-do button{flex-direction:column;justify-content:center;gap:5px;height:56px;padding:0;font-size:11.5px;color:var(--mt2);background:var(--mcard);border:1px solid var(--msep);border-radius:10px}
-.mcgk-menu .m-do button:hover{background:var(--mcardh);border-color:rgba(88,221,163,.35);color:var(--mt)}
-.mcgk-menu .m-do button[disabled]{opacity:.36;cursor:default;pointer-events:none}
-.mcgk-menu .m-do svg{display:block;width:17px;height:17px;color:var(--bd)}
-.mcgk-menu .m-sw{flex:none;position:relative;width:28px;height:16px;border-radius:8px;background:var(--msw);transition:background .18s}
-.mcgk-menu .m-sw::after{content:'';position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:transform .18s cubic-bezier(.3,.8,.3,1.2),background .18s}
-.mcgk-menu :is([aria-checked=true],[aria-pressed=true]) .m-sw{background:var(--bd)}.mcgk-menu :is([aria-checked=true],[aria-pressed=true]) .m-sw::after{transform:translateX(12px);background:var(--bct)}
-.mcgk-menu .m-seg{display:flex;align-items:center;justify-content:space-between;height:32px;padding:0 4px 0 10px}
-.mcgk-menu .m-seg div{display:flex;gap:2px;padding:2px;border-radius:9px;background:var(--mcard);border:1px solid var(--msep)}
-.mcgk-menu .m-seg button{width:30px;height:22px;padding:0;justify-content:center;border-radius:7px;font-size:12px;color:var(--mt2)}
-.mcgk-menu .m-seg button[aria-pressed=true]{background:var(--bd);color:var(--bct);font-weight:650}
-.mcgk-menu .m-sep{height:1px;margin:4px 0;background:var(--msep)}
-.mcgk-menu .m-q small{font-size:11.5px;color:var(--mt3)}
-.mcgk-fx{position:fixed;inset:0;z-index:2147483000;pointer-events:none;overflow:hidden}
-.mcgk-fx i{position:absolute;left:0;top:0;display:block;will-change:transform,opacity;font:800 17px/1 system-ui,sans-serif;font-style:normal;text-align:center}
-.mcgk-fx svg{display:block;width:100%;height:100%}
-.mcgk-dim{position:fixed;inset:0;z-index:2147482999;pointer-events:none;opacity:0;transition:opacity .5s ease;background:radial-gradient(circle 190px at var(--sx,50%) var(--sy,80%),rgba(255,236,190,.16) 0,rgba(0,0,0,0) 55%,rgba(8,9,14,.55) 100%)}
-.mcgk-dim.on{opacity:1}
-.mcgk-chat{position:absolute;right:-3px;top:2px;width:28px;height:28px;padding:0;border:1px solid #58dda3;border-radius:50%;background:#252d44;color:#e4ebf7;display:grid;place-items:center;cursor:pointer;pointer-events:auto}
-.mcgk-chat svg{width:17px;height:17px}.mcgk-chat:focus-visible{outline:2px solid #58dda3;outline-offset:2px}
-.mcgk-stage[data-dock=right] .mcgk-chat{left:-2px;right:auto}
-.mcgk-dock-hit{display:none;position:absolute;top:32%;width:54%;height:62%;padding:0;border:0;background:transparent;pointer-events:auto;cursor:pointer}
-.mcgk-dock-hit:focus-visible{outline:2px solid #58dda3;outline-offset:-2px}
-.mcgk-stage[data-dock] .mcgk-dock-hit{display:block}
-.mcgk-stage[data-dock=left] .mcgk-dock-hit{right:0}
-.mcgk-stage[data-dock=right] .mcgk-dock-hit{left:0}
-.mcgk-stage .k-hit{touch-action:none}.mcgk-stage{touch-action:auto}
-@media(prefers-reduced-motion:reduce){.mcgk-bubble,.mcgk-menu{transition:opacity .16s ease;transform:none}}`
-}
+import {
+  CHAR_MS,
+  CHALK,
+  DIRECTOR_LINES,
+  EGG_HINTS,
+  EGGS,
+  EYES,
+  FXS,
+  G,
+  GOLD,
+  IDLE_LINES,
+  IDLE_POLL_MS,
+  INK,
+  KONAMI,
+  LEVELS,
+  mergeCloudStorageState,
+  MINT,
+  MOUTH_OF,
+  MOUTHS,
+  normalizeDock,
+  normalizeProfileLayout,
+  PET_LINES,
+  PICK_LINES,
+  PINK,
+  POKE_LINES,
+  POKE_MORE_LINES,
+  QUOTE_SWITCH_SPEED,
+  REEL_LINES,
+  ROUTES,
+  RUNNING_POLL_MS,
+  SIZES,
+  SLEEP_TALK,
+  STYLE_LINES,
+  TITLES,
+  VERSION,
+} from './kadaConstants'
+import { buildKadaSvg, buildStylesheet } from './kadaAssets'
 
 export default function mountKada(stage) {
   const host = window
@@ -295,13 +54,19 @@ export default function mountKada(stage) {
   host.__mcgPet?.destroy?.(true)
 
   const nativeStage = stage?.native === true
+  const profileKey = nativeStage || host.innerWidth < 768 ? 'mobile' : 'desktop'
+  const otherProfileKey = profileKey === 'mobile' ? 'desktop' : 'mobile'
   const reducedPreference = host.matchMedia('(prefers-reduced-motion: reduce)')
   let reduced = reducedPreference.matches
   let agentState = null
+  let companionMode = false
   let lastAnchor = ''
   let parked = 0
   let anchorAt = 0
   let interacting = false
+  let eggsOpen = false
+  let quickBusy = false
+  let menuAutoCloseTimer = 0
 
   const now = () => performance.now()
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
@@ -320,19 +85,40 @@ export default function mountKada(stage) {
     }
   }
 
-  // ---- 偏好与记忆（本地同步镜像 + V3 pet.storage 云端防抖同步）
-  const prefs = { quiet: false, stay: false, size: host.innerWidth < 600 ? 's' : 'm', pos: 0.8, hinted: 0 }
+  // ---- 偏好与记忆（跨端共享人格记忆，按 desktop/mobile 分端隔离尺寸、位置与停靠状态）
+  const defaultLayout = {
+    size: profileKey === 'mobile' ? 's' : 'm',
+    pos: 0.8,
+    dock: 0,
+  }
+  const prefs = { quiet: false, stay: false, hinted: 0, director: false }
+  let layout = { ...defaultLayout }
+  let otherProfileCache = null
+
   try {
     const saved = JSON.parse(host.localStorage.getItem('mcgk-prefs') || '{}')
-    if (saved && typeof saved === 'object') Object.assign(prefs, saved)
+    if (saved && typeof saved === 'object') {
+      prefs.quiet = !!saved.quiet
+      prefs.stay = !!saved.stay
+      prefs.hinted = saved.hinted ? 1 : 0
+      prefs.director = !!saved.director
+      // 仅桌面端兜底迁移旧版 mcgk-prefs 中的 size/pos，不覆盖移动端默认小尺寸
+      if (profileKey === 'desktop' && (saved.size || saved.pos !== undefined)) {
+        layout = normalizeProfileLayout(saved, defaultLayout)
+      }
+    }
   } catch {
     // ignore storage read error
   }
-  prefs.quiet = !!prefs.quiet
-  prefs.stay = !!prefs.stay
-  if (!SIZES[prefs.size]) prefs.size = 'm'
-  prefs.pos = clamp(+prefs.pos || 0, 0, 1)
-  let SIZE = SIZES[prefs.size]
+  try {
+    const savedLayout = JSON.parse(host.localStorage.getItem(`mcgk-layout-${profileKey}`) || 'null')
+    if (savedLayout && typeof savedLayout === 'object') {
+      layout = normalizeProfileLayout(savedLayout, layout)
+    }
+  } catch {
+    // ignore layout storage read error
+  }
+  let SIZE = SIZES[layout.size]
   let GROUND = 6
 
   const mem = { first: 0, day: '', days: 0, love: 0, gain: 0, eggs: {}, note: '' }
@@ -355,15 +141,23 @@ export default function mountKada(stage) {
     cloudSaveTimer = host.setTimeout(() => {
       cloudSaveTimer = 0
       if (!k.alive) return
+      const profiles = {
+        [profileKey]: {
+          size: layout.size,
+          pos: layout.pos,
+          dock: normalizeDock(layout.dock),
+        },
+      }
+      if (otherProfileCache) profiles[otherProfileKey] = otherProfileCache
       const payload = {
-        v: 1,
+        v: 2,
         prefs: {
           quiet: prefs.quiet,
           stay: prefs.stay,
-          size: prefs.size,
-          pos: prefs.pos,
           hinted: prefs.hinted ? 1 : 0,
+          director: !!k.director,
         },
+        profiles,
         mem: {
           first: mem.first,
           day: mem.day,
@@ -379,8 +173,10 @@ export default function mountKada(stage) {
   }
 
   function savePrefs() {
+    prefs.director = !!k.director
     try {
       host.localStorage.setItem('mcgk-prefs', JSON.stringify(prefs))
+      host.localStorage.setItem(`mcgk-layout-${profileKey}`, JSON.stringify(layout))
     } catch {
       // ignore localStorage failure
     }
@@ -401,42 +197,37 @@ export default function mountKada(stage) {
     try {
       const remote = await stage.storage.get()
       if (!k.alive) return
-      if (remote && typeof remote === 'object' && (remote.prefs || remote.mem)) {
-        const rp = remote.prefs || {}
-        if (typeof rp.quiet === 'boolean') prefs.quiet = rp.quiet
-        if (typeof rp.stay === 'boolean') prefs.stay = rp.stay
-        if (SIZES[rp.size] && rp.size !== prefs.size) {
-          prefs.size = rp.size
-          SIZE = SIZES[prefs.size]
+      if (remote && typeof remote === 'object' && (remote.prefs || remote.profiles || remote.mem)) {
+        const merged = mergeCloudStorageState(remote, profileKey, prefs, layout, mem)
+        Object.assign(prefs, merged.prefs)
+        k.director = !!prefs.director
+        if (merged.otherProfile) otherProfileCache = merged.otherProfile
+        const prevSize = layout.size
+        layout = merged.layout
+        if (layout.size !== prevSize) {
+          SIZE = SIZES[layout.size]
           root.style.setProperty('--mcgk-s', `${SIZE}px`)
           k.x = clamp(k.x, 0, maxX())
         }
-        if (typeof rp.pos === 'number' && Number.isFinite(rp.pos)) {
-          prefs.pos = clamp(rp.pos, 0, 1)
-        }
-        if (rp.hinted) prefs.hinted = 1
-
-        const rm = remote.mem || {}
-        if (+rm.first && (!mem.first || +rm.first < mem.first)) mem.first = +rm.first
-        mem.days = Math.max(mem.days, +rm.days || 0)
-        mem.love = Math.max(mem.love, +rm.love || 0)
-        if (rm.day === mem.day) mem.gain = Math.max(mem.gain, +rm.gain || 0)
-        if (rm.eggs && typeof rm.eggs === 'object') {
-          Object.assign(mem.eggs, rm.eggs)
-        }
-        if (rm.note && !mem.note) mem.note = String(rm.note)
-
+        Object.assign(mem, merged.mem)
         try {
           host.localStorage.setItem('mcgk-prefs', JSON.stringify(prefs))
+          host.localStorage.setItem(`mcgk-layout-${profileKey}`, JSON.stringify(layout))
           host.localStorage.setItem('mcgk-mem', JSON.stringify(mem))
         } catch {
           // ignore
         }
         dress()
+        if (layout.dock && !parked && !k.drag && !k.menu) {
+          dock(layout.dock, true)
+        } else if (!layout.dock && parked && !k.drag) {
+          undock(true)
+        } else if (!parked && !k.drag && !companionMode) {
+          k.x = clamp(maxX() * layout.pos, 0, maxX())
+        }
         if (k.menu) drawMenu()
       } else {
-        // 首次从 localStorage 一次性迁移到云端 pet.storage
-        const hasLocal = mem.love > 0 || Object.keys(mem.eggs).length > 0 || prefs.hinted || prefs.quiet || prefs.stay
+        const hasLocal = mem.love > 0 || Object.keys(mem.eggs).length > 0 || prefs.hinted || prefs.quiet || prefs.stay || layout.dock !== 0
         if (hasLocal) scheduleCloudSync()
       }
     } catch {
@@ -491,16 +282,24 @@ export default function mountKada(stage) {
   const ICON = '<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">'
   const ICON_UP = `${ICON}<rect x="2.5" y="11" width="13" height="4.5" rx="1"/><path d="M5.4 13.2h.9M8.6 13.2h.9M11.8 13.2h.9M9 8V2.6M6.6 5L9 2.6L11.4 5"/></svg>`
   const ICON_DOWN = `${ICON}<rect x="2.5" y="2.5" width="13" height="4.5" rx="1"/><path d="M5.4 4.8h.9M8.6 4.8h.9M11.8 4.8h.9M9 10v5.4M6.6 13L9 15.4L11.4 13"/></svg>`
+  const ICON_PET = `${ICON}<path d="M9 14.5S3.4 11 3.4 6.8a3.2 3.2 0 0 1 5.6-2.1a3.2 3.2 0 0 1 5.6 2.1C14.6 11 9 14.5 9 14.5z"/></svg>`
+  const ICON_CLOSE = `${ICON}<path d="M5 5l8 8M13 5l-8 8"/></svg>`
   const workshopTitle = `<span class="m-icon" aria-hidden="true">${ICON}<rect x="2.5" y="4" width="13" height="10" rx="2"/><path d="m7.5 6.8 4 2.2-4 2.2z"/></svg></span><span>动态封面工坊</span>`
   const menuHeading = stage?.openWorkshop
-    ? `<button type="button" role="menuitem" class="m-h" data-act="workshop">${workshopTitle}${ICON.replace('<svg', '<svg class="m-arrow" aria-hidden="true"')}<path d="m7 5 4 4-4 4"/></svg></button>`
-    : `<div class="m-h">${workshopTitle}</div>`
+    ? `<div class="m-h"><button type="button" role="menuitem" class="m-title-btn" data-act="workshop">${workshopTitle}${ICON.replace('<svg', '<svg class="m-arrow" aria-hidden="true"')}<path d="m7 5 4 4-4 4"/></svg></button><button type="button" class="m-close" data-act="dismiss" title="关闭互动菜单" aria-label="关闭互动菜单">${ICON_CLOSE}</button></div>`
+    : `<div class="m-h"><div class="m-title-static">${workshopTitle}<small class="m-style-tag"></small></div><button type="button" class="m-close" data-act="dismiss" title="关闭互动菜单" aria-label="关闭互动菜单">${ICON_CLOSE}</button></div>`
+  const thirdActionHtml = nativeStage
+    ? `<button type="button" role="menuitem" data-act="pet" title="摸摸咔嗒的头">${ICON_PET}<span>摸摸头</span></button>`
+    : `<button type="button" role="menuitem" data-act="perch">${ICON_UP}<span>上看台</span></button>`
 
   const menuHtml = `<div class="mcgk-menu" role="${nativeStage ? 'group' : 'menu'}" aria-label="咔嗒的菜单">${menuHeading}
-<div class="m-b"><b></b><em></em><small></small></div>
+<button type="button" class="m-b" data-act="eggs" aria-expanded="false"><b></b><em></em><small></small></button>
+<div class="m-eggs" aria-label="彩蛋线索"></div>
+<div class="m-task"><div class="m-task-top"><span class="m-task-lib">正在拍摄…</span><strong class="m-task-pct"></strong></div><div class="m-task-bar"><b></b></div><button type="button" data-act="quick-stop">停止拍摄</button></div>
+<div class="m-quick"><button type="button" data-act="quick-generate">拍全部封面</button><button type="button" data-act="quick-second">轮换风格</button></div>
 <div class="m-do"><button type="button" role="menuitem" data-act="feed" title="扔一颗爆米花给它">${ICON}<path d="M4.6 8.2l1.3 7.3h6.2l1.3-7.3z"/><path d="M7.4 8.6l.5 6.6M10.6 8.6l-.5 6.6"/><path d="M4.7 8a2 2 0 0 1 1.8-3.2a2.6 2.6 0 0 1 5-.1A2 2 0 0 1 13.3 8"/></svg><span>爆米花</span></button>
 <button type="button" role="menuitem" data-act="dance" title="让它跳一段">${ICON}<path d="M7 13V4.3l6.5-1.5v8.5"/><ellipse cx="5.2" cy="13.2" rx="1.9" ry="1.6"/><ellipse cx="11.7" cy="11.4" rx="1.9" ry="1.6"/></svg><span>跳一段</span></button>
-<button type="button" role="menuitem" data-act="perch">${ICON_UP}<span>上看台</span></button>
+${thirdActionHtml}
 <button type="button" role="menuitem" data-act="recite" title="念一句「星游记」">${ICON}<path d="M5.2 3.4v11.2L14 9z"/></svg><span>念一句</span></button></div>
 <button type="button" role="menuitemcheckbox" data-act="quiet" title="只在开拍、进度和收工时说话"><span>安静模式</span><span class="m-sw"></span></button>
 <button type="button" role="menuitemcheckbox" data-act="stay" title="站在原地，不到处走"><span>原地待命</span><span class="m-sw"></span></button>
@@ -508,14 +307,13 @@ export default function mountKada(stage) {
 <div class="m-sep"></div>
 <button type="button" role="menuitem" data-act="stylist" title="让智能助手帮你查看媒体库并推荐封面风格"><span>问助手挑封面</span></button>
 <button type="button" role="menuitem" data-act="assistant"><span>打开智能助手</span></button>
-<button type="button" role="menuitem" class="m-q" data-act="leave" title="靠边停靠，点一下随时回来"><span>靠边休息</span><small>轻点唤回</small></button>
-<button type="button" role="menuitem" data-act="dismiss"><span>关闭互动菜单</span></button></div>`
+<button type="button" role="menuitem" class="m-q" data-act="leave" title="靠边停靠，点一下随时回来"><span>靠边休息</span><small>轻点唤回</small></button></div>`
 
   const root = doc.createElement('div')
-  root.className = 'mcgk mcgk-stage'
+  root.className = nativeStage ? 'mcgk mcgk-stage native-stage' : 'mcgk mcgk-stage'
   root.dataset.eyes = 'open'
   root.dataset.mouth = 'smile'
-  root.setAttribute('aria-label', '咔嗒：可拖动，右键或长按打开互动菜单')
+  root.setAttribute('aria-label', nativeStage ? '咔嗒：可拖动、原地轻揉抚摸，长按打开互动菜单' : '咔嗒：可拖动，右键或长按打开互动菜单')
   root.style.setProperty('--mcgk-s', `${SIZE}px`)
   root.innerHTML = `${buildKadaSvg()}${menuHtml}<div class="mcgk-bubble" aria-hidden="true"><span class="b-t"><span></span><span class="b-g"></span></span><span class="b-q"></span><i><b></b></i><button type="button" tabindex="-1"></button></div><span class="mcgk-live" role="status" aria-live="polite"></span>`
 
@@ -565,6 +363,15 @@ export default function mountKada(stage) {
   const bubbleQ = bubble.querySelector('.b-q')
   const menu = root.querySelector('.mcgk-menu')
   const bond = menu.querySelector('.m-b')
+  const eggsBox = menu.querySelector('.m-eggs')
+  const taskBox = menu.querySelector('.m-task')
+  const taskLibEl = taskBox.querySelector('.m-task-lib')
+  const taskPctEl = taskBox.querySelector('.m-task-pct')
+  const taskBarEl = taskBox.querySelector('.m-task-bar b')
+  const quickBox = menu.querySelector('.m-quick')
+  const quickGenBtn = quickBox.querySelector('[data-act="quick-generate"]')
+  const quickSecondBtn = quickBox.querySelector('[data-act="quick-second"]')
+  const styleTagEl = menu.querySelector('.m-style-tag')
   const P = {}
 
   if (nativeStage) menu.querySelectorAll('button[role]').forEach(btn => btn.removeAttribute('role'))
@@ -613,7 +420,7 @@ export default function mountKada(stage) {
     slow: 0,
     menu: false,
     menuBelow: false,
-    x: clamp(maxX() * prefs.pos, 0, maxX()),
+    x: clamp(maxX() * layout.pos, 0, maxX()),
     y: 0,
     base: 0,
     vx: 0,
@@ -687,7 +494,7 @@ export default function mountKada(stage) {
     orbitLast: null,
     sleepTalk: 0,
     showUntil: 0,
-    director: false,
+    director: !!prefs.director,
     light: null,
     scroll: 0,
     scrollAt: 0,
@@ -709,6 +516,8 @@ export default function mountKada(stage) {
     deferSay: null,
     downAt: -1e9,
     gesture: null,
+    lastTap: null,
+    stickTaps: [],
   }
   host.__mcgPet = k
 
@@ -878,7 +687,11 @@ export default function mountKada(stage) {
   }
   function say(text, ms, prio = 2, opt) {
     const t = now()
-    if (k.away) return false
+    if (k.away || stageHidden()) return false
+    // 宿主 Agent 正在思考或执行工具且非陪聊态时，避免低优先级自绘气泡与宿主气泡重叠
+    if (!companionMode && prio <= 1 && (agentState?.thinking || agentState?.phase === 'thinking' || agentState?.phase === 'tool')) {
+      return false
+    }
     if (prefs.quiet && prio <= 1 && !opt?.perf) return false
     if (k.perf && !opt?.perf) {
       if (k.perf.auto && prio >= 2) stopAutoQuote()
@@ -891,15 +704,17 @@ export default function mountKada(stage) {
     if (prio <= 1 && t - k.lastChat < 3000) return false
     const chars = Array.from(text)
     for (const key in bmemo) delete bmemo[key]
+    // App 端禁止气泡按钮拦截底层触摸，仅在 Web 端显示可点击气泡动作按钮
+    const effectiveAct = nativeStage ? null : (opt?.act || null)
     bubble.className = 'mcgk-bubble on'
       + (opt?.st ? ' st' : '')
       + (opt?.bad ? ' bad' : '')
       + (opt?.prog ? ' prog' : '')
-      + (opt?.act ? ' act' : '')
+      + (effectiveAct ? ' act' : '')
       + (opt?.perf ? ' warm' : '')
     bubbleQ.textContent = opt?.by || ''
     flag('qt', !!opt?.perf)
-    bubbleAct = opt?.act || null
+    bubbleAct = effectiveAct
     bubbleBtn.textContent = bubbleAct ? `${bubbleAct.label} ›` : ''
     k.said = chars
     k.typed = reduced ? chars.length : 0
@@ -1043,10 +858,18 @@ export default function mountKada(stage) {
   let pollTimer = 0
   let ticks = 0
   let polling = false
+  let lastRefreshAt = 0
 
   function pollIn(ms) {
     host.clearTimeout(pollTimer)
     pollTimer = host.setTimeout(poll, ms)
+  }
+
+  function refreshState(force = false) {
+    const t = now()
+    if (!force && t - lastRefreshAt < 1500) return
+    lastRefreshAt = t
+    poll()
   }
 
   function apply(s) {
@@ -1055,6 +878,9 @@ export default function mountKada(stage) {
     if (ts && ts < lastTs) return
     if (ts > lastTs) lastTs = ts
 
+    const failedLibraries = Array.isArray(s.failedLibraries)
+      ? s.failedLibraries.map(x => String(x || '').trim()).filter(Boolean).slice(0, 5)
+      : (Array.isArray(k.state.failedLibraries) ? k.state.failedLibraries : [])
     const c = {
       enabled: s.enabled !== false,
       noServer: !!s.noServer,
@@ -1062,8 +888,13 @@ export default function mountKada(stage) {
       done: +s.done || 0,
       total: +s.total || 0,
       failed: +s.failed || 0,
-      style: String(s.style || ''),
+      failedLibraries,
+      style: String(s.style ?? k.state.style ?? ''),
+      styleIndex: +(s.styleIndex ?? k.state.styleIndex ?? 1) || 1,
+      styleVariant: String(s.styleVariant ?? k.state.styleVariant ?? 'animated'),
       library: String(s.library || ''),
+      lastRunText: String(s.lastRunText ?? k.state.lastRunText ?? ''),
+      lastMessage: String(s.lastMessage ?? k.state.lastMessage ?? ''),
       auto: !!s.auto,
     }
     const key = JSON.stringify(c)
@@ -1097,7 +928,7 @@ export default function mountKada(stage) {
           quoteForCover()
         }
         k.curLib = c.library
-        const activeCell = doc.querySelector('.mcg-frame[data-now]')
+        const activeCell = !nativeStage ? doc.querySelector('.mcg-frame[data-now]') : null
         if (activeCell) {
           later(() => walkToCard(activeCell), 430)
         }
@@ -1119,10 +950,13 @@ export default function mountKada(stage) {
       if (c.failed) {
         face('sad', 2600)
         sweat()
-        say(`这次有 ${c.failed} 条 NG。`, null, 3, {
+        const failedHint = c.failedLibraries.length ? `（${c.failedLibraries.slice(0, 2).join('、')}）` : ''
+        say(`这次有 ${c.failed} 条 NG${failedHint}。`, null, 3, {
           st: 1,
           bad: 1,
-          act: page() && { label: '看是哪个库', run: () => openTab('libraries') },
+          act: page()
+            ? { label: '看是哪个库', run: () => openTab('libraries') }
+            : { label: '让助手排查', run: () => void runQuickAction('retry_failed') },
         })
       } else {
         const n = k.runTotal
@@ -1152,18 +986,20 @@ export default function mountKada(stage) {
 
   function sync() {
     if (!k.alive) return
-    const route = location.pathname + location.hash
-    if (route !== k.route) {
-      const firstRoute = !k.route
-      k.route = route
-      if (!firstRoute && !page()) {
-        const hit = ROUTES.find(([re]) => re.test(route))
-        if (hit) later(() => sayOnce(`route${hit[1]}`, 60000, hit[1], 2800, 1), 600)
+    if (!nativeStage) {
+      const route = location.pathname + location.hash
+      if (route !== k.route) {
+        const firstRoute = !k.route
+        k.route = route
+        if (!firstRoute && !page()) {
+          const hit = ROUTES.find(([re]) => re.test(route))
+          if (hit) later(() => sayOnce(`route${hit[1]}`, 60000, hit[1], 2800, 1), 600)
+        }
       }
+      findReel()
     }
-    findReel()
     if (ticks++ % 5 === 0) surroundings()
-    later(sync, 500)
+    later(sync, nativeStage ? 1000 : 500)
   }
 
   function poll() {
@@ -1188,11 +1024,13 @@ export default function mountKada(stage) {
 
   function surroundings() {
     let light = !host.matchMedia('(prefers-color-scheme: dark)').matches
-    for (let el = doc.querySelector('.v-application') || doc.body, i = 0; el && i < 4; el = el.parentElement, i++) {
-      const m = (host.getComputedStyle(el).backgroundColor || '').match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
-      if (m && (m[4] === undefined || +m[4] > 0.5)) {
-        light = (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 > 0.55
-        break
+    if (!nativeStage) {
+      for (let el = doc.querySelector('.v-application') || doc.body, i = 0; el && i < 4; el = el.parentElement, i++) {
+        const m = (host.getComputedStyle(el).backgroundColor || '').match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
+        if (m && (m[4] === undefined || +m[4] > 0.5)) {
+          light = (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 > 0.55
+          break
+        }
       }
     }
     if (agentState?.theme) light = agentState.theme === 'light'
@@ -1214,14 +1052,16 @@ export default function mountKada(stage) {
     if (viewport) {
       ground = Math.max(ground, (viewport.safeArea?.bottom || 0) + 6, viewport.keyboardInset || 0)
       if (dockBounds?.height && dockBounds.y >= 0) {
-        ground = Math.max(ground, (viewport.height || host.innerHeight) - dockBounds.y + 4)
+        ground = Math.max(ground, (viewport.height || host.innerHeight) - dockBounds.y + 6)
       }
       ground = clamp(ground, 6, Math.max(6, host.innerHeight - SIZE - 8))
     }
-    for (const nav of doc.querySelectorAll('.footer-nav-card,.v-bottom-navigation')) {
-      const r = nav.getBoundingClientRect()
-      if (r.height > 0 && r.height < 140 && r.bottom >= host.innerHeight - 40 && host.getComputedStyle(nav).visibility !== 'hidden') {
-        ground = Math.max(ground, Math.round(host.innerHeight - r.top) + 4)
+    if (!nativeStage) {
+      for (const nav of doc.querySelectorAll('.footer-nav-card,.v-bottom-navigation')) {
+        const r = nav.getBoundingClientRect()
+        if (r.height > 0 && r.height < 140 && r.bottom >= host.innerHeight - 40 && host.getComputedStyle(nav).visibility !== 'hidden') {
+          ground = Math.max(ground, Math.round(host.innerHeight - r.top) + 4)
+        }
       }
     }
     if (ground !== GROUND) {
@@ -1229,36 +1069,98 @@ export default function mountKada(stage) {
       root.style.bottom = `${ground}px`
       if (parked) reportAnchor(true)
     }
-    if (!parked && k.mode === 'idle' && k.target === null && !k.drag && !k.perched && !k.act && k.y === 0 && maxX() > 0 && k.x >= 0) {
+    if (!parked && !companionMode && k.mode === 'idle' && k.target === null && !k.drag && !k.perched && !k.act && k.y === 0 && maxX() > 0 && k.x >= 0) {
       const p = +(k.x / maxX()).toFixed(3)
-      if (Math.abs(p - prefs.pos) > 0.02) {
-        prefs.pos = p
+      if (Math.abs(p - layout.pos) > 0.02) {
+        layout.pos = p
         savePrefs()
       }
     }
   }
 
-  // ---- 右键/长按菜单
+  // ---- 右键/长按菜单与封面副驾快捷动作
+  function resetMenuAutoClose() {
+    host.clearTimeout(menuAutoCloseTimer)
+    if (!nativeStage || !k.menu) return
+    // App 端无操作 15 秒自动收起菜单，避免遗留菜单挡住底层 MP 按钮
+    menuAutoCloseTimer = host.setTimeout(() => {
+      if (k.alive && k.menu) closeMenu()
+    }, 15000)
+  }
+
+  function renderEggsDrawer() {
+    eggsBox.classList.toggle('on', eggsOpen)
+    bond.setAttribute('aria-expanded', String(eggsOpen))
+    if (!eggsOpen) return
+    const clueKey = nativeStage ? 'mobile' : 'desktop'
+    eggsBox.innerHTML = EGG_HINTS.map(entry => {
+      const unlocked = Boolean(mem.eggs[entry.key])
+      return `<div class="m-egg-row${unlocked ? ' done' : ''}"><i>${unlocked ? '✓' : '·'}</i><span><b>${entry.name}</b>${unlocked ? '已解锁' : entry[clueKey]}</span></div>`
+    }).join('')
+  }
+
   function drawMenu() {
     const lv = level()
+    const foundCount = EGGS.filter(e => mem.eggs[e]).length
     bond.children[0].textContent = TITLES[lv]
     bond.children[1].innerHTML = `<u>${'♥'.repeat(lv + 1)}</u>${'♥'.repeat(4 - lv)}`
-    bond.children[2].textContent = `彩蛋 ${EGGS.filter(e => mem.eggs[e]).length}/${EGGS.length}`
-    bond.title = `认识第 ${met + 1} 天。摸摸它、喂它、一起拍完封面，好感都会涨`
+    bond.children[2].textContent = `彩蛋 ${foundCount}/${EGGS.length} ${eggsOpen ? '▴' : '▾'}`
+    bond.title = `认识第 ${met + 1} 天。点击展开/收起彩蛋线索`
+    renderEggsDrawer()
+
+    if (styleTagEl) {
+      styleTagEl.textContent = k.state.style ? `· ${k.state.style}` : ''
+    }
+
+    const running = Boolean(k.state.running)
+    taskBox.classList.toggle('on', running)
+    if (running) {
+      const done = +k.state.done || 0
+      const total = +k.state.total || 0
+      taskLibEl.textContent = k.state.library ? `正在拍《${k.state.library}》` : '正在生成封面…'
+      taskPctEl.textContent = total > 0 ? `${done}/${total}` : '进行中'
+      taskBarEl.style.width = `${total > 0 ? clamp((done / total) * 100, 4, 100).toFixed(0) : 25}%`
+    }
+
+    const showQuick = !running && stage?.canManage !== false && typeof stage?.quickAction === 'function' && k.state.enabled !== false && !k.state.noServer
+    quickBox.classList.toggle('hidden', !showQuick)
+    if (showQuick) {
+      quickGenBtn.disabled = quickBusy
+      quickGenBtn.textContent = quickBusy ? '提交中…' : '拍全部封面'
+      const hasFailed = (k.state.failedLibraries?.length || 0) > 0 || (k.state.failed || 0) > 0
+      quickSecondBtn.disabled = quickBusy
+      quickSecondBtn.classList.toggle('warn', hasFailed)
+      quickSecondBtn.dataset.mode = hasFailed ? 'retry_failed' : 'rotate'
+      quickSecondBtn.textContent = hasFailed ? `排查失败(${k.state.failed || k.state.failedLibraries.length})` : '轮换风格'
+    }
+
     const pb = menu.querySelector('[data-act=perch]')
-    const can = k.perched || (!!perch() && k.mode === 'idle')
-    pb.disabled = !can
-    pb.innerHTML = `${k.perched ? ICON_DOWN : ICON_UP}<span>${k.perched ? '下来' : '上看台'}</span>`
-    pb.title = k.perched ? '从封面上跳下来' : can ? '跳到页头那排封面上坐着' : '打开插件详情页、页头有那排封面时才上得去'
+    if (pb) {
+      const can = k.perched || (!!perch() && k.mode === 'idle')
+      pb.disabled = !can
+      pb.innerHTML = `${k.perched ? ICON_DOWN : ICON_UP}<span>${k.perched ? '下来' : '上看台'}</span>`
+      pb.title = k.perched ? '从封面上跳下来' : can ? '跳到页头那排封面上坐着' : '打开插件详情页、页头有那排封面时才上得去'
+    }
     const toggleAttribute = nativeStage ? 'aria-pressed' : 'aria-checked'
     menu.querySelector('[data-act=quiet]').setAttribute(toggleAttribute, String(prefs.quiet))
     menu.querySelector('[data-act=stay]').setAttribute(toggleAttribute, String(prefs.stay))
-    menu.querySelectorAll('[data-size]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.size === prefs.size)))
+    menu.querySelectorAll('[data-size]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.size === layout.size)))
+  }
+
+  function layoutMenuBounds() {
+    const headroom = host.innerHeight - GROUND - k.y - SIZE
+    menu.style.maxHeight = ''
+    k.menuBelow = headroom < menu.offsetHeight + 16 && GROUND + k.y > headroom
+    menu.classList.toggle('below', k.menuBelow)
+    menu.style.maxHeight = `${Math.max(60, (k.menuBelow ? GROUND + k.y : headroom) - 16)}px`
+    menu.style.overflowY = 'auto'
+    root.style.setProperty('--mcgk-mh', `${menu.offsetHeight}px`)
+    placeMenu()
   }
 
   function openMenu() {
     if (parked) undock()
-    if (k.menu || k.away) return
+    if (k.menu || k.away || stageHidden()) return
     if (k.mode === 'sleep') wake()
     stopAutoQuote()
     k.menu = true
@@ -1267,23 +1169,21 @@ export default function mountKada(stage) {
     k.sulkUntil = 0
     if (k.eyes === 'back') face('open')
     drawMenu()
-    const headroom = host.innerHeight - GROUND - k.y - SIZE
-    menu.style.maxHeight = ''
-    k.menuBelow = headroom < menu.offsetHeight + 16 && GROUND + k.y > headroom
-    menu.classList.toggle('below', k.menuBelow)
     menu.classList.add('on')
-    menu.style.maxHeight = `${Math.max(60, (k.menuBelow ? GROUND + k.y : headroom) - 16)}px`
-    menu.style.overflowY = 'auto'
-    root.style.setProperty('--mcgk-mh', `${menu.offsetHeight}px`)
+    layoutMenuBounds()
     hush()
     touched()
-    placeMenu()
+    resetMenuAutoClose()
     reportAnchor(true)
   }
 
   function closeMenu() {
+    host.clearTimeout(menuAutoCloseTimer)
+    menuAutoCloseTimer = 0
     if (!k.menu) return
     k.menu = false
+    eggsOpen = false
+    eggsBox.classList.remove('on')
     menu.classList.remove('on')
     k.nextAct = now() + 4000
     reportAnchor(true)
@@ -1295,9 +1195,9 @@ export default function mountKada(stage) {
   }
 
   function setSize(key) {
-    if (!SIZES[key] || key === prefs.size) return
+    if (!SIZES[key] || key === layout.size) return
     const center = k.x + SIZE / 2
-    prefs.size = key
+    layout.size = key
     SIZE = SIZES[key]
     root.style.setProperty('--mcgk-s', `${SIZE}px`)
     k.x = clamp(center - SIZE / 2, 0, maxX())
@@ -1306,12 +1206,117 @@ export default function mountKada(stage) {
     say(key === 's' ? '缩小！这样更不挡路。' : key === 'l' ? '变大！看得更清楚了吧。' : '还是这个个头顺眼。', 2200, 3)
   }
 
+  async function runQuickAction(action) {
+    if (quickBusy || typeof stage?.quickAction !== 'function') return
+    quickBusy = true
+    if (k.menu) drawMenu()
+    try {
+      const res = await stage.quickAction(action, {
+        failedLibraries: k.state.failedLibraries || [],
+        style: k.state.style || '',
+      })
+      if (!k.alive) return
+      if (action === 'retry_failed') return
+      if (res?.success) {
+        stage?.haptic?.('success')
+        clap()
+        face('star', 1600)
+        say(res.message || (action === 'stop' ? 'Cut！正在收工。' : '收到，这就去办！'), 2800, 3, { st: 1 })
+        later(() => refreshState(true), 600)
+      } else {
+        face('sad', 1800)
+        sweat()
+        say(res?.message || '操作没成功，可以打开助手帮我看看。', 3200, 3, { st: 1, bad: 1 })
+      }
+    } finally {
+      quickBusy = false
+      if (k.alive && k.menu) drawMenu()
+    }
+  }
+
+  function doPetting(fast = false) {
+    const t = now()
+    k.lastPet = t
+    k.petDist = 0
+    k.petStart = t
+    touched()
+    if (t < k.sulkUntil) {
+      k.sulkUntil = 0
+      face('happy', 1800)
+      kick(-1)
+      say('……好吧，原谅你了。')
+      return
+    }
+    if (fast) {
+      face('happy', 1500)
+      k.sway = t
+      kick(-0.6)
+      k.shyUntil = t + 1500
+      say(pick(['哈哈哈好痒！', '停停停——痒！']), 1500)
+      return
+    }
+    k.petRun = k.petRun.filter(x => t - x < 18000)
+    k.petRun.push(t)
+    puff('heart', 2)
+    love(1)
+    k.shyUntil = t + 1900
+    if (k.petRun.length >= 4 && !k.state.running && !k.act) {
+      k.petRun = []
+      face('sleepy', 2600)
+      say('好舒服……眼皮好重……', 2400)
+      later(() => {
+        if (k.mode === 'idle' && !k.drag && !k.menu) {
+          k.mode = 'sleep'
+          k.act = null
+          k.target = null
+          face('sleep')
+          k.sleepTalk = now() + rand(12000, 24000)
+          found('lullaby')
+        }
+      }, 2400)
+    } else {
+      face(Math.random() < 0.4 ? 'love' : 'happy', 1800)
+      kick(-0.9)
+      say(pick(PET_LINES))
+    }
+  }
+
   function onMenu(e) {
     const b = e.target.closest?.('button')
     if (!b || b.disabled) return
     e.stopPropagation()
     touched()
+    resetMenuAutoClose()
     const what = b.dataset.act
+    if (what === 'eggs') {
+      eggsOpen = !eggsOpen
+      drawMenu()
+      layoutMenuBounds()
+      reportAnchor(true)
+      return
+    }
+    if (what === 'quick-generate') {
+      closeMenu()
+      void runQuickAction('generate')
+      return
+    }
+    if (what === 'quick-stop') {
+      closeMenu()
+      void runQuickAction('stop')
+      return
+    }
+    if (what === 'quick-second') {
+      const mode = b.dataset.mode || 'rotate'
+      closeMenu()
+      void runQuickAction(mode)
+      return
+    }
+    if (what === 'pet') {
+      closeMenu()
+      stage?.haptic?.('light')
+      doPetting(false)
+      return
+    }
     if (what === 'assistant') {
       closeMenu()
       stage?.open()
@@ -1326,17 +1331,6 @@ export default function mountKada(stage) {
       closeMenu()
       Promise.resolve(stage.openWorkshop?.()).then(result => {
         if (!k.alive || result === true) return
-        if (result === 'native-fallback') {
-          say('App 端宠物暂不支持直接跳插件页，可从「插件」打开，或直接让我代管工坊～', 5600, 3, {
-            act: {
-              label: '呼出助手代管',
-              run: () => stage?.open?.({
-                draft: '帮我查看动态封面工坊当前的全部媒体库状态与风格配置',
-              }),
-            },
-          })
-          return
-        }
         say('工坊暂时打不开，请从插件中心打开。', 3200, 2)
       })
       return
@@ -1689,6 +1683,8 @@ export default function mountKada(stage) {
 
   function director() {
     k.director = !k.director
+    prefs.director = k.director
+    savePrefs()
     dress()
     if (k.mode === 'sleep') wake()
     clap()
@@ -1702,7 +1698,7 @@ export default function mountKada(stage) {
     }
   }
 
-  // ---- 拖拽、停靠与指针交互（含严格平衡的 pet.setInteracting）
+  // ---- 拖拽、停靠与指针交互（含严格平衡的 pet.setInteracting 与移动端三态防误触）
   function cancelDrag() {
     if (k.drag) onUp({ pointerId: k.drag.id, type: 'pointercancel' })
     setInteracting(false)
@@ -1713,12 +1709,23 @@ export default function mountKada(stage) {
       0,
       host.innerHeight - GROUND - SIZE - (agentState?.viewport?.safeArea?.top || 0) - 8,
     )
-    return clamp(10, 0, maxBottomOffset)
+    return clamp(nativeStage ? 26 : 10, 0, maxBottomOffset)
   }
 
-  function dock(side) {
+  function dockOffsetX(side) {
+    // App 端停靠更贴边，最小化露出面积避免遮挡页面按钮或与边缘操作冲突
+    const factor = nativeStage ? 0.56 : 0.46
+    return side < 0 ? -SIZE * factor : maxX() + SIZE * factor
+  }
+
+  function dock(side, silent = false) {
     closeMenu()
-    parked = side
+    const normSide = side < 0 ? -1 : 1
+    parked = normSide
+    if (layout.dock !== normSide) {
+      layout.dock = normSide
+      if (!silent) savePrefs()
+    }
     k.mode = 'idle'
     k.target = null
     k.act = null
@@ -1727,12 +1734,12 @@ export default function mountKada(stage) {
     k.vx = 0
     k.vy = 0
     stopAutoQuote()
-    k.dir = -side
-    k.x = side < 0 ? -SIZE * 0.46 : maxX() + SIZE * 0.46
+    k.dir = -normSide
+    k.x = dockOffsetX(normSide)
     k.y = dockY()
     k.tilt = 0
     k.squash = k.squashV = 0
-    root.dataset.dock = side < 0 ? 'left' : 'right'
+    root.dataset.dock = normSide < 0 ? 'left' : 'right'
     face('wink')
     mouth('cat', 1200)
     hush()
@@ -1740,10 +1747,14 @@ export default function mountKada(stage) {
     reportAnchor(true)
   }
 
-  function undock() {
+  function undock(silent = false) {
     if (!parked) return
     const side = parked
     parked = 0
+    if (layout.dock !== 0) {
+      layout.dock = 0
+      if (!silent) savePrefs()
+    }
     delete root.dataset.dock
     k.x = side < 0 ? 8 : Math.max(0, maxX() - 8)
     k.y = 0
@@ -1775,6 +1786,36 @@ export default function mountKada(stage) {
     k.y = clamp(k.y + shift[1], 0, Math.max(0, host.innerHeight - SIZE - GROUND))
   }
 
+  function triggerRoll(dirn = 1) {
+    if (k.mode !== 'idle' || k.act || k.menu || reduced || now() <= k.sulkUntil || !once('roll', 1300)) return false
+    touched()
+    face('happy', 1300)
+    act('roll', 820, {
+      dir: dirn || 1,
+      end() {
+        k.spin = 0
+        kick(0.9)
+        say(pick(['骨碌碌——', '再来一圈？', '场记板也是会打滚的。']), 1500, 2)
+        found('roll')
+      },
+    })
+    return true
+  }
+
+  function triggerSpin() {
+    if (k.mode !== 'idle' || k.menu || reduced || now() <= k.sulkUntil) return false
+    k.act = null
+    k.target = null
+    k.mode = 'spin'
+    k.spin = 0
+    k.vx = 0
+    k.vy = 520
+    k.y += 1
+    face('happy', 1200)
+    touched()
+    return true
+  }
+
   function onDown(e) {
     const handle = e.target.closest?.('.k-hit')
     if (e.button !== 0 || !handle || k.drag) return
@@ -1782,18 +1823,37 @@ export default function mountKada(stage) {
     e.stopPropagation()
     wake()
     stopAutoQuote()
+    const isTouch = nativeStage || e.pointerType === 'touch'
     const d = (k.drag = {
-      id: e.pointerId, sx: e.clientX, sy: e.clientY, ox: k.x, oy: k.y,
-      moved: false, held: false, lx: e.clientX, ly: e.clientY, lt: now(),
-      vx: 0, vy: 0, start: now(), sgn: 0,
+      id: e.pointerId,
+      isTouch,
+      sx: e.clientX,
+      sy: e.clientY,
+      ox: k.x,
+      oy: k.y,
+      moved: false,
+      held: false,
+      rubbing: false,
+      rubDist: 0,
+      rubReversals: 0,
+      lastDx: 0,
+      lastRubAt: 0,
+      lx: e.clientX,
+      ly: e.clientY,
+      lt: now(),
+      vx: 0,
+      vy: 0,
+      start: now(),
+      sgn: 0,
     })
     d.press = host.setTimeout(() => {
-      if (k.alive && k.drag === d && !d.moved) {
+      if (k.alive && k.drag === d && !d.moved && !d.rubbing) {
         d.held = true
         setInteracting(false)
+        stage?.haptic?.('light')
         openMenu()
       }
-    }, 600)
+    }, isTouch ? 420 : 580)
     root.classList.add('drag')
     root.setPointerCapture?.(e.pointerId)
   }
@@ -1805,18 +1865,51 @@ export default function mountKada(stage) {
     k.mouse = p
     k.lastInput = t
     k.cursorStill = t
-    if (k.mode === 'sleep' && Math.hypot(p.x - cx(), p.y - midY()) < 220) wake(true)
+    if (!nativeStage && k.mode === 'sleep' && Math.hypot(p.x - cx(), p.y - midY()) < 220) wake(true)
 
     const d = k.drag
     if (d && d.id === e.pointerId) {
       if (d.held) return
       const dt = Math.max(1, t - d.lt)
-      d.vx = d.vx * 0.6 + ((p.x - d.lx) / dt) * 1000 * 0.4
-      d.vy = d.vy * 0.6 + ((p.y - d.ly) / dt) * 1000 * 0.4
+      const dx = p.x - d.lx
+      const dy = p.y - d.ly
+      d.vx = d.vx * 0.6 + (dx / dt) * 1000 * 0.4
+      d.vy = d.vy * 0.6 + (dy / dt) * 1000 * 0.4
       d.lx = p.x
       d.ly = p.y
       d.lt = t
-      if (!d.moved && Math.abs(p.x - d.sx) + Math.abs(p.y - d.sy) > 6) {
+
+      // 移动端原地轻揉抚摸识别：在咔嗒本体半径内左右来回轻搓 -> 抚摸/转晕，不误拖起
+      if (!d.moved && d.isTouch && !parked && !companionMode) {
+        const distFromStart = Math.hypot(p.x - d.sx, p.y - d.sy)
+        if (distFromStart < SIZE * 0.56) {
+          d.rubDist += Math.abs(dx) + Math.abs(dy)
+          if (Math.abs(dx) > 3) {
+            const curDir = Math.sign(dx)
+            if (d.lastDx && curDir !== d.lastDx) d.rubReversals++
+            d.lastDx = curDir
+          }
+          if (d.rubReversals >= 2 && d.rubDist > 52) {
+            d.rubbing = true
+            host.clearTimeout(d.press)
+            if (d.rubReversals >= 8 && d.rubDist > 260 && once('orbit', 12000)) {
+              d.rubReversals = 0
+              d.rubDist = 0
+              face('dizzy', 3200)
+              say('别转了别转了，我眼睛跟不上——', 2400)
+              found('orbit')
+            } else if (t - d.lastRubAt > 900) {
+              d.lastRubAt = t
+              stage?.haptic?.('light')
+              doPetting(false)
+            }
+            return
+          }
+        }
+      }
+
+      const moveThreshold = d.isTouch ? 14 : 6
+      if (!d.moved && !d.rubbing && Math.abs(p.x - d.sx) + Math.abs(p.y - d.sy) > moveThreshold) {
         d.moved = true
         setInteracting(true)
         host.clearTimeout(d.press)
@@ -1855,6 +1948,8 @@ export default function mountKada(stage) {
       return
     }
 
+    if (nativeStage) return
+
     const over = !!e.target?.closest?.('.mcgk')
     if (over && !k.hover && k.mode === 'idle' && !k.act && !k.menu && t > k.sulkUntil && once('hover', 9000)) {
       act('wiggle', 440)
@@ -1875,47 +1970,7 @@ export default function mountKada(stage) {
       k.petAt = t
       if (k.petDist > 240 && (t - k.lastPet > 2600 || t < k.sulkUntil)) {
         const fast = t - k.petStart < 380
-        k.lastPet = t
-        k.petDist = 0
-        k.petStart = t
-        touched()
-        if (t < k.sulkUntil) {
-          k.sulkUntil = 0
-          face('happy', 1800)
-          kick(-1)
-          say('……好吧，原谅你了。')
-        } else if (fast) {
-          face('happy', 1500)
-          k.sway = t
-          kick(-0.6)
-          k.shyUntil = t + 1500
-          say(pick(['哈哈哈好痒！', '停停停——痒！']), 1500)
-        } else {
-          k.petRun = k.petRun.filter(x => t - x < 18000)
-          k.petRun.push(t)
-          puff('heart', 2)
-          love(1)
-          k.shyUntil = t + 1900
-          if (k.petRun.length >= 4 && !k.state.running && !k.act) {
-            k.petRun = []
-            face('sleepy', 2600)
-            say('好舒服……眼皮好重……', 2400)
-            later(() => {
-              if (k.mode === 'idle' && !k.drag && !k.menu) {
-                k.mode = 'sleep'
-                k.act = null
-                k.target = null
-                face('sleep')
-                k.sleepTalk = now() + rand(12000, 24000)
-                found('lullaby')
-              }
-            }, 2400)
-          } else {
-            face(Math.random() < 0.4 ? 'love' : 'happy', 1800)
-            kick(-0.9)
-            say(pick(PET_LINES))
-          }
-        }
+        doPetting(fast)
       }
       return
     }
@@ -1942,7 +1997,7 @@ export default function mountKada(stage) {
     } else {
       k.orbitLast = null
     }
-    if (k.act || k.perched) return
+    if (k.act || k.perched || companionMode) return
 
     const vy = p.y - prev.y
     if (!reduced && vy > 18 && dist < 110 && p.y < my && t - k.lastBonk > 6000) {
@@ -1977,7 +2032,7 @@ export default function mountKada(stage) {
       return
     }
     touched()
-    if (d.held) return
+    if (d.held || d.rubbing) return
     if (d.moved) {
       const side = e.clientX < Math.min(40, SIZE * 0.46) || k.x < 0
         ? -1
@@ -2006,7 +2061,7 @@ export default function mountKada(stage) {
     } else if (k.menu) {
       closeMenu()
     } else {
-      poke(e)
+      poke(e, d.isTouch)
     }
   }
 
@@ -2022,9 +2077,49 @@ export default function mountKada(stage) {
     return 'body'
   }
 
-  function poke(e) {
+  function poke(e, isTouch = false) {
     const t = now()
     const z = e?.clientX !== undefined ? zone(e) : 'body'
+
+    // 移动端/触屏双击与拍板连击手势（补全桌面键盘与滚轮彩蛋）
+    if (e?.clientX !== undefined) {
+      const prevTap = k.lastTap
+      const isDoubleTap = prevTap && (t - prevTap.t < 300) && Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) < 28
+      k.lastTap = { t, x: e.clientX, y: e.clientY, zone: z }
+
+      if (z === 'stick') {
+        k.stickTaps = k.stickTaps.filter(x => t - x < 2400)
+        k.stickTaps.push(t)
+        if (k.director && k.stickTaps.length === 3 && isTouch) {
+          k.stickTaps = []
+          k.pokes = []
+          stage?.haptic?.('light')
+          showtime()
+          return
+        }
+        if (k.stickTaps.length >= 4) {
+          k.stickTaps = []
+          k.pokes = []
+          stage?.haptic?.('light')
+          director()
+          return
+        }
+      } else {
+        k.stickTaps = []
+      }
+
+      if (isDoubleTap && z === 'foot' && triggerRoll(k.dir)) {
+        k.pokes = []
+        stage?.haptic?.('light')
+        return
+      }
+      if (isTouch && isDoubleTap && z === 'body' && triggerSpin()) {
+        k.pokes = []
+        stage?.haptic?.('light')
+        return
+      }
+    }
+
     k.pokes = k.pokes.filter(x => t - x < 4000)
     k.pokes.push(t)
     const n = k.pokes.length
@@ -2079,17 +2174,7 @@ export default function mountKada(stage) {
   function onDbl(e) {
     if (!e.target?.closest?.('.mcgk') || e.target.closest('.mcgk-menu,.mcgk-bubble,.mcgk-chat')) return
     e.preventDefault()
-    if (k.mode === 'idle' && !k.menu && !reduced && now() > k.sulkUntil) {
-      k.act = null
-      k.target = null
-      k.mode = 'spin'
-      k.spin = 0
-      k.vx = 0
-      k.vy = 520
-      k.y += 1
-      face('happy', 1200)
-      touched()
-    }
+    triggerSpin()
   }
 
   function onContext(e) {
@@ -2134,10 +2219,12 @@ export default function mountKada(stage) {
     act('yawn', 1900, { end: sleep })
   }
 
-  // ---- 页面互动（同步兼容 Vue 工坊和旧 Vuetify 选择器）
+  // ---- 页面互动（优先匹配 V3 封面工坊 `.mcg-*` 语义结构，兼顾宿主通用控件）
   function labelOf(el) {
-    const box = el.closest('.v-input,.v-field,.v-switch,.v-checkbox')
-    return textOf(box?.querySelector('label,.v-label')) || el.getAttribute('aria-label') || ''
+    const direct = el.getAttribute?.('data-mcg-label') || el.getAttribute?.('aria-label') || ''
+    if (direct) return direct
+    const box = el.closest('.mcg-field,.mcg-switch,.mcg-check,.mcg-row,.v-input,.v-field,.v-switch,.v-checkbox')
+    return textOf(box?.querySelector('.mcg-field-label,.mcg-label,label,.v-label')) || ''
   }
 
   function onClick(e) {
@@ -2276,9 +2363,9 @@ export default function mountKada(stage) {
 
   function onFocus(e) {
     const el = e.target
-    if (!el?.getBoundingClientRect || el.closest?.('.mcgk') || k.drag || k.menu || k.away || k.perched || (k.mode !== 'idle' && k.mode !== 'sleep')) return
+    if (!el?.getBoundingClientRect || el.closest?.('.mcgk') || k.drag || k.menu || k.away || k.perched || companionMode || (k.mode !== 'idle' && k.mode !== 'sleep')) return
     if (!(/TEXTAREA|SELECT/.test(el.tagName) || el.isContentEditable || (el.tagName === 'INPUT' && !/checkbox|radio|button|submit|range|file|hidden/.test(el.type)))) return
-    const r = (el.closest('.v-field,.v-input') || el).getBoundingClientRect()
+    const r = (el.closest('.mcg-field,.v-field,.v-input') || el).getBoundingClientRect()
     if (r.bottom < host.innerHeight - GROUND - SIZE - 4 || r.right < k.x - 8 || r.left > k.x + SIZE + 8) return
     const right = r.right + 16
     const left = r.left - SIZE - 16
@@ -2293,20 +2380,7 @@ export default function mountKada(stage) {
   function onScroll(e) {
     const t = now()
     if (e.target?.closest?.('.mcgk') && !e.target.closest('.mcgk-menu')) {
-      if (k.mode === 'idle' && !k.act && !k.menu && !reduced && t > k.sulkUntil && once('roll', 1300)) {
-        const dirn = Math.sign(e.deltaY) || 1
-        touched()
-        face('happy', 1300)
-        act('roll', 820, {
-          dir: dirn,
-          end() {
-            k.spin = 0
-            kick(0.9)
-            say(pick(['骨碌碌——', '再来一圈？', '场记板也是会打滚的。']), 1500, 2)
-            found('roll')
-          },
-        })
-      }
+      triggerRoll(Math.sign(e.deltaY) || 1)
       return
     }
     if (t - k.scrollAt > 1000) k.scroll = 0
@@ -2482,7 +2556,7 @@ export default function mountKada(stage) {
       meteor()
       return
     }
-    if (!prefs.quiet && !prefs.stay && t - k.lastBeg > 240000 && t - k.lastInput < 10000 && k.mouse) {
+    if (!nativeStage && !prefs.quiet && !prefs.stay && t - k.lastBeg > 240000 && t - k.lastInput < 10000 && k.mouse) {
       k.lastBeg = t
       hopTo(k.mouse.x)
       face('love', 2400)
@@ -2498,12 +2572,12 @@ export default function mountKada(stage) {
       return
     }
 
-    if (!prefs.stay && page() && perch() && t - k.lastPerch > (k.state.running ? 5000 : 45000) && (k.state.running || r < 0.24)) {
+    if (!nativeStage && !prefs.stay && page() && perch() && t - k.lastPerch > (k.state.running ? 5000 : 45000) && (k.state.running || r < 0.24)) {
       leapUp()
       return
     }
-    if (r < 0.36 && !prefs.stay) {
-      const span = Math.min(320, host.innerWidth * 0.3)
+    if (r < (nativeStage ? 0.22 : 0.36) && !prefs.stay) {
+      const span = nativeStage ? Math.min(84, host.innerWidth * 0.16) : Math.min(320, host.innerWidth * 0.3)
       walk(clamp(k.x + rand(-span, span), 8, maxX() - 8))
       k.willTrip = Math.random() < 0.05
     } else if (r < 0.5) {
@@ -2536,7 +2610,7 @@ export default function mountKada(stage) {
     }
     if (parked && !k.drag) {
       const sway = reduced ? 0 : Math.sin(t / 630) * 2.5
-      k.x = parked < 0 ? -SIZE * 0.46 : maxX() + SIZE * 0.46
+      k.x = dockOffsetX(parked)
       k.y = dockY()
       root.style.transform = `translate(${(k.x - parked * sway).toFixed(1)}px,${(-k.y).toFixed(1)}px)`
       root.__place = ''
@@ -2548,12 +2622,23 @@ export default function mountKada(stage) {
       put(root, 'data-mouth', 'cat')
       reportAnchor()
       last = t
-      k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, 75)
+      k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, nativeStage ? 110 : 80)
       return
     }
 
     const dt = Math.min(0.04, (t - last) / 1000 || 0.016)
     last = t
+
+    if (companionMode) {
+      const seat = companionSeat(agentState)
+      if (seat) {
+        k.x = seat.x
+        k.y = k.base = seat.y
+        k.mode = 'idle'
+        k.target = null
+        k.perched = false
+      }
+    }
 
     if (k.perched && (k.mode === 'air' || k.mode === 'spin' || k.mode === 'drag')) k.perched = false
     if (k.perched) {
@@ -2580,14 +2665,14 @@ export default function mountKada(stage) {
       }
     }
 
-    const base = k.perched ? k.base : 0
+    const base = (k.perched || companionMode) ? k.base : 0
     tryAutoQuote(t)
-    if (k.mode === 'idle' && !k.drag && !k.menu && !k.act && k.target === null && !k.perf && t > k.nextAct && t > k.talkUntil && t > k.sulkUntil) think(t)
+    if (!companionMode && k.mode === 'idle' && !k.drag && !k.menu && !k.act && k.target === null && !k.perf && t > k.nextAct && t > k.talkUntil && t > k.sulkUntil) think(t)
     if (k.mode === 'sleep' && t > k.sleepTalk) {
       k.sleepTalk = t + rand(20000, 42000)
       say(pick(SLEEP_TALK), 2600, 0)
     }
-    if (k.mode === 'idle' && k.mouse && !k.drag && !k.menu && !k.act && t > k.sulkUntil && t - k.cursorStill > 2200 && t - k.lastNuzzle > 20000) {
+    if (!nativeStage && !companionMode && k.mode === 'idle' && k.mouse && !k.drag && !k.menu && !k.act && t > k.sulkUntil && t - k.cursorStill > 2200 && t - k.lastNuzzle > 20000) {
       if (Math.hypot(k.mouse.x - cx(), k.mouse.y - midY()) < 130) {
         k.lastNuzzle = t
         touched()
@@ -2727,12 +2812,12 @@ export default function mountKada(stage) {
     } else if (k.mode === 'idle') {
       k.y = base
       bob = Math.sin(t / 650) * 0.012
-      sitting = k.perched && t > k.sitAt
+      sitting = companionMode || (k.perched && t > k.sitAt)
     }
     if (k.mode === 'sleep') {
       k.y = base
       bob = Math.sin(t / 1100) * 0.025
-      sitting = k.perched
+      sitting = companionMode || k.perched
     }
 
     let a = k.act
@@ -3014,13 +3099,48 @@ export default function mountKada(stage) {
     if (parts.length) stepFx(dt)
     reportAnchor()
 
+    // 动态降帧省电：静止待机态自动降频（App ~15fps / Web ~20fps），有动作/物理/粒子/说话立即恢复 60fps
+    const calmIdle = k.mode === 'idle'
+      && !k.drag
+      && !k.act
+      && k.target === null
+      && !parts.length
+      && !shown
+      && !k.perf
+      && !k.state.running
+      && !k.showUntil
+      && !k.menu
+      && Math.abs(k.squash) < 0.004
+      && Math.abs(k.squashV) < 0.05
+      && Math.abs(k.tilt) < 0.15
+      && Math.abs(k.spin) < 0.1
+      && (t - k.clapAt > 600)
+      && (t - k.catchAt > 900)
+
     if (k.away) k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, 800)
-    else if (k.mode === 'sleep' && !k.drag && !parts.length) k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, 48)
+    else if (k.mode === 'sleep' && !k.drag && !parts.length) k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, 64)
+    else if (calmIdle) k.slow = host.setTimeout(() => { k.raf = host.requestAnimationFrame(tick) }, nativeStage ? 64 : 48)
     else k.raf = host.requestAnimationFrame(tick)
   }
 
+  function companionSeat(state) {
+    if (nativeStage || !state?.panelOpen || !state?.panelRect || parked) return null
+    const r = state.panelRect
+    if (!r || r.width < SIZE * 1.4 || r.y < SIZE * 0.72) return null
+    const x = clamp(r.x + r.width - SIZE * 1.12, Math.max(8, r.x + 6), Math.max(8, host.innerWidth - SIZE - 8))
+    const y = Math.max(0, host.innerHeight - GROUND - r.y - SIZE * 0.04)
+    return { x, y }
+  }
+
+  function keyboardOpen(state = agentState) {
+    return nativeStage && Number(state?.viewport?.keyboardInset || 0) > 40
+  }
+
   function stageHidden() {
-    return doc.hidden || agentState?.panelOpen || agentState?.pageVisible === false
+    if (doc.hidden || agentState?.pageVisible === false) return true
+    if (keyboardOpen()) return true
+    if (agentState?.panelOpen && !companionMode) return true
+    return false
   }
 
   function reportAnchor(force = false) {
@@ -3029,8 +3149,13 @@ export default function mountKada(stage) {
     anchorAt = stamp
     let rect = null
     if (!k.away && !stageHidden()) {
-      const targets = k.menu ? [menu] : parked ? [dockHit, chat] : [...dragHandles, chat]
-      if (!k.menu && !parked && bubbleAct && bubble.classList.contains('on')) targets.push(bubbleBtn)
+      // App 端严格最小化拦截区：停靠仅露 dockHit，气泡永不加入拦截区，绝不干扰底层 MP 按钮点击
+      const targets = k.menu
+        ? [menu]
+        : parked
+          ? (nativeStage ? [dockHit] : [dockHit, chat])
+          : [...dragHandles, chat]
+      if (!nativeStage && !k.menu && !parked && bubbleAct && bubble.classList.contains('on')) targets.push(bubbleBtn)
       const boxes = targets
         .map(target => target.getBoundingClientRect())
         .filter(box => box.width > 0 && box.height > 0 && box.right > 0 && box.bottom > 0 && box.left < host.innerWidth && box.top < host.innerHeight)
@@ -3059,15 +3184,22 @@ export default function mountKada(stage) {
     }, 300)
   }
 
-  // ---- 宿主 Agent 状态与完整生命周期联动
+  // ---- 宿主 Agent 状态与完整生命周期联动（含 Web 陪聊模式 & App 键盘避让）
   k.setAgentState = state => {
     const previous = agentState
+    const wasCompanion = companionMode
     agentState = state
     reduced = reducedPreference.matches || state.reducedMotion === true || state.motionAllowed === false
+
+    const seat = state.pageVisible === false ? null : companionSeat(state)
+    companionMode = Boolean(seat)
+
     if (state.panelOpen || state.pageVisible === false || state.thinking || state.phase === 'thinking') {
       stopAutoQuote()
     }
-    if (state.panelOpen || state.pageVisible === false) {
+
+    const shouldHide = state.pageVisible === false || keyboardOpen(state) || (state.panelOpen && !companionMode)
+    if (shouldHide) {
       cancelDrag()
       closeMenu()
       root.style.visibility = 'hidden'
@@ -3077,13 +3209,39 @@ export default function mountKada(stage) {
       root.style.visibility = ''
       fx.style.visibility = ''
       dim.style.visibility = ''
+      if (companionMode && seat) {
+        cancelDrag()
+        closeMenu()
+        k.x = seat.x
+        k.y = k.base = seat.y
+        k.mode = 'idle'
+        k.target = null
+        k.perched = false
+        if (!wasCompanion) {
+          wake()
+          face('happy', 1200)
+        }
+      } else if (wasCompanion) {
+        // 面板收起：从陪聊顶边轻快跳回地面
+        k.base = 0
+        if (k.y > 4 && !parked && !reduced) {
+          k.mode = 'air'
+          k.vy = 200
+          k.vx = 0
+        } else {
+          k.y = 0
+        }
+      }
       if ((previous?.panelOpen || previous?.pageVisible === false) && !k.away) wake()
-      if (previous?.pageVisible === false) poll()
+      if (previous?.pageVisible === false || (previous?.panelOpen && !state.panelOpen)) {
+        refreshState(true)
+      }
     }
 
     const phase = state.phase || (state.thinking ? 'thinking' : 'idle')
     const prevPhase = previous?.phase || (previous?.thinking ? 'thinking' : 'idle')
-    if (phase !== prevPhase && !k.drag && !k.menu && !state.panelOpen) {
+    const canReactPhase = !k.drag && !k.menu && (!state.panelOpen || companionMode) && !shouldHide
+    if (phase !== prevPhase && canReactPhase) {
       if (phase === 'thinking') {
         wake()
         face('open', 1800)
@@ -3105,12 +3263,19 @@ export default function mountKada(stage) {
     }
 
     surroundings()
-    if (previous?.panelOpen !== state.panelOpen || previous?.pageVisible !== state.pageVisible) restoreAnchor()
+    const visibilityChanged = previous?.panelOpen !== state.panelOpen
+      || previous?.pageVisible !== state.pageVisible
+      || keyboardOpen(previous) !== keyboardOpen(state)
+    if (visibilityChanged) restoreAnchor()
     else reportAnchor()
   }
 
   k.onAgentEvent = (eventName, event) => {
-    if (!k.alive || agentState?.panelOpen) return
+    if (!k.alive) return
+    if (eventName === 'tool.end' || eventName === 'done') {
+      refreshState()
+    }
+    if (agentState?.panelOpen && !companionMode) return
     if (eventName === 'tool.start') {
       wake()
       face('star', 1400)
@@ -3134,6 +3299,8 @@ export default function mountKada(stage) {
       sweat()
     }
   }
+
+  k.refreshState = () => refreshState(false)
 
   k.onPluginEvent = (eventName, payload) => {
     if (!k.alive || !payload || typeof payload !== 'object') return
@@ -3195,14 +3362,25 @@ export default function mountKada(stage) {
 
   function onStagePageShow() {
     restoreAnchor()
+    refreshState()
   }
 
-  const listeners = [
+  // App 原生透明悬浮层仅注册必要的指针与生命周期监听，不监听无意义的桌面 DOM 全局捕获事件
+  const coreListeners = [
     [doc, 'pointermove', onMove, { passive: true }],
     [doc, 'pointerup', onUp, true],
     [doc, 'pointercancel', onUp, true],
     [root, 'lostpointercapture', onUp, false],
     [doc, 'pointerdown', onOutside, true],
+    [doc, 'visibilitychange', onVisible, false],
+    [host, 'resize', onResize, { passive: true }],
+    [host, 'blur', cancelDrag, false],
+    [host, 'pagehide', onStagePageHide, false],
+    [host, 'pageshow', onStagePageShow, false],
+    [host, 'online', onNet, false],
+    [host, 'offline', onNet, false],
+  ]
+  const desktopListeners = [
     [doc, 'dblclick', onDbl, false],
     [doc, 'contextmenu', onContext, false],
     [doc, 'mouseover', onOver, { passive: true }],
@@ -3212,16 +3390,10 @@ export default function mountKada(stage) {
     [doc, 'focusin', onFocus, { passive: true }],
     [doc, 'wheel', onScroll, { capture: true, passive: true }],
     [doc, 'copy', onCopy, { passive: true }],
-    [doc, 'visibilitychange', onVisible, false],
     [doc, 'keydown', onKey, { passive: true }],
     [doc, 'keyup', onKeyUp, { passive: true }],
-    [host, 'resize', onResize, { passive: true }],
-    [host, 'blur', cancelDrag, false],
-    [host, 'pagehide', onStagePageHide, false],
-    [host, 'pageshow', onStagePageShow, false],
-    [host, 'online', onNet, false],
-    [host, 'offline', onNet, false],
   ]
+  const listeners = nativeStage ? coreListeners : [...coreListeners, ...desktopListeners]
 
   k.destroy = () => {
     if (!k.alive) return
@@ -3230,6 +3402,7 @@ export default function mountKada(stage) {
     host.clearTimeout(k.slow)
     host.clearTimeout(pollTimer)
     host.clearTimeout(cloudSaveTimer)
+    host.clearTimeout(menuAutoCloseTimer)
     for (const id of timers) host.clearTimeout(id)
     timers.clear()
     host.clearTimeout(typingTimer)
@@ -3247,8 +3420,8 @@ export default function mountKada(stage) {
 
   k.dev = {
     say, clap, face, poke, dock, undock, apply, openMenu, closeMenu, setSize,
-    prefs, mem, act, feed, dance, leapUp, hopDown, perch, showtime, director,
-    found, love, level, emit, confetti, doze, think, recite, haltPerf,
+    prefs, layout, mem, act, feed, dance, leapUp, hopDown, perch, showtime, director,
+    found, love, level, emit, confetti, doze, think, recite, haltPerf, doPetting,
   }
 
   root.addEventListener('pointerdown', onDown)
@@ -3261,8 +3434,18 @@ export default function mountKada(stage) {
     run?.()
   })
   bubble.addEventListener('click', e => {
-    if (!bubble.classList.contains('warm') || !k.alive) return
+    if (nativeStage || !bubble.classList.contains('warm') || !k.alive) return
     e.stopPropagation()
+    // Web 端单击朗诵气泡可快进到下一句或提前收起
+    if (k.perf) {
+      if (k.perf.pending.length) {
+        k.perf.due = now()
+        k.talkUntil = now()
+      } else {
+        haltPerf()
+        hush()
+      }
+    }
   })
   for (const [target, type, fn, opt] of listeners) target.addEventListener(type, fn, opt)
 
@@ -3283,7 +3466,7 @@ export default function mountKada(stage) {
   } catch {
     // ignore sessionStorage error
   }
-  if (!seen) {
+  if (!seen && !layout.dock) {
     if (!reduced && !nativeStage) {
       const tx = k.x
       k.x = 0
@@ -3304,9 +3487,12 @@ export default function mountKada(stage) {
       }, 5200)
     }
   }
-  if (!prefs.hinted) {
+  if (!prefs.hinted && !layout.dock) {
     later(() => {
-      if (say('右键或长按我有个小菜单：能喂爆米花、换个头，也能喊助手帮你挑封面。', 4800, 3)) {
+      const hintText = nativeStage
+        ? '长按我打开小菜单：能拍封面、换风格、喂爆米花，原地轻揉还能摸摸头哦。'
+        : '右键或长按我有个小菜单：能拍封面、换风格、喂爆米花，也能喊助手帮你挑封面。'
+      if (say(hintText, 4800, 3)) {
         prefs.hinted = 1
         savePrefs()
       }
@@ -3315,6 +3501,7 @@ export default function mountKada(stage) {
 
   root.style.transform = `translate(${k.x}px,0px)`
   surroundings()
+  if (layout.dock) dock(layout.dock, true)
   restoreAnchor()
   void hydrateFromCloudStorage()
   k.raf = host.requestAnimationFrame(tick)

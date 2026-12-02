@@ -206,7 +206,7 @@ class ColorHelper:
         img = image.copy()
         img.thumbnail((150, 150))
         img = img.convert('RGB')
-        pixels = list(img.getdata())
+        pixels = list(img.get_flattened_data() if hasattr(img, 'get_flattened_data') else img.getdata())
 
         # 过滤掉黑白灰颜色
         filtered_pixels = [p for p in pixels if ColorHelper.is_not_black_white_gray_near(p)]

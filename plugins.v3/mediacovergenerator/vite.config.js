@@ -29,9 +29,9 @@ export default defineConfig({
       },
       dts: false,
       shared: {
-        vue: { requiredVersion: false, import: false },
-        vuetify: { requiredVersion: false, import: false, singleton: true },
-        'vuetify/styles': { requiredVersion: false, import: false, singleton: true },
+        vue: { requiredVersion: false, generate: false, import: false, singleton: true },
+        vuetify: { requiredVersion: false, generate: false, import: false, singleton: true },
+        'vuetify/styles': { requiredVersion: false, generate: false, import: false, singleton: true },
       },
     }),
   ],

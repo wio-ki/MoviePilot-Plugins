@@ -134,12 +134,14 @@ const draft = reactive({
   animation_duration: 12,
   animation_fps: 15,
   animation_resolution: '400x225',
+  animation_format: 'gif',
   animation_reduce_colors: 'medium',
   animation_image_count: 6,
   save_recent_covers: true,
   zspace_scheduled_local: false,
   covers_history_limit_per_library: 10,
   covers_page_history_limit: 50,
+  max_cache_mb: 256,
   covers_input: '',
   covers_output: '',
 })
@@ -277,16 +279,14 @@ function buildCompleteConfig() {
     animation_image_count: Math.min(12, Math.max(3, Math.trunc(toNumberWithDefault(draft.animation_image_count, 6)))),
     covers_history_limit_per_library: Math.min(100, Math.max(1, Math.trunc(toNumberWithDefault(draft.covers_history_limit_per_library, 10)))),
     covers_page_history_limit: Math.min(500, Math.max(1, Math.trunc(toNumberWithDefault(draft.covers_page_history_limit, 50)))),
+    max_cache_mb: Math.min(4096, Math.max(0, Math.trunc(toNumberWithDefault(draft.max_cache_mb, 256)))),
+    animation_format: draft.animation_format === 'webp' ? 'webp' : 'gif',
     cover_style_base: `static_${idx}`,
     cover_style_variant: variant,
     cover_style: `${variant}_${idx}`,
     selected_servers: Array.isArray(draft.selected_servers) ? [...draft.selected_servers] : [],
     title_config: String(draft.title_config ?? ''),
     include_libraries: Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : [],
-    covers_v3: true,
-    covers_v5: true,
-    covers_v6: true,
-    style_naming_v2: true,
   }
   for (const key of NULLABLE_NUMERIC_KEYS) {
     normalized[key] = toOptionalNumber(draft[key])
@@ -512,7 +512,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div id="mcg-form" class="mcg-shell mcg-form" :class="{ 'mcg-app-runtime': host.isAppRuntime.value }">
+  <div id="mcg-form" class="mcg-shell mcg-form" :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }">
     <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
         <VIcon icon="mdi-cog-outline" :color="ACCENT" size="22" aria-hidden="true" />

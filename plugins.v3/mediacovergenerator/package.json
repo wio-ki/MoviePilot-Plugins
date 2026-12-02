@@ -1,10 +1,12 @@
 {
   "name": "moviepilot-mediacovergenerator-plugin",
   "private": true,
-  "version": "2.7.0",
+  "version": "2.8.0",
   "type": "module",
   "scripts": {
     "dev": "vite build --watch",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run",
     "build": "vite build"
   },
   "dependencies": {
@@ -13,7 +15,11 @@
   },
   "devDependencies": {
     "@module-federation/vite": "^1.8.2",
+    "@types/node": "^22.0.0",
     "@vitejs/plugin-vue": "^5.2.1",
-    "vite": "^5.4.11"
+    "typescript": "^5.6.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8",
+    "vue-tsc": "^2.1.10"
   }
 }

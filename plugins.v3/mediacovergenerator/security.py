@@ -2,7 +2,8 @@
 动态封面工坊 V3 安全边界与鉴权依赖。
 
 - 静态预览图、历史图与 SSE 事件流使用宿主 `resource_token` Cookie 或 `Authorization: Bearer`
-  校验身份，不再将长期有效的静态密钥暴露在图片 URL 查询参数中。
+  校验身份，不再在图片 URL 查询参数中暴露任何认证令牌。
+- 管理员写操作端点通过 `verify_plugin_admin_access` 校验超级管理员权限（基于稳定 `app.sdk.security`）。
 - 对自定义本地字体路径、上传素材和上传字体实施目录白名单、大小上限与真实文件格式校验。
 """
 
@@ -17,7 +18,14 @@ from PIL import Image, ImageFont
 
 from app.sdk.config import settings
 from app.sdk.logging import logger
-from app.sdk.security import resource_token_cookie, verify_resource_token, verify_token
+from app.sdk.security import (
+    api_key_header,
+    api_key_query,
+    oauth2_scheme_manual_error,
+    resource_token_cookie,
+    verify_resource_token,
+    verify_token,
+)
 
 MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
 MAX_UPLOAD_FONT_BYTES = 25 * 1024 * 1024
@@ -57,6 +65,30 @@ def verify_plugin_resource_access(
         )
 
     raise HTTPException(status_code=401, detail="Not authenticated")
+
+
+def verify_plugin_admin_access(
+    request: Request,
+    response: Response,
+    jwt_token: Annotated[Optional[str], Security(oauth2_scheme_manual_error)] = None,
+    key_header: Annotated[Optional[str], Security(api_key_header)] = None,
+    key_query: Annotated[Optional[str], Security(api_key_query)] = None,
+):
+    """
+    校验管理类写操作端点的超级管理员身份（仅依赖稳定 `app.sdk.security`）。
+
+    普通登录用户仅允许访问只读 GET 接口，无法调用生成、切换风格、修改覆写、清理缓存或导入方案等写操作。
+    """
+    payload = verify_token(
+        request=request,
+        response=response,
+        jwt_token=jwt_token,
+        api_key=key_header or key_query,
+        api_token=None,
+    )
+    if not bool(getattr(payload, "super_user", False)):
+        raise HTTPException(status_code=403, detail="动态封面工坊管理操作需要管理员权限")
+    return payload
 
 
 def allowed_local_font_roots(data_path: Path, plugin_dir: Path) -> Tuple[Path, ...]:

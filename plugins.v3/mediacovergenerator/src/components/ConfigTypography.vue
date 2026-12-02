@@ -1,6 +1,6 @@
 <script setup>
 import { reactive, ref } from 'vue'
-import { versionedStaticUrl } from '../utils/host'
+import { unwrapEnvelope, versionedStaticUrl } from '../utils/host'
 
 const props = defineProps({
   draft: { type: Object, required: true },
@@ -20,6 +20,60 @@ const NULLABLE_NUMERIC_KEYS = [
 
 const typeImgFallback = reactive({})
 const uploadingSlot = ref('')
+const livePreviewUrl = ref('')
+const livePreviewMeta = ref('')
+const livePreviewLoading = ref(false)
+const livePreviewError = ref('')
+
+function parseStyleIndex() {
+  const raw = String(props.draft.cover_style_base || props.draft.cover_style || 'static_1')
+  const num = Number(raw.split('_').pop())
+  return Number.isFinite(num) && num >= 1 ? Math.min(16, Math.max(1, Math.trunc(num))) : 1
+}
+
+function toOptNum(val) {
+  if (val === '' || val === null || val === undefined) return null
+  const num = Number(val)
+  return Number.isFinite(num) ? num : null
+}
+
+async function runLivePreview() {
+  if (livePreviewLoading.value) return
+  livePreviewLoading.value = true
+  livePreviewError.value = ''
+  try {
+    const payload = {
+      style_index: parseStyleIndex(),
+      zh_font_preset: props.draft.zh_font_preset || 'auto',
+      en_font_preset: props.draft.en_font_preset || 'auto',
+      zh_font_custom: props.draft.zh_font_custom || '',
+      en_font_custom: props.draft.en_font_custom || '',
+      title_scale: toOptNum(props.draft.title_scale) ?? 1.0,
+      zh_font_size: toOptNum(props.draft.zh_font_size),
+      en_font_size: toOptNum(props.draft.en_font_size),
+      zh_font_offset: toOptNum(props.draft.zh_font_offset),
+      title_spacing: toOptNum(props.draft.title_spacing),
+      en_line_spacing: toOptNum(props.draft.en_line_spacing),
+      zh_letter_spacing: toOptNum(props.draft.zh_letter_spacing),
+      en_letter_spacing: toOptNum(props.draft.en_letter_spacing),
+      blur_size: toOptNum(props.draft.blur_size),
+      color_ratio: toOptNum(props.draft.color_ratio),
+      bg_color_mode: props.draft.bg_color_mode || 'auto',
+      custom_bg_color: props.draft.custom_bg_color || '',
+    }
+    const raw = await props.host.apiPost('live_preview', payload, { timeout: 25000 })
+    const data = unwrapEnvelope(raw)
+    if (data?.data_url) {
+      livePreviewUrl.value = data.data_url
+      livePreviewMeta.value = `${data.library || '预览'} · 风格 ${String(data.style_index || 1).padStart(2, '0')} · ${data.elapsed_ms || 0}ms`
+      props.host.haptic('light')
+    }
+  } catch (error) {
+    livePreviewError.value = error?.message || '实时预览渲染失败'
+  } finally {
+    livePreviewLoading.value = false
+  }
+}
 
 function isPresetActive(preset) {
   if (props.draft.zh_font_custom || props.draft.en_font_custom) return false
@@ -229,6 +283,31 @@ async function uploadFont(slot) {
           <VTextField v-model="draft.blur_size" label="背景虚化强度" hint="默认 50" persistent-hint type="number" min="0" density="comfortable" variant="outlined" :color="host.accentColor" />
         </VCol>
       </VRow>
+
+      <div class="mcg-live-preview-box">
+        <div class="mcg-live-preview-head">
+          <div>
+            <div class="mcg-section-title">实时排版预览（WYSIWYG）</div>
+            <div class="mcg-section-note">无需保存或全量生成，直接按当前字号、字距、虚化与配色渲染单帧效果</div>
+          </div>
+          <button
+            type="button"
+            class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+            :disabled="livePreviewLoading"
+            @click="runLivePreview"
+          >
+            <VIcon icon="mdi-eye-refresh-outline" size="16" aria-hidden="true" />
+            <span>{{ livePreviewLoading ? '渲染中…' : (livePreviewUrl ? '刷新预览' : '生成实时预览') }}</span>
+          </button>
+        </div>
+        <div v-if="livePreviewError" role="alert" class="mcg-banner mcg-banner--error mt-2">
+          <div class="mcg-banner-text">{{ livePreviewError }}</div>
+        </div>
+        <div v-if="livePreviewUrl" class="mcg-live-preview-stage">
+          <img :src="livePreviewUrl" alt="实时排版预览">
+          <div class="mcg-live-preview-meta">{{ livePreviewMeta }}</div>
+        </div>
+      </div>
     </div>
   </section>
 </template>

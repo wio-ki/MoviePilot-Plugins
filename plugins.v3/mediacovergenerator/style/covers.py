@@ -1438,11 +1438,124 @@ def _accent_and_tint(image, info, config):
     return accent, tint
 
 
+def encode_animated_webp(render_frame, duration, fps, size, stop_event):
+    """
+    通过 ffmpeg rawvideo stdin 管道直接编码 24-bit Animated WebP（零临时 BMP 磁盘 I/O）。
+
+    若 ffmpeg 缺少 libwebp_anim 或编码失败，返回 None 以便调用方自动回退 GIF。
+    """
+    safe_fps = max(1, int(fps))
+    total = max(2, int(round(safe_fps * max(1, float(duration)))))
+    width, height = int(size[0]), int(size[1])
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        output = Path(temp_dir) / "output.webp"
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
+            "-r", str(safe_fps), "-i", "pipe:0",
+            "-threads", "0",
+            "-c:v", "libwebp_anim", "-lossless", "0", "-quality", "80",
+            "-compression_level", "4", "-loop", "0",
+            "-f", "webp", str(output),
+        ]
+        started = time.monotonic()
+        with tempfile.TemporaryFile() as errors:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=errors,
+            )
+            try:
+                assert process.stdin is not None
+                for index in range(total):
+                    if stop_event and stop_event.is_set():
+                        process.terminate()
+                        return False
+                    frame = render_frame(index / float(total)).convert("RGB")
+                    if frame.size != (width, height):
+                        frame = frame.resize((width, height), Image.Resampling.LANCZOS)
+                    try:
+                        process.stdin.write(frame.tobytes())
+                    except BrokenPipeError:
+                        break
+                try:
+                    process.stdin.close()
+                except OSError:
+                    pass
+                while process.poll() is None:
+                    if (stop_event and stop_event.is_set()) or (time.monotonic() - started > 180.0):
+                        process.terminate()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            process.kill()
+                            process.wait(timeout=2)
+                        return False if (stop_event and stop_event.is_set()) else None
+                    time.sleep(0.05)
+                if process.returncode == 0 and output.is_file() and output.stat().st_size > 0:
+                    data = output.read_bytes()
+                    logger.info(f"Animated WebP 动图生成完成，{total} 帧，{len(data) / 1024 / 1024:.2f} MB")
+                    return base64.b64encode(data).decode("utf-8")
+                errors.seek(0)
+                detail = errors.read().decode("utf-8", "ignore")[-300:]
+                logger.warning(f"Animated WebP 编码失败，将自动回退 GIF：{detail}")
+                return None
+            except Exception as error:
+                logger.warning(f"Animated WebP 管道编码异常，将自动回退 GIF：{error}")
+                try:
+                    process.kill()
+                except Exception:
+                    pass
+                return None
+
+
+def render_single_frame(
+    index,
+    library_dir,
+    title,
+    fonts,
+    spec,
+    size,
+    blur_size=50,
+    color_ratio=0.8,
+    bg_color_config=None,
+    display_font=None,
+):
+    """快速渲染单帧静态预览图（JPEG Base64），用于配置页 WYSIWYG 实时调参。"""
+    info = style_info(index)
+    try:
+        limit = max(int(max(size) * 1.4), DETECT_SIZE)
+        images = load_pictures(library_dir, info.slots, limit)
+        if not images:
+            return False
+        accent, tint = _accent_and_tint(images[0].main.image, info, bg_color_config)
+        cover = design_for(info.index)(
+            size,
+            images,
+            title,
+            fonts,
+            spec,
+            accent,
+            tint,
+            blur_size,
+            color_ratio,
+            False,
+            display_font=display_font,
+        )
+        return encode_jpeg(cover.frame(0.0), quality=86)
+    except Exception as error:
+        logger.debug(f"单帧实时预览渲染失败（风格 {info.name}）：{error}")
+        return False
+
+
 def create_cover(index, animated, library_dir, title, fonts, spec, size, image_count=None,
                  blur_size=50, color_ratio=0.8, bg_color_config=None,
-                 animation_duration=12, animation_fps=15, animation_reduce_colors="medium", stop_event=None,
+                 animation_duration=12, animation_fps=15, animation_reduce_colors="medium",
+                 animation_format="gif", stop_event=None,
                  display_font=None):
-    """生成封面，返回图片的 base64：静态为 JPEG，动态为 GIF。失败时返回 False。"""
+    """生成封面，返回图片的 base64：静态为 JPEG，动态为 GIF 或 Animated WebP。失败时返回 False。"""
     info = style_info(index)
     try:
         count = max(info.slots, int(image_count or 0)) if animated else info.slots
@@ -1457,6 +1570,12 @@ def create_cover(index, animated, library_dir, title, fonts, spec, size, image_c
                                    display_font=display_font)
         if not animated:
             return encode_jpeg(cover.frame(0.0))
+        if str(animation_format or "gif").lower() == "webp":
+            webp_result = encode_animated_webp(cover.frame, animation_duration, animation_fps, size, stop_event)
+            if webp_result is False:
+                return False
+            if webp_result:
+                return webp_result
         return encode_gif(cover.frame, animation_duration, animation_fps, animation_reduce_colors, stop_event)
     except Exception as error:
         logger.error(f"生成风格「{info.name}」失败: {error}", exc_info=True)

@@ -65,8 +65,10 @@ const savingMedia = ref(false)
 const sharingMedia = ref(false)
 const applyingCover = ref(false)
 const sseConnected = ref(false)
+const selectedTargetKey = ref('')
 let sseSub = null
 let unregisterHeaderBtn = null
+let shellTabsCtrl = null
 let lastHoverEmitAt = 0
 
 // 宿主缺少 confirm 时的内置弹窗兜底
@@ -122,11 +124,19 @@ const sectionProps = computed(() => ({
     historyLimit: historyLimit.value, busyAction: busyAction.value, sectionLoading: sectionLoading.value,
     host, openLightbox, handleApplyCover, handleDeleteCover, handleHistoryMore,
   },
-  maintain: { checks: checks.value, maintenance: sections.value.maintain, busyAction: busyAction.value, handleCleanCache },
+  maintain: {
+    checks: checks.value,
+    maintenance: sections.value.maintain,
+    busyAction: busyAction.value,
+    host,
+    handleCleanCache,
+    handleExportPreset,
+    handleImportPreset,
+  },
 }))
 
 const selectedTarget = computed(() => {
-  const key = state.value?.style_target || ''
+  const key = selectedTargetKey.value || ''
   if (!key) return null
   return libraries.value.find(item => item.key === key) || null
 })
@@ -567,12 +577,16 @@ async function saveSettings(config) {
   }
 }
 
-async function runPost(actionKey, pathWithQuery, { silentSuccess = false, hapticStyle = 'light' } = {}) {
+async function runPost(actionKey, path, payload = {}, { silentSuccess = false, hapticStyle = 'light' } = {}) {
   if (busyAction.value) return false
+  if (!host.isAdmin.value) {
+    showMessage('warning', '当前账号为只读权限，管理操作需要管理员权限')
+    return false
+  }
   busyAction.value = actionKey
   errorText.value = ''
   try {
-    const raw = await host.apiPost(pathWithQuery)
+    const raw = await host.apiPost(path, payload)
     unwrapEnvelope(raw)
     const msg = extractEnvelopeMessage(raw)
     host.haptic(hapticStyle)
@@ -593,11 +607,15 @@ async function runPost(actionKey, pathWithQuery, { silentSuccess = false, haptic
 }
 
 async function handleGenerateAll() {
-  await runPost('generate', `generate_now?tab=${activeTab.value}`, { hapticStyle: 'medium' })
+  await runPost('generate', 'generate_now', { library: '', mode: 'update' }, { hapticStyle: 'medium' })
 }
 
 async function handleStopTask() {
-  await runPost('stop', `stop_task?tab=${activeTab.value}`, { hapticStyle: 'warning' })
+  await runPost('stop', 'stop_task', {}, { hapticStyle: 'warning' })
+}
+
+async function handleRotateStyles() {
+  await runPost('rotate', 'rotate_styles', {}, { hapticStyle: 'light' })
 }
 
 async function handleRefresh() {
@@ -605,24 +623,38 @@ async function handleRefresh() {
   await loadState({ silent: false })
 }
 
-async function handleSelectTarget(encodedKey = '') {
-  const query = encodedKey ? `library=${encodedKey}&tab=style` : 'tab=style'
+function handleSelectTarget(encodedOrRawKey = '') {
   activeTab.value = 'style'
-  const matched = libraries.value.find(lib => lib.encoded_key === encodedKey)
+  if (!encodedOrRawKey) {
+    selectedTargetKey.value = ''
+    void host.setPreference('style_target', '')
+    return
+  }
+  const matched = libraries.value.find(lib => lib.encoded_key === encodedOrRawKey || lib.key === encodedOrRawKey)
+  selectedTargetKey.value = matched ? matched.key : ''
+  void host.setPreference('style_target', selectedTargetKey.value)
   if (matched) host.emitAgent('mcg.library.select', { libraryName: matched.name, key: matched.key })
-  await runPost(`target:${encodedKey}`, `style_target?${query}`, { silentSuccess: true })
+  host.haptic('light')
 }
 
 async function handleSetVariant(variant) {
-  const targetQuery = selectedTarget.value ? `&library=${selectedTarget.value.encoded_key}` : ''
-  await runPost(`variant:${variant}`, `set_style_variant?variant=${variant}&tab=style${targetQuery}`, { silentSuccess: true })
+  await runPost(
+    `variant:${variant}`,
+    'set_style_variant',
+    { variant: variant === 'static' ? 'static' : 'animated', library: selectedTarget.value?.key || '' },
+    { silentSuccess: true },
+  )
 }
 
 async function handleSelectStyle(index) {
   const entry = styles.value.find(s => s.index === Number(index))
   if (entry) host.emitAgent('mcg.style.pick', { styleIndex: entry.index, styleName: entry.name })
-  const targetQuery = selectedTarget.value ? `&library=${selectedTarget.value.encoded_key}` : ''
-  await runPost(`style:${index}`, `select_style?index=${index}&tab=style${targetQuery}`, { silentSuccess: false })
+  await runPost(
+    `style:${index}`,
+    'select_style',
+    { index: Number(index), library: selectedTarget.value?.key || '' },
+    { silentSuccess: false },
+  )
 }
 
 function handleHoverStyle(entry) {
@@ -688,8 +720,12 @@ async function handleApplyCover(item, explicitTargetKey = '') {
   if (!confirmed) return false
   applyingCover.value = true
   try {
-    const query = `apply_saved_cover?file=${item.encoded_name}&library=${encodeURIComponent(targetKey)}&tab=history`
-    const ok = await runPost(`apply:${item.name}`, query, { hapticStyle: 'success' })
+    const ok = await runPost(
+      `apply:${item.name}`,
+      'apply_saved_cover',
+      { file: item.name, library: targetKey },
+      { hapticStyle: 'success' },
+    )
     if (ok) {
       host.emitAgent('mcg.cover.applied', { library: targetLabel, file: item.name })
     }
@@ -700,22 +736,26 @@ async function handleApplyCover(item, explicitTargetKey = '') {
 }
 
 async function handleClearLibraryStyle(library) {
-  await runPost(`clear:${library.key}`, `clear_library_style?library=${library.encoded_key}&tab=${activeTab.value}`)
+  await runPost(`clear:${library.key}`, 'clear_library_style', { library: library.key })
 }
 
 async function handleGenerateLibrary(library, mode = 'update') {
-  const suffix = mode && mode !== 'update' ? `&mode=${mode}` : ''
-  await runPost(`gen:${library.key}:${mode}`, `generate_now?library=${library.encoded_key}&tab=${activeTab.value}${suffix}`, { hapticStyle: 'medium' })
+  await runPost(
+    `gen:${library.key}:${mode}`,
+    'generate_now',
+    { library: library.key, mode: mode || 'update' },
+    { hapticStyle: 'medium' },
+  )
 }
 
 async function handleGeneratePreview() {
   const source = previewSourceLibrary.value
   if (!source) return
-  await runPost('preview', `generate_preview?library=${source.encoded_key}&tab=style`, { hapticStyle: 'medium' })
+  await runPost('preview', 'generate_preview', { library: source.key }, { hapticStyle: 'medium' })
 }
 
 async function handleClearPreview() {
-  await runPost('clear_preview', 'clear_preview?tab=style')
+  await runPost('clear_preview', 'clear_preview', {})
 }
 
 async function handleResetAllStyles() {
@@ -727,7 +767,7 @@ async function handleResetAllStyles() {
     type: 'warn',
   })
   if (!confirmed) return
-  await runPost('reset_styles', 'reset_library_styles?tab=libraries&confirmed=1', { hapticStyle: 'medium' })
+  await runPost('reset_styles', 'reset_library_styles', { confirmed: true }, { hapticStyle: 'medium' })
 }
 
 async function handleAssignStyles(generate) {
@@ -743,7 +783,8 @@ async function handleAssignStyles(generate) {
   if (!confirmed) return
   await runPost(
     generate ? 'assign_gen' : 'assign',
-    `assign_styles?generate=${generate ? 1 : 0}&tab=libraries&confirmed=1`,
+    'assign_styles',
+    { generate: Boolean(generate), confirmed: true },
     { hapticStyle: 'medium' },
   )
 }
@@ -756,7 +797,7 @@ async function handleDeleteCover(item) {
     type: 'error',
   })
   if (!confirmed) return
-  const ok = await runPost(`del:${item.name}`, `delete_saved_cover?file=${item.encoded_name}&tab=history`, { hapticStyle: 'warning' })
+  const ok = await runPost(`del:${item.name}`, 'delete_saved_cover', { file: item.name }, { hapticStyle: 'warning' })
   if (ok && lightboxItem.value?.name === item.name) {
     lightboxItem.value = null
   }
@@ -779,7 +820,28 @@ async function handleCleanCache(kind) {
     type: 'error',
   })
   if (!confirmed) return
-  await runPost(`clean:${kind}`, `${isImages ? 'clean_images' : 'clean_fonts'}?tab=maintain&confirmed=1`, { hapticStyle: 'warning' })
+  await runPost(
+    `clean:${kind}`,
+    isImages ? 'clean_images' : 'clean_fonts',
+    { confirmed: true },
+    { hapticStyle: 'warning' },
+  )
+}
+
+async function handleExportPreset() {
+  await host.exportPresetFile()
+}
+
+async function handleImportPreset() {
+  const confirmed = await askConfirm({
+    title: '导入风格方案包',
+    content: '导入将按方案 JSON 更新默认风格、排版参数、标题配置与单库覆写（不修改媒体服务器连接）。是否继续选择文件？',
+    confirmText: '选择 JSON 文件',
+    type: 'info',
+  })
+  if (!confirmed) return
+  const ok = await host.pickAndImportPresetFile({ merge: false })
+  if (ok) await loadState({ silent: true })
 }
 
 async function handleMinimize({ outsideApp = false } = {}) {
@@ -888,6 +950,7 @@ function syncShellHeaderButton() {
 }
 
 watch(activeTab, nextTab => {
+  shellTabsCtrl?.update?.(nextTab)
   void loadSection()
   void host.setPreference('active_tab', nextTab)
 })
@@ -900,14 +963,31 @@ onMounted(() => {
   const dispatchExternalAction = ({ actionId }) => {
     if (actionId === 'generate') void handleGenerateAll()
     else if (actionId === 'stop') void handleStopTask()
+    else if (actionId === 'rotate') void handleRotateStyles()
     else if (actionId === 'refresh') void loadState({ silent: true })
   }
   host.registerCapsuleAction(dispatchExternalAction)
   host.registerWidgetAction(dispatchExternalAction)
 
+  if (props.appFullscreen && host.canShellTabs.value) {
+    shellTabsCtrl = host.registerShellTabs({
+      items: TABS.map(t => ({ title: t.label, tab: t.key, icon: t.icon })),
+      selected: activeTab.value,
+      onSelect: tabKey => {
+        if (TABS.some(t => t.key === tabKey)) activeTab.value = tabKey
+      },
+    })
+  }
+
   void host.getPreference('active_tab').then(savedTab => {
     if (!disposed && typeof savedTab === 'string' && TABS.some(t => t.key === savedTab)) {
       activeTab.value = savedTab
+      shellTabsCtrl?.update?.(savedTab)
+    }
+  })
+  void host.getPreference('style_target').then(savedTarget => {
+    if (!disposed && typeof savedTarget === 'string') {
+      selectedTargetKey.value = savedTarget
     }
   })
 
@@ -918,6 +998,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unregisterHeaderBtn?.()
   unregisterHeaderBtn = null
+  shellTabsCtrl?.dispose?.()
+  shellTabsCtrl = null
   sseSub?.close?.()
   sseSub = null
   stopSettingsWarmup?.()
@@ -966,7 +1048,7 @@ onBeforeUnmount(() => {
   <div
     id="mcg-page"
     class="mcg-shell"
-    :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-view-inactive': settingsOpen }"
+    :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value, 'mcg-view-inactive': settingsOpen }"
     :inert="settingsOpen || undefined"
     :aria-hidden="settingsOpen || undefined"
   >
@@ -1030,8 +1112,16 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <!-- 离线与权限状态提示 -->
+    <div v-if="!host.isOnline.value" role="status" aria-live="polite" class="mcg-banner mcg-banner--warn">
+      <div class="mcg-banner-text">当前处于离线状态，已暂停自动刷新；恢复网络连接后可点击刷新。</div>
+    </div>
+    <div v-if="!host.isAdmin.value" role="status" class="mcg-banner">
+      <div class="mcg-banner-text">当前为只读浏览模式：可预览 16 款封面风格与历史封面，管理修改需管理员账号。</div>
+    </div>
+
     <!-- 反馈与错误 -->
-    <div v-if="inlineFeedback" class="mcg-banner" :class="{ 'mcg-banner--error': inlineFeedback.level === 'error', 'mcg-banner--warn': inlineFeedback.level === 'warning' }">
+    <div v-if="inlineFeedback" role="status" aria-live="polite" class="mcg-banner" :class="{ 'mcg-banner--error': inlineFeedback.level === 'error', 'mcg-banner--warn': inlineFeedback.level === 'warning' }">
       <div class="mcg-banner-text">{{ inlineFeedback.text }}</div>
     </div>
 
@@ -1117,7 +1207,7 @@ onBeforeUnmount(() => {
             type="button"
             class="mcg-frame"
             :class="{
-              'mcg-frame-on': lib.key === state.style_target,
+              'mcg-frame-on': lib.key === selectedTargetKey,
               'mcg-frame-empty': !lib.thumb && !lib.status,
             }"
             :data-lib="lib.name"

@@ -209,16 +209,18 @@ class CoverUpdateConfigInput(BaseModel):
     zh_letter_spacing: Optional[int] = Field(default=None, ge=-50, le=100, description="中文字间距像素")
     en_letter_spacing: Optional[int] = Field(default=None, ge=-50, le=100, description="英文字间距像素")
     reset_typography: bool = Field(default=False, description="设为 True 时重置全部字体预设与字号间距微调，恢复风格默认")
-    # GIF 动图
-    animation_duration: Optional[int] = Field(default=None, ge=1, le=60, description="GIF 动图总时长（秒，1-60）")
-    animation_fps: Optional[int] = Field(default=None, ge=1, le=30, description="GIF 帧率（1-30）")
-    animation_resolution: Optional[str] = Field(default=None, description="GIF 动图分辨率：320x180、400x225 或 480x270")
+    # 动图与存储配额
+    animation_duration: Optional[int] = Field(default=None, ge=1, le=60, description="动图总时长（秒，1-60）")
+    animation_fps: Optional[int] = Field(default=None, ge=1, le=30, description="动图帧率（1-30）")
+    animation_resolution: Optional[str] = Field(default=None, description="动图分辨率：320x180、400x225 或 480x270")
+    animation_format: Optional[str] = Field(default=None, description="动图输出格式：gif（最大兼容）或 webp（真彩色小体积）")
     animation_reduce_colors: Optional[str] = Field(default=None, description="GIF 色彩压缩档位：off、medium 或 strong")
     animation_image_count: Optional[int] = Field(default=None, ge=3, le=12, description="动图轮播素材张数（3-12）")
     # 目录与历史
     save_recent_covers: Optional[bool] = Field(default=None, description="是否自动保存最近生成的历史封面")
     covers_history_limit_per_library: Optional[int] = Field(default=None, ge=1, le=100, description="每个媒体库最多保留的历史封面数（1-100）")
     covers_page_history_limit: Optional[int] = Field(default=None, ge=1, le=500, description="历史封面页最多展示条数（1-500）")
+    max_cache_mb: Optional[int] = Field(default=None, ge=0, le=4096, description="本地封面缓存磁盘上限（MB，0 表示不限）")
     covers_input: Optional[str] = Field(default=None, description="自定义素材根目录路径（传空串恢复默认）")
     covers_output: Optional[str] = Field(default=None, description="历史封面输出目录路径（传空串恢复默认）")
 
@@ -235,7 +237,9 @@ class CoverMaintainInput(BaseModel):
 
 def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
     """构造绑定到指定插件实例 ID 的 MoviePilotTool 工具类列表。"""
-    from app.agent.tools.base import MoviePilotTool
+    from app.plugins.mediacovergenerator.host_compat import get_moviepilot_tool_base
+
+    MoviePilotTool = get_moviepilot_tool_base()
 
     def _get_plugin():
         from app.sdk.plugin import PluginManager

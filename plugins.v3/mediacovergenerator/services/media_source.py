@@ -56,9 +56,89 @@ STALE_EPISODE_BATCHES = 3
 CONCURRENT_WORKERS = 3
 
 
+class MediaServerAdapter:
+    """媒体服务器协议适配抽象层，隔离 Emby / Jellyfin / 极影视 等服务端差异。"""
+
+    server_type: str = "emby"
+
+    def __init__(self, service: Any) -> None:
+        self.service = service
+
+    def api_root(self) -> str:
+        return "[HOST]emby/"
+
+    def library_id(self, library: Dict[str, Any]) -> Any:
+        return library.get("Id") or library.get("ItemId")
+
+    def virtual_folders_url(self) -> str:
+        return f"{self.api_root()}Library/VirtualFolders/Query?api_key=[APIKEY]"
+
+    def parse_virtual_folders(self, data: Any) -> List[Dict[str, Any]]:
+        if isinstance(data, dict):
+            return list(data.get("Items") or [])
+        return list(data or [])
+
+    def upload_content_type(self, extension: str) -> str:
+        if extension == "jpg":
+            return "image/jpeg"
+        if extension == "gif":
+            # Emby / 极影视以 PNG MIME 接收 GIF 可保持各主流客户端直接拉取原始动图。
+            return "image/png"
+        return f"image/{extension}"
+
+
+class EmbyAdapter(MediaServerAdapter):
+    server_type = "emby"
+
+
+class ZSpaceAdapter(MediaServerAdapter):
+    server_type = "zspace"
+
+    def parse_virtual_folders(self, data: Any) -> List[Dict[str, Any]]:
+        raw = super().parse_virtual_folders(data)
+        return [
+            {**library, "Id": library.get("Id") or library["ItemId"]}
+            for library in raw
+            if isinstance(library, dict) and (library.get("Id") or library.get("ItemId"))
+        ]
+
+
+class JellyfinAdapter(MediaServerAdapter):
+    server_type = "jellyfin"
+
+    def api_root(self) -> str:
+        return "[HOST]"
+
+    def library_id(self, library: Dict[str, Any]) -> Any:
+        return library.get("ItemId") or library.get("Id")
+
+    def virtual_folders_url(self) -> str:
+        return f"{self.api_root()}Library/VirtualFolders?api_key=[APIKEY]"
+
+    def parse_virtual_folders(self, data: Any) -> List[Dict[str, Any]]:
+        return list(data or []) if isinstance(data, list) else list((data or {}).get("Items") or [])
+
+    def upload_content_type(self, extension: str) -> str:
+        return "image/jpeg" if extension == "jpg" else f"image/{extension}"
+
+
+_ADAPTER_REGISTRY: Dict[str, type[MediaServerAdapter]] = {
+    "emby": EmbyAdapter,
+    "zspace": ZSpaceAdapter,
+    "jellyfin": JellyfinAdapter,
+}
+
+
+def get_server_adapter(service: Any) -> MediaServerAdapter:
+    """根据服务类型返回对应的媒体服务器协议适配器。"""
+    srv_type = str(getattr(service, "type", "emby") or "emby").lower()
+    adapter_cls = _ADAPTER_REGISTRY.get(srv_type, EmbyAdapter)
+    return adapter_cls(service)
+
+
 def api_root(service: Any) -> str:
     """MoviePilot 会把 [HOST] 替换为带尾斜杠的服务器地址（含反代子路径）。"""
-    return "[HOST]" if service.type == "jellyfin" else "[HOST]emby/"
+    return get_server_adapter(service).api_root()
 
 
 def loggable_url(url: str) -> str:
@@ -182,22 +262,12 @@ def get_server_libraries(service: Any) -> List[Dict[str, Any]]:
     """查询指定媒体服务器的全部虚拟媒体库（含极影视与直播台视图兜底）。"""
     if not service:
         return []
+    adapter = get_server_adapter(service)
     libraries: List[Dict[str, Any]] = []
     try:
-        if service.type in EMBY_COMPATIBLE_TYPES:
-            url = f"{api_root(service)}Library/VirtualFolders/Query?api_key=[APIKEY]"
-        else:
-            url = f"{api_root(service)}Library/VirtualFolders?api_key=[APIKEY]"
-        res = service.instance.get_data(url=url)
+        res = service.instance.get_data(url=adapter.virtual_folders_url())
         if res:
-            data = res.json()
-            libraries = data.get("Items", []) if service.type in EMBY_COMPATIBLE_TYPES else data
-            if service.type == "zspace":
-                libraries = [
-                    {**library, "Id": library.get("Id") or library["ItemId"]}
-                    for library in libraries or []
-                    if isinstance(library, dict) and (library.get("Id") or library.get("ItemId"))
-                ]
+            libraries = adapter.parse_virtual_folders(res.json())
     except Exception as err:
         logger.error(f"获取媒体库列表失败：{err}")
     return [*libraries, *_get_view_libraries(service, libraries, live_tv_only=bool(libraries))]
@@ -233,9 +303,10 @@ def _get_view_libraries(service: Any, libraries: List[Dict[str, Any]], live_tv_o
 def get_all_libraries(server: str, service: Any) -> List[Dict[str, str]]:
     """把媒体服务器返回的库对象格式化为统一视图列表。"""
     try:
+        adapter = get_server_adapter(service)
         lib_items: List[Dict[str, str]] = []
         for library in get_server_libraries(service):
-            library_id = library.get("Id") if service.type in EMBY_COMPATIBLE_TYPES else library.get("ItemId")
+            library_id = adapter.library_id(library)
             if library.get("Name") and library_id:
                 lib_items.append({
                     "name": f"{server}: {library['Name']}",
@@ -337,12 +408,10 @@ def clear_numbered_images(directory: Path) -> None:
 def set_library_image(service: Any, library: Dict[str, Any], image_base64: str, extension: str) -> Tuple[Optional[int], str]:
     """向媒体服务器上传媒体库主封面，返回 (HTTP状态码, 失败原因)。"""
     try:
-        library_id = library.get("Id") if service.type in EMBY_COMPATIBLE_TYPES else library.get("ItemId")
-        url = f"{api_root(service)}Items/{library_id}/Images/Primary?api_key=[APIKEY]"
-        content_type = "image/jpeg" if extension == "jpg" else f"image/{extension}"
-        if extension == "gif" and service.type in EMBY_COMPATIBLE_TYPES:
-            # Emby / 极影视以 PNG MIME 接收 GIF 可保持各主流客户端直接拉取原始动图。
-            content_type = "image/png"
+        adapter = get_server_adapter(service)
+        library_id = adapter.library_id(library)
+        url = f"{adapter.api_root()}Items/{library_id}/Images/Primary?api_key=[APIKEY]"
+        content_type = adapter.upload_content_type(extension)
         res = service.instance.post_data(url=url, data=image_base64, headers={"Content-Type": content_type})
         status = res.status_code if res is not None else None
         if status not in (200, 204):
@@ -374,6 +443,7 @@ class CandidateSelector:
         sort_by: str,
         monitor_sort: str,
         stop_event: threading.Event,
+        assessment_cache: Any = None,
     ) -> None:
         self.service = service
         self.library = library
@@ -383,6 +453,7 @@ class CandidateSelector:
         self.sort_by = sort_by or "Random"
         self.monitor_sort = monitor_sort or ""
         self.stop_event = stop_event
+        self.assessment_cache = assessment_cache
         self.seen_keys: set[str] = set()
         self.anime_library = bool(ANIME_LIBRARY.search(str(library.get("Name") or "")))
         self._sizes_lock = threading.Lock()
@@ -502,6 +573,11 @@ class CandidateSelector:
     def _assess_candidate(self, candidate: Tuple[Any, str, Any], style_index: Optional[int]):
         if not candidate or self.stop_event.is_set():
             return None
+        cache_key = f"{getattr(self.service, 'name', '')}:{candidate[0]}:{candidate[1]}:{candidate[2]}:{style_index}"
+        if self.assessment_cache is not None:
+            cached = self.assessment_cache.get(cache_key)
+            if cached is not None:
+                return cached
         url = (
             f"{api_root(self.service)}Items/{candidate[0]}/Images/{candidate[1]}"
             f"?tag={candidate[2]}&api_key=[APIKEY]&maxWidth={SELECTION_PREVIEW_SIZE}&maxHeight={SELECTION_PREVIEW_SIZE}"
@@ -511,13 +587,16 @@ class CandidateSelector:
             if response is not None and response.status_code == 200 and response.content:
                 native = self._native_size(candidate)
                 with Image.open(BytesIO(response.content)) as opened:
-                    return assess(
+                    result = assess(
                         opened.convert("RGB"),
                         key=url,
                         requested=SELECTION_PREVIEW_SIZE,
                         native=native,
                         style_index=style_index,
                     )
+                    if result is not None and self.assessment_cache is not None:
+                        self.assessment_cache.set(cache_key, result, ttl=86400)
+                    return result
         except Exception as error:
             logger.debug(f"选图评分失败，按合格处理：{error}")
         return None

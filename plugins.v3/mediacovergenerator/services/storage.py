@@ -331,13 +331,112 @@ class CoverStorageService:
     def cache_sizes(self, covers_output: str = "") -> Tuple[str, str]:
         """返回 (封面与素材总大小, 字体缓存总大小) 的可读文案。"""
         image_bytes = sum(
-            self.dir_size(self.data_path / name) for name in ("input", "output", "covers", "preview", "custom")
+            self.dir_size(self.data_path / name) for name in ("input", "output", "covers", "preview", "custom", "examples")
         )
         if covers_output:
             custom_dir = Path(covers_output).expanduser()
             if custom_dir.is_dir() and custom_dir.resolve() != (self.data_path / "output").resolve():
                 image_bytes += self.dir_size(custom_dir, COVER_NAME_PATTERN)
         return self.format_size(image_bytes), self.format_size(self.dir_size(self.data_path / "fonts"))
+
+    def cache_breakdown(self, covers_output: str = "", quota_mb: int = 256) -> Dict[str, Any]:
+        """统计各子目录磁盘占用与配额比例，便于维护页展示与容量治理。"""
+        output_bytes = self.dir_size(self.data_path / "output")
+        if covers_output:
+            custom_dir = Path(covers_output).expanduser()
+            if custom_dir.is_dir() and custom_dir.resolve() != (self.data_path / "output").resolve():
+                output_bytes += self.dir_size(custom_dir, COVER_NAME_PATTERN)
+        preview_bytes = self.dir_size(self.data_path / "preview")
+        input_bytes = self.dir_size(self.data_path / "input") + self.dir_size(self.data_path / "custom")
+        fonts_bytes = self.dir_size(self.data_path / "fonts")
+        examples_bytes = self.dir_size(self.data_path / "examples")
+        total = output_bytes + preview_bytes + input_bytes + fonts_bytes + examples_bytes
+        quota_bytes = max(0, int(quota_mb or 0)) * 1024 * 1024
+        usage_pct = round(min(100.0, (total / quota_bytes) * 100.0), 1) if quota_bytes > 0 else 0.0
+        return {
+            "total_bytes": total,
+            "total_text": self.format_size(total),
+            "quota_mb": max(0, int(quota_mb or 0)),
+            "usage_percent": usage_pct,
+            "output": self.format_size(output_bytes),
+            "preview": self.format_size(preview_bytes),
+            "input": self.format_size(input_bytes),
+            "fonts": self.format_size(fonts_bytes),
+            "examples_cache": self.format_size(examples_bytes),
+        }
+
+    def deduplicate_examples_cache(self) -> int:
+        """
+        回收运行数据目录中与插件源码内置 `examples/` 重复的示例图冗余缓存及空版本子目录。
+        """
+        cache_root = self.data_path / "examples"
+        builtin_dir = self.plugin_dir / "examples"
+        if not cache_root.is_dir() or not builtin_dir.is_dir():
+            return 0
+        builtin_names = {p.name for p in builtin_dir.iterdir() if p.is_file()}
+        removed = 0
+        for root, _dirs, files in os.walk(cache_root, topdown=False):
+            root_path = Path(root)
+            for fname in files:
+                if fname in builtin_names:
+                    try:
+                        (root_path / fname).unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+            if root_path != cache_root:
+                try:
+                    if not any(root_path.iterdir()):
+                        root_path.rmdir()
+                except OSError:
+                    pass
+        if removed:
+            logger.info(f"已自动清理与内置示例重复的缓存文件 {removed} 项")
+        return removed
+
+    def enforce_disk_quota(self, max_cache_mb: int, covers_output: str = "") -> int:
+        """
+        按总磁盘容量上限对历史封面执行 LRU 淘汰（每库至少保留最新 1 张，不删除字体）。
+        """
+        quota_bytes = max(0, int(max_cache_mb or 0)) * 1024 * 1024
+        if quota_bytes <= 0:
+            return 0
+        managed_dirs = ("output", "preview", "input", "covers", "examples")
+        current_bytes = sum(self.dir_size(self.data_path / d) for d in managed_dirs)
+        if covers_output:
+            custom_dir = Path(covers_output).expanduser()
+            if custom_dir.is_dir() and custom_dir.resolve() != (self.data_path / "output").resolve():
+                current_bytes += self.dir_size(custom_dir, COVER_NAME_PATTERN)
+        if current_bytes <= quota_bytes:
+            return 0
+
+        covers = self.list_saved_covers(covers_output)
+        # 每库保留最新 1 张不被配额回收
+        protected: set[str] = set()
+        seen_libs: set[str] = set()
+        for cov in covers:
+            lib_key = cov.get("owner") or cov.get("library") or ""
+            if lib_key not in seen_libs:
+                seen_libs.add(lib_key)
+                protected.add(str(cov["file"]))
+
+        removed = 0
+        for cov in reversed(covers):
+            if current_bytes <= quota_bytes:
+                break
+            fpath: Path = cov["file"]
+            if str(fpath) in protected:
+                continue
+            try:
+                fsize = fpath.stat().st_size
+                fpath.unlink(missing_ok=True)
+                current_bytes = max(0, current_bytes - fsize)
+                removed += 1
+            except OSError:
+                continue
+        if removed:
+            logger.info(f"已按磁盘配额（{max_cache_mb} MB）LRU 清理旧历史封面 {removed} 张")
+        return removed
 
     def preview_root(self) -> Path:
         return self.data_path / "preview"
@@ -356,16 +455,27 @@ class CoverStorageService:
 
     @staticmethod
     def store_preview(folder: Path, index: int, image_base64: str) -> bool:
-        """写入单款本地预览的静态首帧 JPEG、原始 GIF 以及压缩动态 WebP。"""
+        """
+        写入单款本地预览的静态首帧 JPEG 与动态图。
+
+        - 若编码产物已为 Animated WebP，直接落盘 `style_{index}.webp`（免重复存 GIF，体积直降 >60%）；
+        - 若编码产物为 GIF，转为动态 WebP 成功后自动删除冗余 GIF 原件，失败时保留 GIF 兜底。
+        """
         raw = base64.b64decode(image_base64)
         with Image.open(BytesIO(raw)) as image:
+            if getattr(image, "is_animated", False):
+                image.seek(0)
             still = image.convert("RGB")
             still.save(folder / f"style_{index}.jpg", quality=88)
-        if raw[:3] == b"GIF":
+        if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            (folder / f"style_{index}.webp").write_bytes(raw)
+        elif raw[:3] == b"GIF":
             source = folder / f"style_{index}.gif"
             source.write_bytes(raw)
             try:
-                prepare_lossless_motion(source)
+                webp_out = prepare_lossless_motion(source)
+                if webp_out and Path(webp_out).is_file() and Path(webp_out).stat().st_size > 0:
+                    source.unlink(missing_ok=True)
             except (OSError, ValueError, RuntimeError) as error:
                 logger.warning(f"预览：风格 {index} 的动图 WebP 缓存未生成，保留原 GIF：{error}")
         return True

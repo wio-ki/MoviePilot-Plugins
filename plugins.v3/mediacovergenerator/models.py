@@ -1,14 +1,120 @@
 """
-动态封面工坊 V3 OpenAPI 强类型响应与请求模型。
+动态封面工坊 V3 OpenAPI 强类型请求与响应模型。
 
-所有普通 JSON 端点均返回参数化的 `schemas.Response[T]`，避免泛化为 `Response[Any]`。
+所有普通 JSON 端点均使用参数化的 `schemas.Response[T]` 与强类型 Pydantic 请求体模型，
+避免泛化为 `Response[Any]` 或裸 query 写参数。
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+# ------------------------------------------------------------------
+# 强类型写操作请求体模型
+# ------------------------------------------------------------------
+
+
+class ConfirmActionRequest(BaseModel):
+    """带显式确认语义的操作请求（清理缓存、重置风格等）。"""
+
+    confirmed: bool = True
+
+
+class FileActionRequest(BaseModel):
+    """历史封面删除或重新应用请求。"""
+
+    file: str = Field(..., min_length=1, max_length=256)
+    library: str = Field(default="", max_length=256)
+
+
+class GenerateRequest(BaseModel):
+    """触发后台封面生成、极空间本地生成或重试上传请求。"""
+
+    library: str = Field(default="", max_length=256)
+    mode: Literal["update", "local", "retry"] = "update"
+
+
+class AssignStylesRequest(BaseModel):
+    """批量顺次分配动态风格请求。"""
+
+    generate: bool = False
+    confirmed: bool = True
+
+
+class SetCoverStyleRequest(BaseModel):
+    """设置默认风格 ID（static_1..16 / animated_1..16）请求。"""
+
+    style: str = Field(..., min_length=1, max_length=32)
+
+
+class SelectStyleRequest(BaseModel):
+    """按编号切换全局或单库封面风格请求。"""
+
+    index: int = Field(default=1, ge=1, le=16)
+    library: str = Field(default="", max_length=256)
+
+
+class SetStyleVariantRequest(BaseModel):
+    """切换动静形态（animated / static）请求。"""
+
+    variant: Literal["animated", "static"] = "animated"
+    library: str = Field(default="", max_length=256)
+
+
+class LibraryKeyRequest(BaseModel):
+    """仅需指定目标媒体库 key 的写操作请求。"""
+
+    library: str = Field(default="", max_length=256)
+
+
+class LibraryOverrideRequest(BaseModel):
+    """更新单库细粒度独立配置的请求体。"""
+
+    library: str = Field(..., min_length=1, max_length=256)
+    sort_by: str = Field(default="", max_length=32)
+    bg_color: str = Field(default="", max_length=64)
+    locked: bool = False
+    custom_dir: str = Field(default="", max_length=512)
+
+
+class LivePreviewRequest(BaseModel):
+    """单帧实时 WYSIWYG 排版预览请求，复用已有缓存素材在毫秒级返回 JPEG 预览图。"""
+
+    style_index: int = Field(default=1, ge=1, le=16)
+    library: str = Field(default="", max_length=256)
+    zh_title: Optional[str] = Field(default=None, max_length=64)
+    en_title: Optional[str] = Field(default=None, max_length=96)
+    zh_font_preset: Optional[str] = Field(default=None, max_length=64)
+    en_font_preset: Optional[str] = Field(default=None, max_length=64)
+    zh_font_custom: Optional[str] = Field(default=None, max_length=512)
+    en_font_custom: Optional[str] = Field(default=None, max_length=512)
+    title_scale: Optional[float] = Field(default=None, ge=0.5, le=2.0)
+    zh_font_size: Optional[float] = Field(default=None, ge=0, le=400)
+    en_font_size: Optional[float] = Field(default=None, ge=0, le=300)
+    zh_font_offset: Optional[float] = Field(default=None, ge=-300, le=300)
+    title_spacing: Optional[float] = Field(default=None, ge=-100, le=300)
+    en_line_spacing: Optional[float] = Field(default=None, ge=-100, le=200)
+    zh_letter_spacing: Optional[float] = Field(default=None, ge=-50, le=100)
+    en_letter_spacing: Optional[float] = Field(default=None, ge=-50, le=100)
+    blur_size: Optional[int] = Field(default=None, ge=0, le=200)
+    color_ratio: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    bg_color_mode: Optional[str] = Field(default=None, max_length=32)
+    custom_bg_color: Optional[str] = Field(default=None, max_length=64)
+
+
+class PresetImportRequest(BaseModel):
+    """导入动态封面工坊风格方案包请求。"""
+
+    preset: Dict[str, Any] = Field(...)
+    merge: bool = False
+
+
+# ------------------------------------------------------------------
+# 强类型响应数据模型
+# ------------------------------------------------------------------
 
 
 class ActionResultData(BaseModel):
@@ -19,6 +125,7 @@ class ActionResultData(BaseModel):
     detail: Optional[str] = None
     applied: Optional[bool] = None
     library: Optional[str] = None
+    rotated_style: Optional[str] = None
 
 
 class StyleCatalogItem(BaseModel):
@@ -59,20 +166,10 @@ class LibraryStatusItem(BaseModel):
 class LibraryOverrideItem(BaseModel):
     """单库细粒度独立配置。"""
 
-    sort_by: str = ""  # "", "Random", "DateCreated", "PremiereDate"
-    bg_color: str = ""  # 独立点缀色（如 #58DDA3），空表示继承
-    locked: bool = False  # 锁定封面，批量/定时/入库自动更新跳过此库
-    custom_dir: str = ""  # 独立自定义素材目录（可选）
-
-
-class LibraryOverrideRequest(BaseModel):
-    """更新单库细粒度配置的请求体。"""
-
-    library: str = Field(..., min_length=1, max_length=256)
-    sort_by: str = Field(default="", max_length=32)
-    bg_color: str = Field(default="", max_length=64)
+    sort_by: str = ""
+    bg_color: str = ""
     locked: bool = False
-    custom_dir: str = Field(default="", max_length=512)
+    custom_dir: str = ""
 
 
 class LibraryEntryItem(BaseModel):
@@ -132,12 +229,26 @@ class LocalPreviewStyleUrls(BaseModel):
 
 
 class LocalPreviewData(BaseModel):
-    """本地预览元数据。"""
+    """本地预览元数据（使用无敏感词的 batch 标识）。"""
 
     library: str = ""
     time: str = ""
     stale: bool = False
     styles: Dict[str, LocalPreviewStyleUrls] = Field(default_factory=dict)
+
+
+class CacheBreakdownData(BaseModel):
+    """存储目录分项大小与配额使用概览。"""
+
+    total_bytes: int = 0
+    total_text: str = "0 B"
+    quota_mb: int = 256
+    usage_percent: float = 0.0
+    output: str = "0 B"
+    preview: str = "0 B"
+    input: str = "0 B"
+    fonts: str = "0 B"
+    examples_cache: str = "0 B"
 
 
 class StateData(BaseModel):
@@ -159,21 +270,20 @@ class StateData(BaseModel):
     style_index: Optional[int] = None
     style_variant: Optional[str] = None
     style_count: Optional[int] = None
+    animation_format: Optional[str] = None
     task: Optional[TaskProgressData] = None
-    page_tab: Optional[str] = None
     last_run_text: Optional[str] = None
     last_result: Optional[str] = None
     history_limit: Optional[int] = None
-    clean_armed: Optional[str] = None
     libraries: Optional[List[LibraryEntryItem]] = None
     library_active: Optional[int] = None
-    style_target: Optional[str] = None
     libraries_pending: Optional[bool] = None
     history: Optional[List[HistoryCoverItem]] = None
     history_total: Optional[int] = None
     checks: Optional[List[CheckItem]] = None
     cache_images: Optional[str] = None
     cache_fonts: Optional[str] = None
+    cache_breakdown: Optional[CacheBreakdownData] = None
     styles: Optional[List[StyleCatalogItem]] = None
 
 
@@ -199,8 +309,13 @@ class AgentPetStateData(BaseModel):
     done: int = 0
     total: int = 0
     failed: int = 0
+    failedLibraries: List[str] = Field(default_factory=list)
     style: str = ""
+    styleIndex: int = 1
+    styleVariant: str = "animated"
     library: str = ""
+    lastRunText: str = ""
+    lastMessage: str = ""
     auto: bool = False
     ts: float = 0.0
 
@@ -257,3 +372,24 @@ class UploadResultData(BaseModel):
     size: int
     library: Optional[str] = None
     slot: Optional[str] = None
+
+
+class LivePreviewResultData(BaseModel):
+    """单帧实时 WYSIWYG 排版预览返回结果。"""
+
+    data_url: str
+    style_index: int
+    library: str
+    elapsed_ms: int
+    source: str = "cache"
+
+
+class PresetExportData(BaseModel):
+    """风格方案导出载荷。"""
+
+    schema_version: int = 1
+    plugin_version: str
+    exported_at: str
+    config: Dict[str, Any]
+    library_styles: Dict[str, str] = Field(default_factory=dict)
+    library_overrides: Dict[str, Dict[str, Any]] = Field(default_factory=dict)

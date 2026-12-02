@@ -65,6 +65,9 @@ async function pickOutputDir() {
         <VCol cols="6" md="4">
           <VTextField v-model="draft.covers_page_history_limit" label="详情页最多显示" hint="1 到 500 张，默认 50" persistent-hint type="number" min="1" max="500" density="comfortable" variant="outlined" :color="host.accentColor" />
         </VCol>
+        <VCol cols="12" md="4">
+          <VTextField v-model="draft.max_cache_mb" label="磁盘缓存配额（MB）" hint="超出按 LRU 清理旧历史，0 为不限" persistent-hint type="number" min="0" max="4096" prepend-inner-icon="mdi-harddisk" density="comfortable" variant="outlined" :color="host.accentColor" />
+        </VCol>
         <VCol cols="12">
           <div class="mcg-inline-field">
             <VTextField

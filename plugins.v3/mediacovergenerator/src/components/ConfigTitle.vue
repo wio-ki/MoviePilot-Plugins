@@ -236,76 +236,187 @@ function toggleRequirements() {
         </div>
 
         <div v-else class="mcg-title-cards">
-          <div v-for="(row, idx) in rows" :key="row.id" class="mcg-title-card">
-            <div class="mcg-title-card-grid">
-              <VTextField
-                v-model="row.key"
-                label="媒体库原名"
-                placeholder="需与 Emby/Jellyfin 名称一致"
-                density="compact"
-                variant="outlined"
-                :color="host.accentColor"
-                hide-details
-                @update:model-value="syncToYaml"
-              />
-              <VTextField
-                v-model="row.main"
-                label="主标题"
-                placeholder="如 电影"
-                density="compact"
-                variant="outlined"
-                :color="host.accentColor"
-                hide-details
-                @update:model-value="syncToYaml"
-              />
-              <VTextField
-                v-model="row.sub"
-                label="副标题（英文/补充）"
-                placeholder="如 MOVIES"
-                density="compact"
-                variant="outlined"
-                :color="host.accentColor"
-                hide-details
-                @update:model-value="syncToYaml"
-              />
-              <VTextField
-                v-model="row.color"
-                label="可选点缀色"
-                placeholder="如 #B5845C"
-                density="compact"
-                variant="outlined"
-                clearable
-                :color="host.accentColor"
-                hide-details
-                @update:model-value="syncToYaml"
-              />
-            </div>
-            <div class="mcg-title-card-foot">
-              <div class="mcg-swatch-row mt-0">
+          <div
+            v-for="(row, idx) in rows"
+            :key="row.id"
+            class="mcg-title-card"
+            :class="{ 'mcg-title-card--web': !host.isAppRuntime.value }"
+          >
+            <!-- App 端保留原生高颜值分组胶囊输入体验 -->
+            <template v-if="host.isAppRuntime.value">
+              <div class="mcg-title-card-grid">
+                <VTextField
+                  v-model="row.key"
+                  label="媒体库原名"
+                  placeholder="需与 Emby/Jellyfin 名称一致"
+                  density="compact"
+                  variant="outlined"
+                  :color="host.accentColor"
+                  hide-details
+                  @update:model-value="syncToYaml"
+                />
+                <VTextField
+                  v-model="row.main"
+                  label="主标题"
+                  placeholder="如 电影"
+                  density="compact"
+                  variant="outlined"
+                  :color="host.accentColor"
+                  hide-details
+                  @update:model-value="syncToYaml"
+                />
+                <VTextField
+                  v-model="row.sub"
+                  label="副标题（英文/补充）"
+                  placeholder="如 MOVIES"
+                  density="compact"
+                  variant="outlined"
+                  :color="host.accentColor"
+                  hide-details
+                  @update:model-value="syncToYaml"
+                />
+                <VTextField
+                  v-model="row.color"
+                  label="可选点缀色"
+                  placeholder="如 #B5845C"
+                  density="compact"
+                  variant="outlined"
+                  clearable
+                  :color="host.accentColor"
+                  hide-details
+                  @update:model-value="syncToYaml"
+                />
+              </div>
+              <div class="mcg-title-card-foot">
+                <div class="mcg-swatch-row mt-0">
+                  <button
+                    v-for="hex in COLOR_SWATCHES"
+                    :key="hex || 'none'"
+                    type="button"
+                    class="mcg-swatch mcg-swatch--sm"
+                    :class="{ 'mcg-swatch--on': String(row.color || '').toUpperCase() === hex }"
+                    :style="hex ? { backgroundColor: hex } : undefined"
+                    :title="hex || '清除颜色'"
+                    :aria-label="hex || '清除颜色'"
+                    @click="row.color = hex; syncToYaml()"
+                  >
+                    <VIcon v-if="!hex" icon="mdi-close" size="12" />
+                  </button>
+                </div>
                 <button
-                  v-for="hex in COLOR_SWATCHES"
-                  :key="hex || 'none'"
                   type="button"
-                  class="mcg-swatch mcg-swatch--sm"
-                  :class="{ 'mcg-swatch--on': String(row.color || '').toUpperCase() === hex }"
-                  :style="hex ? { backgroundColor: hex } : undefined"
-                  :title="hex || '清除颜色'"
-                  :aria-label="hex || '清除颜色'"
-                  @click="row.color = hex; syncToYaml()"
+                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                  aria-label="删除此条标题配置"
+                  @click="removeRow(idx)"
                 >
-                  <VIcon v-if="!hex" icon="mdi-close" size="12" />
+                  <VIcon icon="mdi-delete-outline" size="15" color="#D9604A" aria-hidden="true" />
+                  <span>删除</span>
                 </button>
               </div>
-              <button
-                type="button"
-                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                aria-label="删除此条标题配置"
-                @click="removeRow(idx)"
-              >
-                <VIcon icon="mdi-delete-outline" size="15" color="#D9604A" aria-hidden="true" />
-                <span>删除</span>
-              </button>
-            </div>
+            </template>
+
+            <!-- Web 端：对齐 App 端的柔和软填充胶囊卡片，彻底去除生硬浮标切线外框 -->
+            <template v-else>
+              <div class="mcg-title-card-head">
+                <div class="mcg-title-card-preview">
+                  <span class="mcg-title-idx">{{ String(idx + 1).padStart(2, '0') }}</span>
+                  <span
+                    class="mcg-title-dot"
+                    :style="row.color ? { backgroundColor: row.color } : undefined"
+                  />
+                  <span class="mcg-title-main-preview">{{ row.main || row.key || '未命名媒体库' }}</span>
+                  <span v-if="row.sub" class="mcg-title-sub-preview">{{ row.sub }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="mcg-title-del-btn"
+                  aria-label="删除此条标题配置"
+                  title="删除此条"
+                  @click="removeRow(idx)"
+                >
+                  <VIcon icon="mdi-delete-outline" size="15" aria-hidden="true" />
+                  <span>删除</span>
+                </button>
+              </div>
+
+              <div class="mcg-soft-grid">
+                <label class="mcg-soft-field">
+                  <span class="mcg-soft-label">媒体库原名</span>
+                  <input
+                    v-model="row.key"
+                    type="text"
+                    class="mcg-soft-input"
+                    placeholder="与媒体服务器名称一致"
+                    @input="syncToYaml"
+                  >
+                </label>
+                <label class="mcg-soft-field">
+                  <span class="mcg-soft-label">主标题</span>
+                  <input
+                    v-model="row.main"
+                    type="text"
+                    class="mcg-soft-input"
+                    placeholder="如 电影"
+                    @input="syncToYaml"
+                  >
+                </label>
+                <label class="mcg-soft-field">
+                  <span class="mcg-soft-label">副标题（英文 / 补充）</span>
+                  <input
+                    v-model="row.sub"
+                    type="text"
+                    class="mcg-soft-input"
+                    placeholder="如 MOVIES"
+                    @input="syncToYaml"
+                  >
+                </label>
+                <label class="mcg-soft-field">
+                  <span class="mcg-soft-label">可选点缀色</span>
+                  <div class="mcg-soft-color-wrap">
+                    <span
+                      class="mcg-soft-color-chip"
+                      :style="row.color ? { backgroundColor: row.color } : undefined"
+                    />
+                    <input
+                      v-model="row.color"
+                      type="text"
+                      class="mcg-soft-input mcg-soft-input--color"
+                      placeholder="留空自动取色，如 #B5845C"
+                      @input="syncToYaml"
+                    >
+                    <button
+                      v-if="row.color"
+                      type="button"
+                      class="mcg-soft-clear"
+                      title="清除颜色"
+                      aria-label="清除颜色"
+                      @click.prevent="row.color = ''; syncToYaml()"
+                    >
+                      <VIcon icon="mdi-close" size="13" aria-hidden="true" />
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              <div class="mcg-title-card-foot mcg-title-card-foot--web">
+                <span class="mcg-swatch-caption">点缀色预设</span>
+                <div class="mcg-swatch-row mt-0">
+                  <button
+                    v-for="hex in COLOR_SWATCHES"
+                    :key="hex || 'none'"
+                    type="button"
+                    class="mcg-swatch mcg-swatch--pill"
+                    :class="{ 'mcg-swatch--on': String(row.color || '').toUpperCase() === hex }"
+                    :style="hex ? { backgroundColor: hex } : undefined"
+                    :title="hex || '清除颜色'"
+                    :aria-label="hex || '清除颜色'"
+                    @click="row.color = hex; syncToYaml()"
+                  >
+                    <VIcon v-if="!hex" icon="mdi-close" size="12" />
+                  </button>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
       </template>

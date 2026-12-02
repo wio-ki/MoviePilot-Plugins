@@ -1,15 +1,16 @@
 {
     "MediaCoverGenerator": {
         "name": "动态封面工坊",
-        "description": "自带智能助手「咔嗒」可 AI 一键全权操作，无需手动点选；16 款 GIF 动态封面风格，支持 Emby/Jellyfin",
-        "labels": "动态封面,GIF,智能助手,AI,媒体库,Emby,Jellyfin",
-        "version": "2.7.0",
-        "icon": "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/animated-cover.png",
+        "description": "自带智能助手「咔嗒」可 AI 一键全权操作；16 款 GIF/WebP 动态封面风格，支持 Emby/Jellyfin/极影视",
+        "labels": "动态封面,GIF,WebP,智能助手,AI,媒体库,Emby,Jellyfin,极影视",
+        "version": "2.8.0",
+        "icon": "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/kada-director.png",
         "author": "Kioo",
         "level": 1,
         "release": false,
         "system_version": ">=3.0.0",
         "history": {
+            "v2.8.0": "全面升级插件图标为 15 彩蛋集齐版场记板导演「咔嗒」形象。深度重构 V3 架构与后端领域分层（拆分常量、配置存储、任务编排、智能体服务与强类型 OpenAPI 路由，移除旧 V2 兼容模块，补全 Pydantic 请求校验与管理员鉴权），前端全面升级为 Vue 3 + TypeScript 模块联邦。新增 Animated WebP 管道直出与 16 款本地并发预览、设置页所见即所得实时排版预览、JSON 方案一键导出/导入以及示例图去重与 LRU 磁盘配额治理，并重绘 Web 端「封面标题 - 可视化编辑」界面。全面升级 Web 与 App 双端「咔嗒」宠物互动：App 端实现气泡防遮挡、软键盘自动避让、靠边停靠零误触与原地揉头/双点等专属触控手势；Web 端新增对话面板顶部陪聊与 SSE 跨页状态同步；双端互动菜单集成实时任务进度条、快捷封面副驾（一键生成全部/轮换风格/排查失败）、15 彩蛋线索抽屉、跨设备分端存储与待机降帧省电。",
             "v2.7.0": "重磅升级智能助手「咔嗒」AI 全托管能力：动态封面工坊自带智能助手「咔嗒」全面接入 MoviePilot V3 Agent 工具集，现在直接用自然语言就能让 AI 一键完成封面工坊的全部操作，不用再逐项手动点选！支持一句话查询全库状态与历史封面、按库切换或顺序分配 16 款动静风格、一键生成/停止任务与 16 款本地预览、单库锁定/排序/点缀色/素材目录设置、修改全部 6 大设置页参数（含免手写 YAML 改标题、9 款字体排版预设、GIF 动图与定时 Cron）、恢复或删除历史封面以及清理缓存。同时全面按 MoviePilot V3 与 App 最新规范升级架构（强类型 API、SSE 实时进度流、原生工作流动作节点、三端桌面小组件与 @module-federation/vite 模块联邦）；修复 Web 与 App 切换宠物形象时无图片的问题，合并精简 App 端重复悬浮窗按钮并修复 Android 悬浮窗权限识别，优化 App 端宠物菜单跳转工坊为呼出助手代管提示，并将宠物「靠边休息」与手动贴边统一改为贴左右下角。",
             "v2.6.1": "修复 Web V3 从咔嗒菜单进入动态封面工坊后无法退出、点击设置无响应的问题。全页入口新增「返回插件中心」，并可直接打开工坊设置。",
             "v2.6.0": "优化 MoviePilot Web V3 与 App 的详情和设置首屏：先加载风格或基础选项，其余页签后台准备。选用「咔嗒」时，宠物优先显示，随后预热插件组件。动态预览首图优先、其余并行加载，切换页签保留已加载的动图；内置 16 张动态示例，本地预览支持无损 WebP，保留原 GIF 兜底。",

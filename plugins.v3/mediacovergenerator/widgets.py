@@ -160,7 +160,7 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
 
     action_row = {
         "type": "row",
-        "gap": 8,
+        "gap": 6,
         "align": "spaceBetween",
         "children": [
             {
@@ -171,7 +171,13 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
             },
             {
                 "type": "button",
-                "label": "停止生成" if running else "立即生成",
+                "label": "换风格",
+                "tone": "secondary",
+                "action": {"type": "pluginAction", "actionId": "rotate"},
+            },
+            {
+                "type": "button",
+                "label": "停止" if running else "生成",
                 "tone": "danger" if running else "accent",
                 "action": {
                     "type": "pluginAction",

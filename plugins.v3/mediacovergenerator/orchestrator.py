@@ -1,0 +1,1254 @@
+"""
+动态封面工坊后台任务编排、并发预览、入库防抖、极空间重试与 WYSIWYG 实时单帧预览服务。
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import os
+import random
+import secrets
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.schemas.types import NotificationType
+from app.sdk.logging import logger
+from app.sdk.media import MediaInfo
+
+from app.plugins.mediacovergenerator.config_store import (
+    get_cover_style_parts,
+    optional_number,
+    to_number,
+    update_cover_history,
+)
+from app.plugins.mediacovergenerator.constants import (
+    ALL_STYLES,
+    ANIMATED_STYLES,
+    LIVE_PREVIEW_SIZE,
+    ONCE_JOB_MONITOR,
+    PREVIEW_SIZE,
+    STYLE_COUNT,
+    style_label,
+)
+from app.plugins.mediacovergenerator.host_compat import build_rich_notification
+from app.plugins.mediacovergenerator.models import LivePreviewRequest
+from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT
+from app.plugins.mediacovergenerator.services.media_source import (
+    LIVE_TV_TYPE,
+    SELECTION_POOL_FACTOR,
+    SELECTION_POOL_MAX,
+    STALE_EPISODE_BATCHES,
+    CandidateSelector,
+    clear_numbered_images,
+    get_server_adapter,
+    get_server_libraries,
+    image_sets,
+    parse_title_config,
+    path_is_under,
+    set_library_image,
+)
+from app.plugins.mediacovergenerator.style.catalog import STYLE_CATALOG, apply_overrides, style_info
+from app.plugins.mediacovergenerator.style.covers import create_cover, render_single_frame
+from app.plugins.mediacovergenerator.style.framing import IMAGE_EXTENSIONS
+from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
+from app.plugins.mediacovergenerator.utils.performance_helper import memory_efficient_operation
+
+
+class CoverOrchestrator:
+    """负责封面生成、入库监控防抖、并发风格预览与单帧 WYSIWYG 渲染编排。"""
+
+    def __init__(self, plugin: Any) -> None:
+        self.plugin = plugin
+
+    # ------------------------------------------------------------------
+    # 后台任务启动与状态快照
+    # ------------------------------------------------------------------
+
+    def is_running(self) -> bool:
+        p = self.plugin
+        return p._update_lock.locked() or bool(p._task.get("running"))
+
+    def start_generation(self, library: str = "", prepare=None, mode: str = "update") -> str:
+        with self.plugin._generation_lock:
+            return self._prepare_generation(library, prepare, mode)
+
+    def _prepare_generation(self, library: str, prepare, mode: str) -> str:
+        p = self.plugin
+        if not p._enabled:
+            return "插件未启用，请先在设置页启用插件并保存"
+        if not p._selected_servers:
+            return "未选择媒体服务器，请先在设置页选择并保存"
+        if not p._servers:
+            p._refresh_missing_servers()
+        if not p._servers:
+            return "已保存媒体服务器选择，但暂不可用，请检查 MoviePilot 媒体服务器设置"
+        if self.is_running():
+            return "已有封面生成任务正在运行"
+        if prepare:
+            prepare()
+        p._event.clear()
+        task = {"running": True, "total": 0, "done": 0, "current": ""}
+        p._task = task
+        p._publish_event("task_state")
+        try:
+            threading.Thread(
+                target=self._run_in_background,
+                args=((library or "").strip() or None, task, mode),
+                name=f"{p._instance_id()}-Worker",
+                daemon=True,
+            ).start()
+        except Exception:
+            p._task = {"running": False}
+            p._publish_event("task_state")
+            raise
+        logger.info(f"【MediaCoverGenerator】已启动后台生成，风格: {p._cover_style}，媒体库: {library or '全部'}")
+        return ""
+
+    def _run_in_background(self, library_key: Optional[str], task: Dict[str, Any], mode: str) -> None:
+        p = self.plugin
+        try:
+            self.update_all_libraries(library_key=library_key, mode=mode)
+        except Exception as error:
+            logger.error(f"【MediaCoverGenerator】后台生成失败: {error}", exc_info=True)
+        finally:
+            if p._task is task:
+                p._task = {"running": False}
+                p._publish_event("task_state")
+
+    def start_preview(self, library: str = "") -> Tuple[bool, str]:
+        p = self.plugin
+        with p._generation_lock:
+            if not p._enabled:
+                return False, "插件未启用，请先在设置页启用插件并保存"
+            if not p._servers:
+                p._refresh_missing_servers()
+            if not p._servers:
+                return False, "媒体服务器连接信息为空，请检查设置并保存后重试"
+            if self.is_running():
+                return False, "已有封面生成任务正在运行"
+            p._event.clear()
+            task = {"running": True, "total": STYLE_COUNT, "done": 0, "current": "准备预览素材"}
+            p._task = task
+            p._publish_event("task_state")
+            try:
+                threading.Thread(
+                    target=self._run_preview,
+                    args=((library or "").strip(), task),
+                    name=f"{p._instance_id()}-Preview",
+                    daemon=True,
+                ).start()
+            except Exception:
+                p._task = {"running": False}
+                p._publish_event("task_state")
+                raise
+        return True, "预览正在后台生成，不会改动媒体库封面"
+
+    # ------------------------------------------------------------------
+    # 风格轮换
+    # ------------------------------------------------------------------
+
+    def rotate_styles_once(self) -> Tuple[str, int]:
+        p = self.plugin
+        variant, index = p._get_cover_style_parts()
+        next_index = index % STYLE_COUNT + 1
+        p._cover_style = f"{variant}_{next_index}"
+        p._cover_style_base = f"static_{next_index}"
+        p._cover_style_variant = variant
+        p._update_config()
+        styles = {}
+        for key, st in p._library_styles.items():
+            own_variant, own_index = get_cover_style_parts(st)
+            styles[key] = f"{own_variant}_{own_index % STYLE_COUNT + 1}"
+        p.save_data("library_styles", styles)
+        p._library_styles = styles
+        logger.info(f"轮换风格：默认使用「{style_info(next_index).name}」，{len(styles)} 个独享库各进一款")
+        return p._cover_style, next_index
+
+    # ------------------------------------------------------------------
+    # 入库监控防抖与单条目触发
+    # ------------------------------------------------------------------
+
+    def schedule_monitor(self, key: str, handler) -> None:
+        p = self.plugin
+        with p._monitor_lock:
+            p._monitor_pending[key] = handler
+        logger.info(f"将在 {p._delay} 秒后合并处理入库封面刷新（待处理 {len(p._monitor_pending)} 项）")
+        if not p._schedule_once_job(
+            ONCE_JOB_MONITOR,
+            self.flush_monitor,
+            "动态封面工坊入库合并刷新",
+            delay_seconds=p._delay,
+        ):
+            threading.Thread(
+                target=self.flush_monitor,
+                name=f"{p._instance_id()}-MonitorFallback",
+                daemon=True,
+            ).start()
+
+    def flush_monitor(self) -> None:
+        p = self.plugin
+        with p._monitor_lock:
+            handlers = list(p._monitor_pending.values())
+            p._monitor_pending.clear()
+        p._monitor_batch_updated = set()
+        for handler in handlers:
+            if not p._enabled or not p._transfer_monitor:
+                return
+            try:
+                handler()
+            except Exception as error:
+                logger.error(f"入库监控处理失败: {error}", exc_info=True)
+
+    def handle_transfer(self, mediainfo: MediaInfo) -> None:
+        p = self.plugin
+        try:
+            existsinfo = p.mschain.media_exists(mediainfo=mediainfo)
+            if not existsinfo or not existsinfo.itemid:
+                p.mschain.sync()
+                existsinfo = p.mschain.media_exists(mediainfo=mediainfo)
+                if not existsinfo or not existsinfo.itemid:
+                    logger.warning(f"{mediainfo.title_year} 不存在媒体库中，建议调大入库等待时间")
+                    return
+            iteminfo = p.mschain.iteminfo(server=existsinfo.server, item_id=existsinfo.itemid)
+            if not iteminfo:
+                return
+            self._update_library_cover_item(
+                server=existsinfo.server,
+                item_id=existsinfo.itemid,
+                iteminfo=iteminfo,
+                title_year=mediainfo.title_year,
+            )
+        except Exception as error:
+            logger.error(f"入库监控查询 {mediainfo.title_year} 失败: {error}", exc_info=True)
+
+    def handle_webhook(self, server: str, item_id: Any, item_name: Optional[str]) -> None:
+        p = self.plugin
+        try:
+            iteminfo = p.mschain.iteminfo(server=server, item_id=item_id)
+            if not iteminfo:
+                return
+            title_year = item_name or getattr(iteminfo, "name", None) or str(item_id)
+            self._update_library_cover_item(server=server, item_id=item_id, iteminfo=iteminfo, title_year=title_year)
+        except Exception as error:
+            logger.error(f"Webhook 入库监控更新失败: {error}", exc_info=True)
+
+    def _update_library_cover_item(self, server: str, item_id: Any, iteminfo: Any, title_year: str):
+        p = self.plugin
+        service = (p._servers or {}).get(server)
+        adapter = get_server_adapter(service) if service else None
+        libraries = get_server_libraries(service) if service else []
+        library = None
+        if libraries and adapter:
+            item_library_id = (
+                iteminfo.get("library") or iteminfo.get("LibraryId")
+                if isinstance(iteminfo, dict)
+                else getattr(iteminfo, "library", None)
+            )
+            if item_library_id:
+                library = next((c for c in libraries if str(adapter.library_id(c)) == str(item_library_id)), None)
+            if not library:
+                item_path = (
+                    iteminfo.get("path") or iteminfo.get("Path")
+                    if isinstance(iteminfo, dict)
+                    else getattr(iteminfo, "path", None)
+                )
+                library = next(
+                    (
+                        c
+                        for c in libraries
+                        if c.get("Locations") and any(path_is_under(item_path, loc) for loc in c.get("Locations", []))
+                    ),
+                    None,
+                )
+        if not library or not adapter:
+            logger.warning(f"找不到 {title_year} 所在媒体库")
+            return
+        library_id = adapter.library_id(library)
+        lib_key = f"{server}-{library_id}"
+        if p._include_libraries and lib_key not in p._include_libraries:
+            return
+        if p._get_library_override(lib_key).get("locked"):
+            logger.info(f"媒体库 {server}：{library['Name']} 封面已锁定，跳过入库自动更新")
+            return
+
+        update_key = (server, str(library_id))
+        if update_key in p._monitor_batch_updated or update_key in p._current_updating_items:
+            return
+        old_history = p.get_data("cover_history") or []
+        latest_item = max(
+            (
+                item
+                for item in old_history
+                if isinstance(item, dict)
+                and str(item.get("server")) == str(server)
+                and str(item.get("library_id")) == str(library_id)
+                and item.get("timestamp") is not None
+            ),
+            key=lambda x: float(x.get("timestamp", 0)),
+            default=None,
+        )
+        if latest_item and str(latest_item.get("item_id")) == str(item_id):
+            return
+
+        if not p._update_lock.acquire(blocking=False):
+            return False
+        p._monitor_sort = "DateCreated"
+        run_style = p._library_style(lib_key)
+        p._run_style = run_style
+        p._current_updating_items.add(update_key)
+        p._task = {"running": True, "total": 1, "done": 0, "current": f"{server}：{library['Name']}（入库更新）"}
+        p._publish_event("task_state")
+        p._failure_reason = ""
+        outcome, message = "failed", "入库更新中断"
+        try:
+            outcome, message, _saved = self.update_library(service, library, mode="auto")
+            if outcome == "uploaded":
+                update_cover_history(p, server=server, library_id=library_id, item_id=item_id)
+            if outcome in ("uploaded", "skipped"):
+                p._monitor_batch_updated.add(update_key)
+        except Exception as error:
+            logger.error(f"入库监控更新媒体库 {library['Name']} 失败: {error}", exc_info=True)
+            outcome, message = "failed", str(error)
+        finally:
+            self.record_library_result(server, library_id, library["Name"], outcome, message, run_style)
+            p._monitor_sort = ""
+            p._run_style = None
+            p._current_updating_items.discard(update_key)
+            p._task = {"running": False}
+            p._event.clear()
+            p._update_lock.release()
+            p._publish_event("task_state")
+        return outcome == "uploaded"
+
+    # ------------------------------------------------------------------
+    # 批量更新与 V3 富媒体通知
+    # ------------------------------------------------------------------
+
+    def record_library_result(
+        self, server: str, library_id: Any, library_name: str, outcome: str, message: str, style: str
+    ) -> None:
+        p = self.plugin
+        try:
+            status_map = p.get_data("library_status") or {}
+            if not isinstance(status_map, dict):
+                status_map = {}
+            variant, index = get_cover_style_parts(style)
+            status_map[f"{server}-{library_id}"] = {
+                "ok": outcome == "uploaded",
+                "outcome": outcome,
+                "name": library_name,
+                "time": datetime.datetime.now().strftime("%m-%d %H:%M"),
+                "style": style_label(index, variant),
+                "message": message,
+            }
+            p.save_data("library_status", status_map)
+        except Exception as error:
+            logger.debug(f"记录媒体库生成结果失败: {error}")
+
+    def update_all_libraries(
+        self, library_key: Optional[str] = None, send_notification: bool = True, mode: str = "update"
+    ) -> str:
+        p = self.plugin
+        if not p._enabled:
+            return "插件未启用"
+        if not p._servers:
+            p._refresh_missing_servers()
+        if not p._servers:
+            return "未配置媒体服务器"
+        if not p._update_lock.acquire(blocking=False):
+            return "已有媒体库封面更新任务正在执行"
+
+        if not p._task.get("running"):
+            p._event.clear()
+        default_style = p._cover_style
+        library_styles = dict(p._library_styles)
+        p._run_style = default_style
+        p._task = {"running": True, "total": 0, "done": 0, "current": ""}
+        counts = {"uploaded": 0, "failed": 0, "local": 0, "skipped": 0}
+        stopped = False
+        latest_saved_path: Optional[Path] = None
+        detail_entries: List[Tuple[str, str]] = []
+
+        try:
+            targets = []
+            for server, service in p._servers.items():
+                adapter = get_server_adapter(service)
+                libraries = get_server_libraries(service)
+                for library in libraries or []:
+                    library_id = adapter.library_id(library)
+                    key = f"{server}-{library_id}"
+                    if library_key:
+                        if key != library_key:
+                            continue
+                    elif not p._in_batch(key, library.get("CollectionType")):
+                        continue
+                    targets.append((server, service, library, library_id, key))
+
+            p._task["total"] = len(targets)
+            p._publish_event("task_state")
+
+            for server, service, library, library_id, key in targets:
+                if p._event.is_set():
+                    stopped = True
+                    break
+                if not library_key and p._get_library_override(key).get("locked"):
+                    counts["skipped"] += 1
+                    self.record_library_result(
+                        server, library_id, library["Name"], "skipped", "封面已锁定，跳过批量更新", p._library_style(key)
+                    )
+                    p._task["done"] = sum(counts.values())
+                    p._publish_event("task_state")
+                    continue
+
+                p._task["current"] = f"{server}：{library['Name']}"
+                p._publish_event("task_state")
+                p._failure_reason = ""
+                p._run_style = library_styles.get(key) or default_style
+                saved_path: Optional[Path] = None
+                try:
+                    outcome, message, saved_path = self.update_library(service, library, mode=mode)
+                except Exception as error:
+                    logger.error(f"媒体库 {server}：{library['Name']} 更新异常: {error}", exc_info=True)
+                    outcome, message = "failed", str(error)
+                if p._event.is_set() and outcome == "failed":
+                    stopped = True
+                    break
+                if saved_path:
+                    latest_saved_path = saved_path
+                self.record_library_result(server, library_id, library["Name"], outcome, message, p._run_style)
+                counts[outcome] += 1
+                p._task["done"] = sum(counts.values())
+                p._publish_event("task_state")
+                status_icon = {"uploaded": "✅", "local": "💾", "skipped": "⏭️", "failed": "❌"}.get(outcome, "•")
+                detail_entries.append((f"{status_icon} {library['Name']}", message or "已更新"))
+        finally:
+            if stopped:
+                tips = f"封面更新已停止，已处理 {sum(counts.values())} 个媒体库"
+            elif not any(counts.values()):
+                tips = "没有需要更新的媒体库"
+            else:
+                tips = f"封面更新结束：成功 {counts['uploaded']} 个，失败 {counts['failed']} 个"
+                if counts["local"]:
+                    tips += f"，仅本地保存 {counts['local']} 个"
+                if counts["skipped"]:
+                    tips += f"，已跳过 {counts['skipped']} 个"
+            logger.info(tips)
+            try:
+                p.save_data(
+                    "last_run",
+                    {"time": datetime.datetime.now().strftime("%m-%d %H:%M"), "message": tips},
+                )
+            except Exception:
+                pass
+            if p._max_cache_mb > 0:
+                try:
+                    p._storage.enforce_disk_quota(p._max_cache_mb, p._covers_output or "")
+                except Exception as error:
+                    logger.debug(f"执行缓存容量配额清理失败：{error}")
+            p._monitor_sort = ""
+            p._run_style = None
+            p._current_updating_items.clear()
+            p._event.clear()
+            p._task = {"running": False}
+            p._update_lock.release()
+            p._publish_event("task_state")
+
+        if send_notification and p._notify:
+            self._send_rich_notification(tips, detail_entries, latest_saved_path)
+        return tips
+
+    def _send_rich_notification(
+        self, summary: str, detail_entries: List[Tuple[str, str]], latest_saved_path: Optional[Path]
+    ) -> None:
+        """结合 V3 `NotificationContent` 与 `native_image=True` 发送结构化富媒体通知。"""
+        p = self.plugin
+        lines = [f"{name}：{msg}" for name, msg in detail_entries[:10]]
+        body = summary
+        if lines:
+            body += "\n" + "\n".join(lines)
+            if len(detail_entries) > 10:
+                body += f"\n…等共 {len(detail_entries)} 个媒体库"
+
+        sections: List[Tuple[Optional[str], Optional[str]]] = []
+        if detail_entries:
+            sections.append(("媒体库明细", None))
+            for name, msg in detail_entries[:12]:
+                sections.append((name, msg))
+            if len(detail_entries) > 12:
+                sections.append(("其余", f"另有 {len(detail_entries) - 12} 个媒体库已处理"))
+
+        rich_content = build_rich_notification("动态封面工坊", summary, sections)
+        preview_img = p._storage.extract_first_frame_jpeg(latest_saved_path) if latest_saved_path else None
+        extra_kwargs: Dict[str, Any] = {}
+        if rich_content is not None:
+            extra_kwargs["rich_content"] = rich_content
+        try:
+            if preview_img and preview_img.is_file():
+                p.post_message(
+                    mtype=NotificationType.Plugin,
+                    title="动态封面工坊",
+                    text=body,
+                    image=preview_img,
+                    native_image=True,
+                    **extra_kwargs,
+                )
+            else:
+                p.post_message(
+                    mtype=NotificationType.Plugin,
+                    title="动态封面工坊",
+                    text=body,
+                    **extra_kwargs,
+                )
+        except Exception as error:
+            logger.warning(f"发送封面更新通知失败: {error}")
+
+    # ------------------------------------------------------------------
+    # 单库生成与极空间容错策略
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def cover_owner(service: Any, library_id: Any) -> str:
+        identity = [service.name, getattr(service.instance, "_host", ""), str(library_id)]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+
+    def _zspace_upload_state(self, service: Any):
+        p = self.plugin
+        key = "zspace_upload_" + hashlib.sha256(service.name.encode()).hexdigest()[:16]
+        config = getattr(service, "config", None)
+        if hasattr(config, "model_dump"):
+            config = config.model_dump(mode="json")
+        signature = hashlib.sha256(
+            json.dumps(
+                [config, getattr(service.instance, "_host", ""), getattr(service.instance, "user", None)],
+                sort_keys=True,
+                default=str,
+            ).encode()
+        ).hexdigest()
+        state = p.get_data(key) or {}
+        if not isinstance(state, dict) or state.get("signature") != signature or not isinstance(state.get("libraries"), list):
+            state = {"signature": signature, "libraries": []}
+            p.save_data(key, state)
+        return key, state
+
+    def _retry_cover(self, service: Any, library: Dict[str, Any]) -> Optional[Path]:
+        p = self.plugin
+        owner = self.cover_owner(service, library["Id"])
+        name = p._storage.sanitize_filename(library["Name"])
+        covers = p._storage.list_saved_covers(p._covers_output or "")
+        for cover in covers:
+            if cover["owner"] == owner:
+                return p._storage.resolve_saved_cover_path(cover["name"], p._covers_output or "")
+        try:
+            configs = p.mediaserver_helper.get_configs(include_disabled=True)
+        except Exception:
+            return None
+        if set(configs) != {service.name}:
+            return None
+        matches = [item for item in p._all_libraries if p._storage.sanitize_filename(item["library"]) == name]
+        if len(matches) == 1 and matches[0]["value"] == f"{service.name}-{library['Id']}":
+            for cover in covers:
+                if not cover["owner"] and cover["library"] == name:
+                    return p._storage.resolve_saved_cover_path(cover["name"], p._covers_output or "")
+        return None
+
+    def _confirm_zspace_404(self, service: Any, library_id: Any, key: str, state: Dict[str, Any]) -> None:
+        if str(library_id) in state["libraries"]:
+            return
+        try:
+            adapter = get_server_adapter(service)
+            url = f"{adapter.api_root()}Items/{library_id}/Images/Primary?maxWidth=8&api_key=[APIKEY]"
+            res = service.instance.get_data(url=url)
+            if res is not None and res.status_code == 200 and res.content:
+                if res.headers.get("Content-Type", "").lower().startswith("image/"):
+                    self.plugin.save_data(key, {**state, "libraries": [*state["libraries"], str(library_id)]})
+        except Exception:
+            pass
+
+    def update_library(self, service: Any, library: Dict[str, Any], mode: str = "update") -> Tuple[str, str, Optional[Path]]:
+        p = self.plugin
+        p._pending_history = []
+        adapter = get_server_adapter(service)
+        library_id = adapter.library_id(library)
+        is_zspace = service.type == "zspace"
+        saved: Optional[Path] = None
+        z_key = ""
+        z_state: Dict[str, Any] = {}
+        missing: List[str] = []
+
+        if is_zspace:
+            z_key, z_state = self._zspace_upload_state(service)
+            missing = z_state["libraries"]
+            if mode == "retry":
+                saved = self._retry_cover(service, library)
+            elif mode != "local" and (str(library_id) in missing or len(missing) >= 2):
+                if mode == "scheduled" and p._zspace_scheduled_local:
+                    mode = "local"
+                else:
+                    return "skipped", "已跳过生成：极空间封面上传曾返回 404，可仅生成本地动图或重试上传", None
+
+        if saved:
+            image_data = base64.b64encode(saved.read_bytes()).decode("ascii")
+        else:
+            if mode == "local":
+                _, index = get_cover_style_parts(p._run_style or p._cover_style)
+                p._run_style = f"animated_{index}"
+                if not shutil.which("ffmpeg"):
+                    return "failed", "生成动图需要 ffmpeg", None
+            try:
+                self.prepare_user_fonts()
+            except Exception as error:
+                logger.warning(f"初始化字体失败，将尝试继续生成：{error}")
+            image_data = self._build_library_image(service, library)
+            if not image_data:
+                return "failed", p._failure_reason or "封面生成失败", None
+            if mode == "local" and not (image_data.startswith("R0lG") or image_data.startswith("UklG")):
+                return "failed", "未能生成动图，请检查动图编码日志", None
+            if mode == "local" or p._save_recent_covers:
+                owner = self.cover_owner(service, library_id) if is_zspace else ""
+                saved = p._storage.save_image_to_local(
+                    image_data,
+                    library["Name"],
+                    owner,
+                    covers_output=p._covers_output or "",
+                    history_limit=p._covers_history_limit_per_library,
+                )
+
+        if mode == "local":
+            if saved:
+                return "local", f"动图已保存到 {saved}", saved
+            return "failed", "动图已生成，但写入本地失败", None
+
+        ext = p._storage.cover_extension(image_data)
+        status, reason = set_library_image(service, library, image_data, ext)
+        if status not in (200, 204):
+            p._failure_reason = reason
+            if is_zspace and status == 404:
+                self._confirm_zspace_404(service, library_id, z_key, z_state)
+            detail = f"；成品已保存到 {saved}" if saved else ""
+            return "failed", (reason or "上传失败") + detail, saved
+
+        if is_zspace and missing and (mode == "retry" or str(library_id) in missing):
+            p.save_data(z_key, {**z_state, "libraries": []})
+        for item_id in reversed(p._pending_history):
+            update_cover_history(p, server=service.name, library_id=library_id, item_id=item_id)
+        p._pending_history = []
+        return "uploaded", "", saved
+
+    def find_library(self, library_key: str):
+        p = self.plugin
+        fallback = None
+        for server, service in (p._servers or {}).items():
+            adapter = get_server_adapter(service)
+            for library in get_server_libraries(service) or []:
+                library_id = adapter.library_id(library)
+                key = f"{server}-{library_id}"
+                if library_key and key == library_key:
+                    return service, library
+                if not fallback and p._in_batch(key, library.get("CollectionType")):
+                    fallback = (service, library)
+        return None if library_key else fallback
+
+    # ------------------------------------------------------------------
+    # 16 款本地风格预览（首屏优先 + 受控并发）
+    # ------------------------------------------------------------------
+
+    def _run_preview(self, library_key: str, task: Dict[str, Any]) -> None:
+        p = self.plugin
+        if not p._update_lock.acquire(blocking=False):
+            if p._task is task:
+                p._task = {"running": False}
+                p._publish_event("task_state")
+            return
+        folder = None
+        message = ""
+        try:
+            found = self.find_library(library_key)
+            if not found:
+                message = "预览没有生成：没有找到可用的媒体库"
+                return
+            service, library = found
+            name = library["Name"]
+            p._preview_mode = True
+            try:
+                self.prepare_user_fonts()
+            except Exception as error:
+                logger.warning(f"预览：准备字体失败: {error}")
+
+            # 1. 先单次拉取/准备素材，避免并发阶段重复下载
+            p._preview_stocked = False
+            p._run_style = "animated_1"
+            task["current"] = f"准备预览素材：{name}"
+            p._publish_event("task_state")
+
+            batch = secrets.token_urlsafe(12).replace("-", "").replace("_", "")[:16]
+            folder = p._storage.preview_root() / batch
+            folder.mkdir(parents=True, exist_ok=True)
+            done: List[int] = []
+
+            # 优先生成当前选中风格与首屏前 4 款，再并发补齐其余风格
+            _, current_idx = p._get_cover_style_parts()
+            ordered_indices = list(dict.fromkeys([current_idx, 1, 2, 3, 4, *range(1, STYLE_COUNT + 1)]))
+
+            # 第一款先串行执行以完成素材落盘与字体预热
+            first_index = ordered_indices[0]
+            if not p._event.is_set():
+                task["current"] = f"预览 {name}：{style_info(first_index).name}"
+                p._publish_event("task_state")
+                p._run_style = f"animated_{first_index}"
+                first_img = self._build_library_image(service, library)
+                if first_img and p._storage.store_preview(folder, first_index, first_img):
+                    done.append(first_index)
+                task["done"] = 1
+                p._publish_event("task_state")
+
+            # 其余风格素材已就绪，使用 2 线程受控并发加速生成
+            remaining = ordered_indices[1:]
+            if p._preview_stocked and remaining and not p._event.is_set():
+                adapter = get_server_adapter(service)
+                lib_id = adapter.library_id(library)
+                lib_key = f"{service.name}-{lib_id}"
+                override = p._get_library_override(lib_key)
+                zh_title, en_title, config_bg_color = self.get_title_from_config(name)
+                effective_bg_color = override["bg_color"] or config_bg_color
+                title = (zh_title, en_title)
+                done_lock = threading.Lock()
+
+                def render_one(style_idx: int) -> Tuple[int, bool]:
+                    if p._event.is_set():
+                        return style_idx, False
+                    try:
+                        img_data = self.generate_cover(
+                            service.name,
+                            name,
+                            title,
+                            effective_bg_color,
+                            bool(override["bg_color"]),
+                            style_override=f"animated_{style_idx}",
+                        )
+                        if img_data and p._storage.store_preview(folder, style_idx, img_data):
+                            return style_idx, True
+                    except Exception as err:
+                        logger.error(f"预览：{style_info(style_idx).name} 生成失败: {err}", exc_info=True)
+                    return style_idx, False
+
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="mcg-preview") as pool:
+                    futures = {pool.submit(render_one, idx): idx for idx in remaining}
+                    for fut in as_completed(futures):
+                        idx, ok = fut.result()
+                        with done_lock:
+                            if ok:
+                                done.append(idx)
+                            task["done"] = min(STYLE_COUNT, task["done"] + 1)
+                            task["current"] = f"预览 {name}：{style_info(idx).name}"
+                        p._publish_event("task_state")
+
+            done.sort()
+            if not done:
+                shutil.rmtree(folder, ignore_errors=True)
+                message = "预览已停止" if p._event.is_set() else f"预览没有生成：{p._failure_reason or '媒体库里没有可用的图片'}"
+                return
+
+            previous = p._local_preview_meta()
+            p.save_data("local_preview", {
+                "batch": batch,
+                "library": name,
+                "key": library_key,
+                "time": datetime.datetime.now().strftime("%m-%d %H:%M"),
+                "styles": done,
+                "digest": p._storage.styles_digest(),
+            })
+            if previous:
+                prev_batch = previous.get("batch") or previous.get("token")
+                if prev_batch and prev_batch != batch:
+                    shutil.rmtree(p._storage.preview_root() / prev_batch, ignore_errors=True)
+            message = f"预览已生成：用「{name}」生成了 {len(done)} 款，媒体库封面没有改动"
+        except Exception as error:
+            logger.error(f"生成预览失败: {error}", exc_info=True)
+            message = f"预览生成失败: {error}"
+            if folder:
+                shutil.rmtree(folder, ignore_errors=True)
+        finally:
+            p._preview_mode = False
+            p._preview_stocked = False
+            p._run_style = None
+            p._current_updating_items.clear()
+            p._event.clear()
+            p._task = {"running": False}
+            if message:
+                try:
+                    p.save_data("last_run", {"time": datetime.datetime.now().strftime("%m-%d %H:%M"), "message": message})
+                except Exception:
+                    pass
+            p._update_lock.release()
+            p._publish_event("task_state")
+
+    # ------------------------------------------------------------------
+    # 单帧实时 WYSIWYG 排版预览（毫秒级）
+    # ------------------------------------------------------------------
+
+    def render_live_preview(self, req: LivePreviewRequest) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """复用已缓存素材在毫秒级渲染单帧静态预览图，供配置页实时所见即所得调参。"""
+        started = time.monotonic()
+        p = self.plugin
+        index = max(1, min(STYLE_COUNT, int(req.style_index or 1)))
+        info = style_info(index)
+
+        # 确定目标媒体库与可用素材目录
+        lib_name = ""
+        if req.library:
+            matched = next((item for item in p._all_libraries if item["value"] == req.library), None)
+            lib_name = (matched.get("library") or matched["name"]) if matched else req.library
+        elif p._all_libraries:
+            lib_name = p._all_libraries[0].get("library") or p._all_libraries[0]["name"]
+
+        material_dir: Optional[Path] = None
+        source_kind = "cache"
+        candidates: List[Path] = []
+        if lib_name:
+            candidates.append(self._library_work_dir(lib_name))
+            candidates.append(p._storage.uploaded_custom_root() / p._storage.sanitize_filename(lib_name))
+        # 回退到任意已有素材缓存的媒体库目录
+        input_root = Path(p._covers_path)
+        if input_root.is_dir():
+            for child in sorted(input_root.iterdir()):
+                if child.is_dir():
+                    candidates.append(child)
+        # 最终回退到内置风格示例图目录，保证新安装无素材时也能实时预览排版
+        examples_dir = p._plugin_dir / "examples"
+
+        for directory in candidates:
+            if directory.is_dir() and any(
+                f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS for f in directory.iterdir()
+            ):
+                material_dir = directory
+                break
+        if material_dir is None and examples_dir.is_dir():
+            material_dir = examples_dir
+            source_kind = "examples"
+        if material_dir is None:
+            return False, "暂无可用于实时预览的素材，请先生成一次封面或上传自定义素材", None
+
+        cfg_zh, cfg_en, cfg_color = self.get_title_from_config(lib_name or "电影")
+        title = (
+            req.zh_title if req.zh_title is not None else (cfg_zh or lib_name or "电影"),
+            req.en_title if req.en_title is not None else (cfg_en or "MOVIES"),
+        )
+
+        zh_preset = req.zh_font_preset if req.zh_font_preset is not None else p._zh_font_preset
+        en_preset = req.en_font_preset if req.en_font_preset is not None else p._en_font_preset
+        zh_custom = req.zh_font_custom if req.zh_font_custom is not None else p._zh_font_custom
+        en_custom = req.en_font_custom if req.en_font_custom is not None else p._en_font_custom
+
+        fonts = p._fonts.title_fonts(
+            title,
+            info.type,
+            zh_preset=zh_preset,
+            en_preset=en_preset,
+            zh_custom=zh_custom,
+            en_custom=en_custom,
+            zh_font_path="",
+            en_font_path="",
+        )
+        if not fonts:
+            return False, "预览字体加载失败，请检查字体设置", None
+
+        letter_pct = lambda v: None if v is None else v / 100.0
+        zh_size = req.zh_font_size if req.zh_font_size is not None else optional_number(p._zh_font_size)
+        en_size = req.en_font_size if req.en_font_size is not None else optional_number(p._en_font_size)
+        spec = apply_overrides(
+            info.type,
+            main_size=None if (zh_size is not None and zh_size <= 0) else zh_size,
+            sub_size=None if (en_size is not None and en_size <= 0) else en_size,
+            scale=req.title_scale if req.title_scale is not None else to_number(p._title_scale, 1.0, float),
+            offset_y=req.zh_font_offset if req.zh_font_offset is not None else optional_number(p._zh_font_offset),
+            spacing=req.title_spacing if req.title_spacing is not None else optional_number(p._title_spacing),
+            sub_line_gap=req.en_line_spacing if req.en_line_spacing is not None else optional_number(p._en_line_spacing),
+            main_tracking=letter_pct(
+                req.zh_letter_spacing if req.zh_letter_spacing is not None else optional_number(p._zh_letter_spacing)
+            ),
+            sub_tracking=letter_pct(
+                req.en_letter_spacing if req.en_letter_spacing is not None else optional_number(p._en_letter_spacing)
+            ),
+        )
+        display_font = None
+        if info.display:
+            dp = p._fonts.resolve_font("展示", info.display, "", "style")
+            display_font = str(dp) if dp else None
+
+        img_b64 = render_single_frame(
+            index=index,
+            library_dir=material_dir,
+            title=title,
+            fonts=fonts,
+            spec=spec,
+            size=LIVE_PREVIEW_SIZE,
+            blur_size=req.blur_size if req.blur_size is not None else (50 if p._blur_size is None else p._blur_size),
+            color_ratio=req.color_ratio if req.color_ratio is not None else (0.8 if p._color_ratio is None else p._color_ratio),
+            bg_color_config={
+                "mode": req.bg_color_mode or p._bg_color_mode,
+                "custom_color": req.custom_bg_color if req.custom_bg_color is not None else p._custom_bg_color,
+                "config_color": cfg_color,
+            },
+            display_font=display_font,
+        )
+        if not img_b64:
+            return False, "实时单帧渲染失败", None
+        elapsed = int((time.monotonic() - started) * 1000)
+        return True, "", {
+            "data_url": f"data:image/jpeg;base64,{img_b64}",
+            "style_index": index,
+            "library": lib_name or "示例",
+            "elapsed_ms": elapsed,
+            "source": source_kind,
+        }
+
+    # ------------------------------------------------------------------
+    # 素材拉取与封面渲染核心
+    # ------------------------------------------------------------------
+
+    def _library_work_dir(self, library_name: str) -> Path:
+        return Path(self.plugin._covers_path) / self.plugin._storage.sanitize_filename(library_name)
+
+    def _check_custom_image(self, library_name: str, override_dir: str = "") -> Optional[List[str]]:
+        p = self.plugin
+        safe_name = p._storage.sanitize_filename(library_name)
+        candidate_dirs: List[Path] = []
+        if override_dir:
+            candidate_dirs.append(Path(override_dir).expanduser())
+        candidate_dirs.append(p._storage.uploaded_custom_root() / safe_name)
+        if p._covers_input:
+            candidate_dirs.append(Path(p._covers_input).expanduser() / safe_name)
+        for directory in candidate_dirs:
+            if not directory.is_dir():
+                continue
+            images = sorted(
+                str(directory / f)
+                for f in os.listdir(directory)
+                if f.lower().endswith((".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp"))
+            )
+            if images:
+                return images
+        return None
+
+    def _stage_custom_images(self, library_name: str, images: List[str]) -> None:
+        work_dir = self._library_work_dir(library_name)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        clear_numbered_images(work_dir)
+        required = self.plugin._get_required_items()
+        chosen = random.sample(images, min(required, len(images)))
+        for idx, source in enumerate(chosen, start=1):
+            shutil.copy(source, work_dir / f"{idx}.jpg")
+
+    def get_title_from_config(self, library_name: str) -> Tuple[str, str, Optional[str]]:
+        title_config, _ = parse_title_config(self.plugin._title_config or "")
+        target = str(library_name).strip()
+        match = title_config.get(str(library_name))
+        if match is None:
+            for name, values in title_config.items():
+                if name.strip().lower() == target.lower():
+                    match = values
+                    break
+        if match is None:
+            return library_name, "", None
+        return (
+            match[0] or library_name,
+            match[1] if len(match) > 1 else "",
+            match[2] if len(match) > 2 and match[2] else None,
+        )
+
+    def prepare_user_fonts(self) -> None:
+        p = self.plugin
+        p._zh_font_path = p._en_font_path = ""
+        if p._zh_font_custom or p._zh_font_preset != AUTO_FONT:
+            resolved = p._fonts.resolve_font("主标题", p._zh_font_preset, p._zh_font_custom, "zh")
+            p._zh_font_path = str(resolved) if resolved else ""
+        if p._en_font_custom or p._en_font_preset != AUTO_FONT:
+            resolved = p._fonts.resolve_font("副标题", p._en_font_preset, p._en_font_custom, "en")
+            p._en_font_path = str(resolved) if resolved else ""
+
+    def _build_library_image(self, service: Any, library: Dict[str, Any]):
+        p = self.plugin
+        library_name = library["Name"]
+        adapter = get_server_adapter(service)
+        library_id = adapter.library_id(library)
+        lib_key = f"{service.name}-{library_id}"
+        override = p._get_library_override(lib_key)
+        zh_title, en_title, config_bg_color = self.get_title_from_config(library_name)
+        effective_bg_color = override["bg_color"] or config_bg_color
+        title = (zh_title, en_title)
+
+        if p._preview_mode and p._preview_stocked:
+            return self.generate_cover(service.name, library_name, title, effective_bg_color, bool(override["bg_color"]))
+
+        custom_images = self._check_custom_image(library_name, override["custom_dir"])
+        if custom_images:
+            logger.info(f"媒体库 {service.name}：{library_name} 从自定义素材生成封面")
+            self._stage_custom_images(library_name, custom_images)
+            image_data = self.generate_cover(
+                service.name, library_name, title, effective_bg_color, bool(override["bg_color"])
+            )
+        else:
+            image_data = self._generate_from_server(
+                service,
+                library,
+                title,
+                sort_override=override["sort_by"],
+                bg_color=effective_bg_color,
+                force_bg_color=bool(override["bg_color"]),
+            )
+        p._preview_stocked = p._preview_mode and bool(image_data)
+        return image_data
+
+    def _generate_from_server(
+        self,
+        service: Any,
+        library: Dict[str, Any],
+        title: Tuple[str, str],
+        *,
+        sort_override: str = "",
+        bg_color: Optional[str] = None,
+        force_bg_color: bool = False,
+    ):
+        p = self.plugin
+        required_items = p._get_required_items()
+        effective_sort = sort_override or p._sort_by or "Random"
+        selector = CandidateSelector(
+            service=service,
+            library=library,
+            style_index=p._current_index(),
+            preview_mode=p._preview_mode,
+            use_primary=p._use_primary,
+            sort_by=effective_sort,
+            monitor_sort=p._monitor_sort,
+            stop_event=p._event,
+            assessment_cache=p._assessment_cache,
+        )
+        library_type = library.get("CollectionType")
+        library_id = get_server_adapter(service).library_id(library)
+
+        if library_type == LIVE_TV_TYPE:
+            return self._handle_live_tv(selector, service, library, title, required_items, bg_color, force_bg_color)
+        if library_type in ("boxsets", "playlists"):
+            return self._handle_collection_library(
+                selector, service, library, library_id, library_type, title, required_items, bg_color, force_bg_color
+            )
+
+        include_types = (
+            "MusicAlbum,Audio"
+            if library_type == "music"
+            else ("Movie,Episode" if effective_sort == "DateCreated" else "Movie,Series")
+        )
+        keep_order = effective_sort == "DateCreated" or bool(p._monitor_sort)
+        is_gaze = (not p._preview_mode) and (p._current_index() == 16)
+        pool_cap = 44 if (is_gaze and not keep_order) else SELECTION_POOL_MAX
+        pool_factor = 2 if keep_order else (5 if is_gaze else SELECTION_POOL_FACTOR)
+        pool_size = min(pool_cap, required_items * pool_factor)
+        scans_episodes = include_types == "Movie,Episode" or (
+            bool(p._monitor_sort) and include_types == "Movie,Series"
+        )
+
+        items: List[Dict[str, Any]] = []
+        offset = 0
+        stale = 0
+        for _ in range(20):
+            if p._event.is_set():
+                return False
+            batch = selector.get_items_batch(library_id, offset=offset, limit=50, include_types=include_types)
+            if not batch:
+                break
+            valid = selector.filter_valid_items(batch)
+            items.extend(valid)
+            if len(items) >= pool_size:
+                break
+            stale = 0 if valid else stale + 1
+            if scans_episodes and stale >= STALE_EPISODE_BATCHES:
+                break
+            offset += 50
+
+        if len(items) < pool_size and scans_episodes:
+            offset = 0
+            for _ in range(20):
+                if p._event.is_set():
+                    return False
+                batch = selector.get_items_batch(
+                    library_id, offset=offset, limit=50, include_types="Movie,Series", exact_types=True
+                )
+                if not batch:
+                    break
+                items.extend(selector.filter_valid_items(batch))
+                if len(items) >= pool_size:
+                    break
+                offset += 50
+
+        if not items:
+            p._failure_reason = "媒体库里没有可用的图片"
+            return False
+        if effective_sort == "Random" and not p._monitor_sort:
+            items.sort(key=lambda item: 0 if all(image_sets(item)) else 1)
+        chosen = selector.choose_items(items[:pool_size], required_items, keep_order)
+        return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg_color)
+
+    def _handle_live_tv(
+        self, selector: CandidateSelector, service: Any, library: Dict[str, Any], title, required: int, bg_color, force_bg
+    ):
+        p = self.plugin
+        adapter = get_server_adapter(service)
+        valid_items = []
+        common = "api_key=[APIKEY]&UserId=[USER]&EnableImages=true&Limit=100"
+        for url in (
+            f"{adapter.api_root()}LiveTv/Programs?{common}&IsAiring=true",
+            f"{adapter.api_root()}LiveTv/Channels?{common}",
+        ):
+            if p._event.is_set():
+                return False
+            try:
+                res = service.instance.get_data(url=url)
+                items = res.json().get("Items", []) if res else []
+            except Exception:
+                items = []
+            random.shuffle(items)
+            valid_items.extend(selector.filter_valid_items(items))
+            if len(valid_items) >= required:
+                break
+        if not valid_items:
+            p._failure_reason = "没有找到节目或频道图片，可以使用自定义图片目录"
+            return False
+        return self._finish_grid_image(selector, service, library, title, valid_items[:required], bg_color, force_bg)
+
+    def _handle_collection_library(
+        self, selector: CandidateSelector, service: Any, library: Dict[str, Any], library_id, lib_type, title, required: int, bg_color, force_bg
+    ):
+        p = self.plugin
+        include_types = "BoxSet,Movie" if lib_type == "boxsets" else "Playlist,Movie,Series,Episode,Audio"
+        groups = selector.get_items_batch(library_id, include_types=include_types)
+        pool_size = min(SELECTION_POOL_MAX, required * SELECTION_POOL_FACTOR)
+        valid_items = selector.filter_valid_items(groups)
+        if len(valid_items) < pool_size:
+            for grp in groups:
+                if len(valid_items) >= pool_size or p._event.is_set():
+                    break
+                children = selector.get_items_batch(grp["Id"], include_types=include_types)
+                valid_items.extend(selector.filter_valid_items(children))
+        if not valid_items:
+            p._failure_reason = "媒体库里没有可用的图片"
+            return False
+        chosen = selector.choose_items(valid_items[:pool_size], required, False)
+        return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg)
+
+    def _finish_grid_image(
+        self, selector: CandidateSelector, service: Any, library: Dict[str, Any], title, items, bg_color, force_bg
+    ):
+        p = self.plugin
+        work_dir = self._library_work_dir(library["Name"])
+        count, used_ids = selector.download_materials(items, work_dir)
+        if count < 1:
+            p._failure_reason = "素材图片下载失败，请检查媒体服务器的连接"
+            return False
+        image_data = self.generate_cover(service.name, library["Name"], title, bg_color, force_bg)
+        if not image_data:
+            return False
+        p._pending_history = [] if p._preview_mode else used_ids
+        return image_data
+
+    @memory_efficient_operation
+    def generate_cover(
+        self,
+        server: str,
+        library_name: str,
+        title: Tuple[str, str],
+        config_bg_color: Optional[str] = None,
+        force_bg_color: bool = False,
+        *,
+        style_override: Optional[str] = None,
+    ):
+        p = self.plugin
+        if not p.health_check():
+            return False
+        style = style_override or p._current_style()
+        animated = style in ANIMATED_STYLES
+        if animated and not shutil.which("ffmpeg"):
+            logger.warning("未找到 ffmpeg，改为生成静态封面")
+            animated = False
+        _variant, index = get_cover_style_parts(style)
+        info = style_info(index)
+
+        fonts = p._fonts.title_fonts(
+            title,
+            info.type,
+            zh_preset=p._zh_font_preset,
+            en_preset=p._en_font_preset,
+            zh_custom=p._zh_font_custom,
+            en_custom=p._en_font_custom,
+            zh_font_path=p._zh_font_path,
+            en_font_path=p._en_font_path,
+        )
+        if not fonts:
+            p._failure_reason = "字体下载失败，请检查网络或在设置里指定字体"
+            return False
+
+        letter_percent = lambda v: None if v is None else v / 100.0
+        spec = apply_overrides(
+            info.type,
+            main_size=optional_number(p._zh_font_size),
+            sub_size=optional_number(p._en_font_size),
+            scale=to_number(p._title_scale, 1.0, float),
+            offset_y=optional_number(p._zh_font_offset),
+            spacing=optional_number(p._title_spacing),
+            sub_line_gap=optional_number(p._en_line_spacing),
+            main_tracking=letter_percent(optional_number(p._zh_letter_spacing)),
+            sub_tracking=letter_percent(optional_number(p._en_letter_spacing)),
+        )
+
+        display_font = None
+        if info.display:
+            display_path = p._fonts.resolve_font("展示", info.display, "", "style")
+            display_font = str(display_path) if display_path else None
+
+        library_dir = self._library_work_dir(library_name)
+        if not library_dir.is_dir() or not any(
+            entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS for entry in library_dir.iterdir()
+        ):
+            p._failure_reason = p._failure_reason or "没有可用的素材图片"
+            return False
+
+        if animated and p._preview_mode:
+            width, height = PREVIEW_SIZE
+        elif animated:
+            width, height = (int(v) for v in p._animation_resolution.split("x"))
+        else:
+            width, height = int(p._resolution_config.width), int(p._resolution_config.height)
+
+        bg_mode = "config" if force_bg_color else p._bg_color_mode
+        item_count = max(info.slots, int(p._animation_image_count)) if animated else info.slots
+        anim_format = "webp" if p._preview_mode else p._animation_format
+
+        return create_cover(
+            index,
+            animated,
+            library_dir,
+            title,
+            fonts,
+            spec,
+            (width, height),
+            image_count=item_count,
+            blur_size=50 if p._blur_size is None else p._blur_size,
+            color_ratio=0.8 if p._color_ratio is None else p._color_ratio,
+            bg_color_config={
+                "mode": bg_mode,
+                "custom_color": p._custom_bg_color,
+                "config_color": config_bg_color,
+            },
+            animation_duration=12 if p._preview_mode else p._animation_duration,
+            animation_fps=12 if p._preview_mode else p._animation_fps,
+            animation_reduce_colors="medium" if p._preview_mode else p._animation_reduce_colors,
+            animation_format=anim_format,
+            stop_event=p._event,
+            display_font=display_font,
+        )

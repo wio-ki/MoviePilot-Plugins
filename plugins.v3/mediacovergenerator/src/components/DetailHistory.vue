@@ -37,7 +37,7 @@ defineProps({
             @click="openLightbox(item)"
           >
             <img :src="host.normalizePluginUrl(item.src)" :alt="item.title" loading="lazy" decoding="async">
-            <span v-if="item.is_animated" class="mcg-cover-badge">GIF</span>
+            <span v-if="item.is_animated" class="mcg-cover-badge">{{ item.mime_type === 'image/webp' ? 'WEBP' : 'GIF' }}</span>
           </button>
           <div class="mcg-cover-meta">
             <div class="mcg-cover-text">
