@@ -149,7 +149,7 @@ class MediaCoverGenerator(_PluginBase):
 
     plugin_name = "动态封面工坊"
     plugin_desc = "自带智能助手「咔嗒」可 AI 一键全权操作；16 款 GIF/WebP 动态封面风格，支持 Emby/Jellyfin/极影视"
-    plugin_icon = "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/kada-director.png"
+    plugin_icon = "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/kada-director-v2.8.1.png"
     plugin_version = PLUGIN_VERSION
     plugin_author = "Kioo"
     author_url = "https://github.com/wio-ki"

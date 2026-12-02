@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 
 from app.plugins.mediacovergenerator.style.catalog import STYLE_COUNT, style_info
 
-PLUGIN_VERSION = "2.8.0"
+PLUGIN_VERSION = "2.8.1"
 ACCENT = "#2FA97C"
 
 STATIC_STYLES = frozenset(f"static_{index}" for index in range(1, STYLE_COUNT + 1))

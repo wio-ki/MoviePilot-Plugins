@@ -1,4 +1,4 @@
-<p align="center"><img src="icons/kada-director.png" width="112" alt="动态封面工坊"></p>
+<p align="center"><img src="icons/kada-director-v2.8.1.png" width="112" alt="动态封面工坊"></p>
 
 <h1 align="center">动态封面工坊</h1>
 
