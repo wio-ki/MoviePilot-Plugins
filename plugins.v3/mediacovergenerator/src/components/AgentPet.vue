@@ -76,22 +76,6 @@ onMounted(() => {
     }
   }
 
-  // App 端 AgentPet 悬浮层暂不提供插件内页跳转，仅在 Web 端暴露跳转入口避免无效点击
-  const openWorkshop = (!nativeStage && sdk?.navigation?.push)
-    ? async () => {
-      const target = { path: `/plugin-app/${encodedId}/main` }
-      const currentHash = window.location.hash.slice(1).split('?')[0]
-      if (currentHash === target.path) return true
-      try {
-        const res = await sdk.navigation.push(target)
-        if (res?.success === true) return true
-      } catch {
-        // 忽略并交由调用方提示
-      }
-      return false
-    }
-    : null
-
   async function quickAction(action, context = {}) {
     if (action === 'retry_failed') {
       const failedNames = Array.isArray(context.failedLibraries) && context.failedLibraries.length
@@ -148,7 +132,6 @@ onMounted(() => {
     askStylist: () => props.agent.open({
       draft: '帮我查看动态封面工坊当前全部媒体库的风格与设置，并告诉我可以直接让你帮忙做哪些操作',
     }),
-    openWorkshop,
     quickAction,
     async loadState() {
       if (!props.api?.get) return null

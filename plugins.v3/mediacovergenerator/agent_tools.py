@@ -110,6 +110,27 @@ class CoverSetStyleInput(BaseModel):
             "rotate（所有风格顺延轮换一档）"
         ),
     )
+    theme_pack: Optional[str] = Field(
+        default=None,
+        description=(
+            "一键套用整库主题套装（优先级最高）：可选 导演全能混搭(director_mix)、暗夜影院(cinema_dark)、"
+            "美术馆海报墙(gallery_poster)、赛博光影(cyber_motion)、二次元番剧(anime_vivid)、极简画廊(minimal_mono)"
+        ),
+    )
+    generate: bool = Field(
+        default=False,
+        description="配合 theme_pack 使用，设为 True 时套用主题后立即后台生成封面",
+    )
+    pin_titles: Optional[List[str]] = Field(
+        default=None,
+        description="单库选片锁图：要钉选为封面代表作的片名列表（需同时提供 library_name）",
+    )
+    exclude_titles: Optional[List[str]] = Field(
+        default=None,
+        description="单库排除剧照：禁止选入封面的片名列表（需同时提供 library_name）",
+    )
+    clear_pins: bool = Field(default=False, description="清空目标媒体库的全部钉选代表作")
+    clear_excludes: bool = Field(default=False, description="清空目标媒体库的全部排除名单")
 
 
 class CoverGenerateInput(BaseModel):
@@ -159,7 +180,6 @@ class CoverUpdateConfigInput(BaseModel):
     notify: Optional[bool] = Field(default=None, description="封面更新完成后是否发送通知")
     cron: Optional[str] = Field(default=None, description="5 段定时更新 Cron 表达式（如 '0 3 * * *'），传空字符串清除定时")
     rotate_style: Optional[bool] = Field(default=None, description="定时更新前是否自动轮换一次封面风格")
-    show_sidebar_nav: Optional[bool] = Field(default=None, description="是否在主界面左侧导航栏显示独立入口")
     delay: Optional[int] = Field(default=None, ge=0, le=3600, description="入库监控聚合延迟秒数")
     selected_servers: Optional[List[str]] = Field(default=None, description="要处理的媒体服务器名称列表")
     include_libraries: Optional[List[str]] = Field(
@@ -319,6 +339,12 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
             bg_color: Optional[str] = None,
             custom_dir: Optional[str] = None,
             batch_action: Optional[str] = None,
+            theme_pack: Optional[str] = None,
+            generate: bool = False,
+            pin_titles: Optional[List[str]] = None,
+            exclude_titles: Optional[List[str]] = None,
+            clear_pins: bool = False,
+            clear_excludes: bool = False,
             **kwargs: Any,
         ) -> str:
             plugin = _get_plugin()
@@ -341,6 +367,12 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
                 bg_color=bg_color,
                 custom_dir=custom_dir,
                 batch_action=batch_action,
+                theme_pack=theme_pack,
+                generate=bool(generate),
+                pin_titles=pin_titles,
+                exclude_titles=exclude_titles,
+                clear_pins=bool(clear_pins),
+                clear_excludes=bool(clear_excludes),
             )
 
     class MCGGenerateTool(MoviePilotTool):
@@ -427,7 +459,7 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
         name: str = _scoped_name("mcg_update_config", plugin_id)
         description: str = (
             "Update any settings of MediaCoverGenerator (动态封面工坊) across all 6 config tabs: basic "
-            "(enabled, transfer_monitor, notify, cron, rotate_style, show_sidebar_nav, delay, selected_servers, "
+            "(enabled, transfer_monitor, notify, cron, rotate_style, delay, selected_servers, "
             "include_libraries, sort_by, zspace_scheduled_local), style appearance (resolution, use_primary, "
             "blur_size, color_ratio, bg_color_mode, custom_bg_color), titles (title_config, set_library_title, "
             "fill_title_template), typography (typography_preset, zh/en font presets/custom, title_scale, sizes, "

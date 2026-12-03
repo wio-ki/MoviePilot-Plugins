@@ -34,7 +34,6 @@ EXPORTABLE_CONFIG_KEYS = (
     "notify",
     "cron",
     "rotate_style",
-    "show_sidebar_nav",
     "delay",
     "sort_by",
     "title_config",
@@ -131,19 +130,54 @@ def get_cover_style_parts(style: Optional[str], fallback: str = "animated_1") ->
     return variant, max(1, min(STYLE_COUNT, index))
 
 
+def _sanitize_media_items(raw: Any, limit: int) -> List[Dict[str, str]]:
+    """规范化单库钉选或排除的媒体条目列表（按 ID 去重并裁剪长度）。"""
+    if not isinstance(raw, list):
+        return []
+    result: List[Dict[str, str]] = []
+    seen = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            item_id = entry.strip()[:128]
+            item_name = item_id
+            year, mtype = "", ""
+        elif isinstance(entry, dict):
+            item_id = str(entry.get("id") or "").strip()[:128]
+            item_name = str(entry.get("name") or item_id).strip()[:256]
+            year = str(entry.get("year") or "").strip()[:16]
+            mtype = str(entry.get("type") or "").strip()[:32]
+        else:
+            continue
+        if not item_id or item_id in seen:
+            continue
+        seen.add(item_id)
+        result.append({"id": item_id, "name": item_name, "year": year, "type": mtype})
+        if len(result) >= limit:
+            break
+    return result
+
+
 def sanitize_library_override(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """规范化单个媒体库的独立覆写配置。"""
+    """规范化单个媒体库的独立覆写配置（含选片锁图与排除列表）。"""
     sort_by = str(payload.get("sort_by") or "").strip()
     if sort_by not in VALID_SORT_OVERRIDES:
         sort_by = ""
     bg_color = str(payload.get("bg_color") or "").strip()[:64]
     if bg_color and not re.fullmatch(r"#[0-9a-fA-F]{6}", bg_color):
         bg_color = ""
+    pinned = _sanitize_media_items(payload.get("pinned_items"), 12)
+    pinned_ids = {item["id"] for item in pinned}
+    excluded = [
+        item for item in _sanitize_media_items(payload.get("excluded_items"), 50)
+        if item["id"] not in pinned_ids
+    ]
     return {
         "sort_by": sort_by,
         "bg_color": bg_color,
         "locked": bool(payload.get("locked", False)),
         "custom_dir": str(payload.get("custom_dir") or "").strip()[:512],
+        "pinned_items": pinned,
+        "excluded_items": excluded,
     }
 
 
@@ -162,7 +196,6 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._notify = bool(cfg.get("notify", False))
         plugin._cron = cfg.get("cron") or ""
         plugin._rotate_style = bool(cfg.get("rotate_style", False))
-        plugin._show_sidebar_nav = bool(cfg.get("show_sidebar_nav", False))
         plugin._delay = clamp_value(to_number(cfg.get("delay"), 60, int), 0, 3600, 60, "delay", int)
         plugin._selected_servers = list(cfg.get("selected_servers") or [])
         plugin._include_libraries = list(cfg.get("include_libraries") or [])
@@ -284,7 +317,6 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
         "notify": bool(plugin._notify),
         "cron": plugin._cron or "",
         "rotate_style": bool(plugin._rotate_style),
-        "show_sidebar_nav": bool(plugin._show_sidebar_nav),
         "delay": int(plugin._delay or 60),
         "selected_servers": list(plugin._selected_servers or []),
         "include_libraries": list(plugin._include_libraries or []),
@@ -345,7 +377,7 @@ def export_preset_bundle(plugin: Any) -> Dict[str, Any]:
         "config": safe_cfg,
         "library_styles": dict(plugin._library_styles or {}),
         "library_overrides": {
-            k: {ok: ov for ok, ov in v.items() if ok != "custom_dir"}
+            k: {ok: ov for ok, ov in v.items() if ok not in ("custom_dir", "pinned_items", "excluded_items")}
             for k, v in (plugin._library_overrides or {}).items()
             if isinstance(v, dict)
         },

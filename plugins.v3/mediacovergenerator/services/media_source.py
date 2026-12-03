@@ -210,53 +210,154 @@ def parse_title_config(yaml_str: str) -> Tuple[Dict[str, List[str]], str]:
         return {}, str(error).split("\n")[0]
 
 
+# 常见中英文媒体库「开箱即用」副标题与专属点缀色字典
+BUILTIN_LIBRARY_PROFILES: Dict[str, Tuple[str, str]] = {
+    "电影": ("MOVIES", "#D4A359"),
+    "华语电影": ("CHINESE CINEMA", "#C4635C"),
+    "国产电影": ("CHINESE CINEMA", "#C4635C"),
+    "华语片": ("CHINESE CINEMA", "#C4635C"),
+    "外语电影": ("WORLD CINEMA", "#5C8EC4"),
+    "欧美电影": ("WESTERN CINEMA", "#5C8EC4"),
+    "日韩电影": ("ASIAN CINEMA", "#B5845C"),
+    "亚洲电影": ("ASIAN CINEMA", "#B5845C"),
+    "经典电影": ("CLASSIC CINEMA", "#C59B6D"),
+    "高分电影": ("TOP RATED", "#D4A359"),
+    "院线电影": ("NOW PLAYING", "#D97757"),
+    "动画电影": ("ANIMATED FILMS", "#E57A9E"),
+    "4k电影": ("4K ULTRA HD", "#E0A951"),
+    "4k原盘": ("4K REMUX", "#E0A951"),
+    "原盘电影": ("BLU-RAY REMUX", "#D4A359"),
+    "蓝光原盘": ("BLU-RAY REMUX", "#D4A359"),
+    "电视剧": ("TV SHOWS", "#58DDA3"),
+    "剧集": ("TV SERIES", "#58DDA3"),
+    "国产剧": ("CHINESE DRAMAS", "#D97757"),
+    "华语剧": ("CHINESE DRAMAS", "#D97757"),
+    "陆剧": ("CHINESE DRAMAS", "#D97757"),
+    "港台剧": ("HK & TW DRAMAS", "#C98A5B"),
+    "港剧": ("HK DRAMAS", "#C98A5B"),
+    "台剧": ("TW DRAMAS", "#C98A5B"),
+    "美剧": ("US TV SERIES", "#5B8DEF"),
+    "欧美剧": ("WESTERN SERIES", "#5B8DEF"),
+    "英剧": ("BRITISH SERIES", "#6C8EAD"),
+    "日剧": ("J-DRAMA", "#E08E79"),
+    "韩剧": ("K-DRAMA", "#D9789F"),
+    "日韩剧": ("J & K DRAMAS", "#D9789F"),
+    "泰剧": ("THAI DRAMAS", "#4DB6AC"),
+    "短剧": ("SHORT DRAMAS", "#F59E0B"),
+    "微短剧": ("SHORT DRAMAS", "#F59E0B"),
+    "动漫": ("ANIME", "#E57A9E"),
+    "动画": ("ANIMATION", "#E57A9E"),
+    "番剧": ("ANIME SERIES", "#E57A9E"),
+    "新番": ("SEASONAL ANIME", "#EC6B9A"),
+    "日漫": ("JAPANESE ANIME", "#E57A9E"),
+    "国漫": ("DONGHUA", "#E08B55"),
+    "里番": ("ANIME VAULT", "#9B6B9E"),
+    "纪录片": ("DOCUMENTARIES", "#6FA8DC"),
+    "记录片": ("DOCUMENTARIES", "#6FA8DC"),
+    "探索纪录": ("DISCOVERY", "#6FA8DC"),
+    "综艺": ("VARIETY SHOWS", "#F28C52"),
+    "真人秀": ("REALITY TV", "#F28C52"),
+    "儿童": ("KIDS & FAMILY", "#66B3BA"),
+    "少儿": ("KIDS & FAMILY", "#66B3BA"),
+    "亲子": ("FAMILY", "#66B3BA"),
+    "演唱会": ("CONCERTS & LIVE", "#9B7EDE"),
+    "音乐": ("MUSIC", "#8E7CC3"),
+    "mv": ("MUSIC VIDEOS", "#8E7CC3"),
+    "体育": ("SPORTS", "#38BDF8"),
+    "有声书": ("AUDIOBOOKS", "#A68A64"),
+    "学习": ("LEARNING", "#5FA8D3"),
+    "课程": ("COURSES", "#5FA8D3"),
+    "合集": ("COLLECTIONS", "#B5845C"),
+    "系列": ("COLLECTIONS", "#B5845C"),
+    "播放列表": ("PLAYLISTS", "#58DDA3"),
+    "电视直播": ("LIVE TV", "#EF6C57"),
+    "家庭视频": ("HOME VIDEOS", "#81B29A"),
+}
+
+BUILTIN_LIBRARY_KEYWORD_RULES: List[Tuple[Tuple[str, ...], str, str]] = [
+    (("4k", "remux", "uhd", "蓝光", "原盘", "杜比", "hdr"), "4K ULTRA HD", "#E0A951"),
+    (("短剧", "微短剧", "爽剧"), "SHORT DRAMAS", "#F59E0B"),
+    (("动画电影", "剧场版"), "ANIMATED FILMS", "#E57A9E"),
+    (("国漫", "国产动画", "国产动漫"), "DONGHUA", "#E08B55"),
+    (("动漫", "动画", "番剧", "新番", "日漫", "二次元", "anime", "cartoon"), "ANIME", "#E57A9E"),
+    (("纪录", "记录", "自然", "bbc", "探索", "doc"), "DOCUMENTARIES", "#6FA8DC"),
+    (("综艺", "真人秀", "脱口秀", "晚会", "variety"), "VARIETY SHOWS", "#F28C52"),
+    (("儿童", "少儿", "亲子", "幼教", "早教", "kids"), "KIDS & FAMILY", "#66B3BA"),
+    (("演唱", "现场", "concert", "live"), "CONCERTS & LIVE", "#9B7EDE"),
+    (("音乐", "无损", "flac", "mv", "music"), "MUSIC", "#8E7CC3"),
+    (("体育", "赛事", "足球", "篮球", "f1", "sport"), "SPORTS", "#38BDF8"),
+    (("华语电影", "国产电影", "港片", "中影"), "CHINESE CINEMA", "#C4635C"),
+    (("外语电影", "欧美电影", "好莱坞"), "WORLD CINEMA", "#5C8EC4"),
+    (("国产剧", "华语剧", "陆剧", "古装"), "CHINESE DRAMAS", "#D97757"),
+    (("美剧", "欧美剧", "英剧"), "WESTERN SERIES", "#5B8DEF"),
+    (("日韩剧", "韩剧", "日剧"), "J & K DRAMAS", "#D9789F"),
+    (("泰剧", "东南亚剧"), "ASIAN DRAMAS", "#4DB6AC"),
+    (("悬疑", "惊悚", "恐怖", "犯罪"), "THRILLER & MYSTERY", "#C45B5B"),
+    (("科幻", "太空", "sci-fi"), "SCI-FI", "#60A5FA"),
+    (("电影", "影院", "大片", "movie", "film", "cinema"), "MOVIES", "#D4A359"),
+    (("剧集", "电视", "连续剧", "series", "drama", "tv"), "TV SHOWS", "#58DDA3"),
+    (("合集", "系列", "专题", "collection", "boxset"), "COLLECTIONS", "#B5845C"),
+    (("直播", "iptv", "livetv"), "LIVE TV", "#EF6C57"),
+]
+
+_COLLECTION_TYPE_FALLBACKS: Dict[str, Tuple[str, str]] = {
+    "movies": ("MOVIES", "#D4A359"),
+    "tvshows": ("TV SHOWS", "#58DDA3"),
+    "music": ("MUSIC", "#8E7CC3"),
+    "boxsets": ("COLLECTIONS", "#B5845C"),
+    "playlists": ("PLAYLISTS", "#58DDA3"),
+    "homevideos": ("HOME VIDEOS", "#81B29A"),
+    "livetv": ("LIVE TV", "#EF6C57"),
+}
+
+
+def resolve_builtin_library_profile(library_name: str, collection_type: str = "") -> Tuple[str, str, str]:
+    """根据媒体库名称与类型匹配内置「开箱即用」主标、英文副标与专属点缀色。"""
+    raw = str(library_name or "").strip()
+    lowered = raw.lower()
+    compact = re.sub(r"[\s\-_/·•]+", "", lowered)
+    if compact in BUILTIN_LIBRARY_PROFILES:
+        sub, color = BUILTIN_LIBRARY_PROFILES[compact]
+        return raw, sub, color
+    if lowered in BUILTIN_LIBRARY_PROFILES:
+        sub, color = BUILTIN_LIBRARY_PROFILES[lowered]
+        return raw, sub, color
+    for keywords, sub, color in BUILTIN_LIBRARY_KEYWORD_RULES:
+        if any(kw in lowered or kw in compact for kw in keywords):
+            return raw, sub, color
+    ctype = str(collection_type or "").strip().lower()
+    if ctype in _COLLECTION_TYPE_FALLBACKS:
+        sub, color = _COLLECTION_TYPE_FALLBACKS[ctype]
+        return raw, sub, color
+    if raw and raw.isascii():
+        return raw, raw.upper(), "#58DDA3"
+    return raw, "MEDIA LIBRARY", "#58DDA3"
+
+
 def title_config_from_libraries(
     libraries: List[Dict[str, str]],
     existing: str = "",
 ) -> str:
-    """在已有标题配置后补齐尚未配置的媒体库模板。"""
+    """在已有标题配置后补齐尚未配置的媒体库模板（自动带入内置英文副标与配色）。"""
     existing_text = (existing or "").rstrip()
     configured_map, _ = parse_title_config(existing_text)
     configured = set(configured_map)
     blocks = [existing_text] if existing_text else []
     seen = set()
-    labels = {
-        "电影": "MOVIES",
-        "电视剧": "TV SHOWS",
-        "国产剧": "CHINESE DRAMAS",
-        "国漫": "CHINESE ANIMATION",
-        "韩剧": "KOREAN DRAMAS",
-        "美剧": "US TV SHOWS",
-        "日番": "ANIME",
-        "日剧": "JAPANESE DRAMAS",
-        "泰剧": "THAI DRAMAS",
-        "综艺": "VARIETY SHOWS",
-        "合集": "COLLECTIONS",
-        "纪录片": "DOCUMENTARIES",
-        "动画": "ANIMATION",
-        "音乐": "MUSIC",
-    }
-    categories = {
-        "movies": "MOVIES",
-        "tvshows": "TV SHOWS",
-        "music": "MUSIC",
-        "boxsets": "COLLECTIONS",
-        "homevideos": "HOME VIDEOS",
-    }
     for library in libraries:
         name = library.get("library") or library.get("name") or ""
         if not name or name in configured or name in seen:
             continue
         seen.add(name)
         quoted_name = json.dumps(name, ensure_ascii=False)
-        subtitle = labels.get(name.strip()) or (
-            name.strip().upper()
-            if name.isascii()
-            else categories.get(str(library.get("type") or "").lower(), "MEDIA LIBRARY")
+        _, subtitle, color = resolve_builtin_library_profile(name, str(library.get("type") or ""))
+        blocks.append(
+            f"{quoted_name}:\n"
+            f"  - {quoted_name}\n"
+            f"  - {json.dumps(subtitle, ensure_ascii=False)}\n"
+            f"  - {json.dumps(color, ensure_ascii=False)}"
         )
-        blocks.append(f"{quoted_name}:\n  - {quoted_name}\n  - {json.dumps(subtitle, ensure_ascii=False)}")
     return "\n".join(blocks) + "\n" if blocks else ""
-
 
 def get_server_libraries(service: Any) -> List[Dict[str, Any]]:
     """查询指定媒体服务器的全部虚拟媒体库（含极影视与直播台视图兜底）。"""
@@ -835,3 +936,129 @@ class CandidateSelector:
                         src.replace(dst)
         used_ids = [item_id for _slot, item_id in succeeded if item_id]
         return len(succeeded), used_ids
+
+
+# ------------------------------------------------------------------
+# 选片锁图 / 排除剧照：媒体库条目检索、按 ID 精确拉取与缩略图代理
+# ------------------------------------------------------------------
+
+
+def search_library_items(
+    service: Any,
+    library: Dict[str, Any],
+    *,
+    query: str = "",
+    limit: int = 24,
+) -> List[Dict[str, Any]]:
+    """检索指定媒体库内的影视条目，供前端「选片锁图 / 排除」选择器与智能助手调用。"""
+    if not service or not library:
+        return []
+    adapter = get_server_adapter(service)
+    lib_id = adapter.library_id(library)
+    if not lib_id:
+        return []
+    lib_type = str(library.get("CollectionType") or "").lower()
+    if lib_type == LIVE_TV_TYPE:
+        return []
+    if lib_type == "music":
+        include_types = "MusicAlbum,Audio"
+    elif lib_type in ("boxsets", "playlists"):
+        include_types = "Movie,Series,BoxSet"
+    else:
+        include_types = "Movie,Series"
+
+    safe_limit = max(1, min(48, int(limit or 24)))
+    params = [
+        f"ParentId={lib_id}",
+        "Recursive=true",
+        f"IncludeItemTypes={include_types}",
+        f"Limit={safe_limit}",
+        "Fields=ProductionYear,BackdropImageTags,ImageTags",
+        "EnableImages=true",
+        "api_key=[APIKEY]",
+    ]
+    clean_query = str(query or "").strip()
+    if clean_query:
+        from urllib.parse import quote as _url_quote
+        params.append(f"SearchTerm={_url_quote(clean_query)}")
+        params.append("SortBy=SortName")
+        params.append("SortOrder=Ascending")
+    else:
+        params.append("SortBy=DateCreated")
+        params.append("SortOrder=Descending")
+
+    url = f"{adapter.api_root()}Items/?{'&'.join(params)}"
+    try:
+        res = service.instance.get_data(url=url)
+        raw_items = res.json().get("Items", []) if res else []
+    except Exception as error:
+        logger.warning(f"检索媒体库条目失败 ({library.get('Name')}): {error}")
+        return []
+
+    results: List[Dict[str, Any]] = []
+    seen_ids = set()
+    for item in raw_items:
+        item_id = str(item.get("Id") or "").strip()
+        if not item_id or item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+        has_backdrop = bool(item.get("BackdropImageTags") or item.get("ParentBackdropImageTags"))
+        has_poster = bool((item.get("ImageTags") or {}).get("Primary"))
+        if not has_backdrop and not has_poster:
+            continue
+        year_val = item.get("ProductionYear")
+        results.append({
+            "id": item_id,
+            "name": str(item.get("Name") or item_id).strip(),
+            "year": str(year_val) if year_val else "",
+            "type": str(item.get("Type") or ""),
+            "has_backdrop": has_backdrop,
+            "has_poster": has_poster,
+        })
+    return results
+
+
+def fetch_items_by_ids(service: Any, item_ids: List[str]) -> List[Dict[str, Any]]:
+    """按钉选顺序从媒体服务器精确拉取指定条目的完整图片元数据。"""
+    cleaned = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+    if not service or not cleaned:
+        return []
+    adapter = get_server_adapter(service)
+    ids_param = ",".join(dict.fromkeys(cleaned))
+    url = (
+        f"{adapter.api_root()}Items/"
+        f"?Ids={ids_param}"
+        f"&Fields=Overview,Genres,ProductionYear,SeriesId,BackdropImageTags,ImageTags,ParentBackdropItemId,ParentBackdropImageTags"
+        f"&EnableImages=true&api_key=[APIKEY]"
+    )
+    try:
+        res = service.instance.get_data(url=url)
+        raw_items = res.json().get("Items", []) if res else []
+    except Exception as error:
+        logger.warning(f"按 ID 拉取钉选条目失败: {error}")
+        return []
+    by_id = {str(item.get("Id")): item for item in raw_items if item.get("Id")}
+    return [by_id[iid] for iid in cleaned if iid in by_id]
+
+
+def fetch_item_thumb_bytes(service: Any, item_id: str, max_width: int = 240) -> Optional[Tuple[bytes, str]]:
+    """从媒体服务器拉取条目缩略图（优先 Backdrop 其次 Primary），供前端选片弹窗展示。"""
+    if not service or not item_id:
+        return None
+    adapter = get_server_adapter(service)
+    safe_id = re.sub(r"[^A-Za-z0-9_\-]", "", str(item_id))
+    if not safe_id:
+        return None
+    for img_type in ("Backdrop", "Primary"):
+        url = (
+            f"{adapter.api_root()}Items/{safe_id}/Images/{img_type}"
+            f"?maxWidth={max(120, min(480, int(max_width)))}&quality=82&api_key=[APIKEY]"
+        )
+        try:
+            res = service.instance.get_data(url=url)
+            if res and res.status_code == 200 and res.content:
+                ctype = res.headers.get("Content-Type") or "image/jpeg"
+                return res.content, ctype.split(";")[0].strip()
+        except Exception:
+            continue
+    return None

@@ -37,11 +37,11 @@ const __mfImport = (src) =>
 
 
 (async () => {
-  const __mfHostInit = await __mfImport("./hostInit-Bb_nle0W.js");
+  const __mfHostInit = await __mfImport("./hostInit-DVl2NWTE.js");
   await __mfHostInit.__tla;
   const { initHost } = __mfHostInit;
   await initHost();
-  const __mfPendingShares = await __mfImport("./pendingShares-CqFdVph4.js").catch(() => undefined);
+  const __mfPendingShares = await __mfImport("./pendingShares-Cp8BGjQe.js").catch(() => undefined);
   if (__mfPendingShares && typeof __mfPendingShares.preloadPendingShares === "function") await __mfPendingShares.preloadPendingShares();
   if (__mfModuleCache.pendingShareLoads) {
     await Promise.all(__mfModuleCache.pendingShareLoads);
@@ -50,4 +50,4 @@ const __mfImport = (src) =>
   if (__mfReactServerModuleCache?.pendingShareLoads) {
     await Promise.all(__mfReactServerModuleCache.pendingShareLoads);
   }
-})().then(() => __mfImport("./_virtual_mf___mfe_internal__MediaCoverGenerator__mf_owner__22484215117077__loadShare__vue__loadShare__-B8xeg-tI.js"));
+})().then(() => __mfImport("./vite-preload-helper-DH9yCMdR.js"));

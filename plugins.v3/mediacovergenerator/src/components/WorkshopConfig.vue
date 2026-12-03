@@ -21,6 +21,7 @@ const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 const host = usePluginHost(props)
 
 const ACCENT = 'var(--mp-accent, #2FA97C)'
+const SWITCH_COLOR = 'var(--mcg-switch, #5E6D55)'
 
 const CONFIG_TABS = [
   { key: 'basic', label: '基础', icon: 'mdi-tune-variant' },
@@ -104,7 +105,6 @@ const draft = reactive({
   notify: false,
   cron: '',
   rotate_style: false,
-  show_sidebar_nav: false,
   delay: 60,
   selected_servers: [],
   include_libraries: [],
@@ -587,7 +587,7 @@ onMounted(() => {
           </div>
           <VRow>
             <VCol cols="12" sm="6" md="4">
-              <VSwitch v-model="draft.enabled" label="启用插件" :color="ACCENT" hide-details />
+              <VSwitch v-model="draft.enabled" label="启用插件" :color="SWITCH_COLOR" hide-details />
             </VCol>
             <VCol cols="12" sm="6" md="4">
               <VSwitch
@@ -595,7 +595,7 @@ onMounted(() => {
                 label="入库后自动更新"
                 hint="媒体入库后刷新其所在媒体库的封面"
                 persistent-hint
-                :color="ACCENT"
+                :color="SWITCH_COLOR"
               />
             </VCol>
             <VCol cols="12" sm="6" md="4">
@@ -604,11 +604,11 @@ onMounted(() => {
                 label="任务完成时通知"
                 hint="手动或定时任务结束后发送消息"
                 persistent-hint
-                :color="ACCENT"
+                :color="SWITCH_COLOR"
               />
             </VCol>
             <VCol cols="12" sm="6" md="4">
-              <VSwitch v-model="draft.update_now" label="保存后立即更新一次" :color="ACCENT" hide-details />
+              <VSwitch v-model="draft.update_now" label="保存后立即更新一次" :color="SWITCH_COLOR" hide-details />
             </VCol>
             <VCol cols="12" sm="6" md="4">
               <VTextField
@@ -654,16 +654,7 @@ onMounted(() => {
                 label="定时轮换风格"
                 :hint="`每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.style_count || 16} 款循环`"
                 persistent-hint
-                :color="ACCENT"
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="3">
-              <VSwitch
-                v-model="draft.show_sidebar_nav"
-                label="侧栏快捷入口"
-                hint="在侧栏/导航中直接显示封面工坊"
-                persistent-hint
-                :color="ACCENT"
+                :color="SWITCH_COLOR"
               />
             </VCol>
           </VRow>
@@ -761,7 +752,7 @@ onMounted(() => {
         <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('close')">
           取消
         </button>
-        <button type="button" class="mcg-action-btn mcg-action-btn--solid" :disabled="saving || !persistedConfig" @click="handleSave">
+        <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="saving || !persistedConfig" @click="handleSave">
           <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
           <span>{{ saving ? '正在保存…' : '保存设置' }}</span>
         </button>

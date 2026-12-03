@@ -24,7 +24,8 @@ from app.plugins.mediacovergenerator.services.media_source import (
     title_config_from_libraries,
 )
 from app.plugins.mediacovergenerator.style.catalog import STYLE_CATALOG, style_info
-from app.plugins.mediacovergenerator.ui_presets import TYPOGRAPHY_PRESETS
+from app.plugins.mediacovergenerator.services.media_source import search_library_items
+from app.plugins.mediacovergenerator.ui_presets import THEME_PACKS, TYPOGRAPHY_PRESETS, get_theme_pack
 from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
 
 
@@ -92,7 +93,7 @@ class AgentBusinessService:
             avail_servers = [cfg.name for cfg in p._server_configs()] if hasattr(p, "_server_configs") else []
             lines.extend([
                 "\n当前完整配置：",
-                f"- 基础：已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 侧栏入口={'开' if p._show_sidebar_nav else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
+                f"- 基础：已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
                 f"- 纳入批量库：{p._include_libraries or '全部启用媒体库'}",
                 f"- 外观：静态分辨率={p._resolution} | 优先主图={p._use_primary} | 模糊半径={p._blur_size} | 色彩融合={p._color_ratio} | 背景色模式={p._bg_color_mode}({p._custom_bg_color or '自动'})",
                 f"- 字体排版：中文预设={p._zh_font_preset} | 英文预设={p._en_font_preset} | 自定义中/英={p._zh_font_custom or '无'}/{p._en_font_custom or '无'} | 缩放={p._title_scale} | 字号中/英={p._zh_font_size}/{p._en_font_size} | 偏移={p._zh_font_offset} | 行距={p._title_spacing}/{p._en_line_spacing} | 字距={p._zh_letter_spacing}/{p._en_letter_spacing}",
@@ -133,8 +134,21 @@ class AgentBusinessService:
         bg_color: Optional[str] = None,
         custom_dir: Optional[str] = None,
         batch_action: Optional[str] = None,
+        theme_pack: Optional[str] = None,
+        generate: bool = False,
+        pin_titles: Optional[List[str]] = None,
+        exclude_titles: Optional[List[str]] = None,
+        clear_pins: bool = False,
+        clear_excludes: bool = False,
     ) -> str:
         p = self.plugin
+        if theme_pack:
+            pack = get_theme_pack(theme_pack)
+            if not pack:
+                names = "、".join(f"{tp['name']}（{tp['id']}）" for tp in THEME_PACKS)
+                return f"未找到整库主题套装「{theme_pack}」。可选主题：{names}"
+            res = p.api_apply_theme_pack(pack_id=pack["id"], generate=bool(generate))
+            return res.message or f"已套用主题「{pack['name']}」"
         if batch_action:
             act = str(batch_action).strip().lower()
             if act == "reset_all":
@@ -178,10 +192,16 @@ class AgentBusinessService:
             p._save_target_style(target_key, new_style)
             changes.append(f"风格改为 {new_index:02d} {style_info(new_index).name}（{'动态' if new_variant == 'animated' else '静态'}）")
 
-        has_override_update = any(v is not None for v in (locked, sort_by, bg_color, custom_dir))
+        has_override_update = (
+            any(v is not None for v in (locked, sort_by, bg_color, custom_dir))
+            or bool(pin_titles)
+            or bool(exclude_titles)
+            or bool(clear_pins)
+            or bool(clear_excludes)
+        )
         if has_override_update:
             if not target_key:
-                return "修改锁定、单库排序、点缀色或自定义素材目录时，请指定目标媒体库名称（library_name）。"
+                return "修改锁定、选片钉选/排除、单库排序、点缀色或自定义素材目录时，请指定目标媒体库名称（library_name）。"
             ov = p._get_library_override(target_key)
             if locked is not None:
                 ov["locked"] = bool(locked)
@@ -205,6 +225,47 @@ class AgentBusinessService:
                 norm_dir = "" if raw_dir.lower() in ("", "none", "default", "clear") else raw_dir
                 ov["custom_dir"] = norm_dir
                 changes.append(f"自定义素材目录改为 {norm_dir or '默认'}")
+            if clear_pins:
+                ov["pinned_items"] = []
+                changes.append("已清空钉选代表作")
+            if clear_excludes:
+                ov["excluded_items"] = []
+                changes.append("已清空排除名单")
+            if pin_titles or exclude_titles:
+                found_lib = p._orchestrator.find_library(target_key)
+                if not found_lib:
+                    return f"暂无法访问媒体库「{target_label}」来检索影片，请先检查媒体服务器连接。"
+                service, lib_obj = found_lib
+                if pin_titles:
+                    pinned = list(ov.get("pinned_items") or [])
+                    added_names = []
+                    for q_title in pin_titles:
+                        hits = search_library_items(service, lib_obj, query=str(q_title), limit=5)
+                        if hits:
+                            pick = hits[0]
+                            pinned = [x for x in pinned if x.get("id") != pick["id"]]
+                            pinned.append({"id": pick["id"], "name": pick["name"], "year": pick.get("year", ""), "type": pick.get("type", "")})
+                            added_names.append(pick["name"])
+                    ov["pinned_items"] = pinned
+                    if added_names:
+                        changes.append(f"已钉选代表作：{'、'.join(added_names)}")
+                    else:
+                        changes.append("未在库中匹配到要钉选的片名")
+                if exclude_titles:
+                    excluded = list(ov.get("excluded_items") or [])
+                    ex_names = []
+                    for q_title in exclude_titles:
+                        hits = search_library_items(service, lib_obj, query=str(q_title), limit=5)
+                        if hits:
+                            pick = hits[0]
+                            excluded = [x for x in excluded if x.get("id") != pick["id"]]
+                            excluded.append({"id": pick["id"], "name": pick["name"], "year": pick.get("year", ""), "type": pick.get("type", "")})
+                            ex_names.append(pick["name"])
+                    ov["excluded_items"] = excluded
+                    if ex_names:
+                        changes.append(f"已排除剧照：{'、'.join(ex_names)}")
+                    else:
+                        changes.append("未在库中匹配到要排除的片名")
             p._save_library_override(target_key, ov)
 
         if not changes:
@@ -313,9 +374,6 @@ class AgentBusinessService:
         if "rotate_style" in updates:
             p._rotate_style = bool(updates["rotate_style"])
             changes.append(f"定时轮换风格={'开' if p._rotate_style else '关'}")
-        if "show_sidebar_nav" in updates:
-            p._show_sidebar_nav = bool(updates["show_sidebar_nav"])
-            changes.append(f"左侧栏入口={'开' if p._show_sidebar_nav else '关'}")
         if "delay" in updates:
             p._delay = max(0, min(3600, int(updates["delay"])))
             changes.append(f"入库延迟={p._delay}秒")

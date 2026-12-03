@@ -57,7 +57,7 @@ async function pickOutputDir() {
       </div>
       <VRow>
         <VCol cols="12" md="4">
-          <VSwitch v-model="draft.save_recent_covers" label="保存生成的封面" :color="host.accentColor" />
+          <VSwitch v-model="draft.save_recent_covers" label="保存生成的封面" color="var(--mcg-switch, #5E6D55)" />
         </VCol>
         <VCol cols="6" md="4">
           <VTextField v-model="draft.covers_history_limit_per_library" label="每个媒体库保留" hint="1 到 100 张，默认 10" persistent-hint type="number" min="1" max="100" density="comfortable" variant="outlined" :color="host.accentColor" />
@@ -98,7 +98,7 @@ async function pickOutputDir() {
             label="极空间暂停上传时，定时生成本地 GIF"
             hint="默认跳过这些库；开启后定时任务会把 GIF 写入保存目录"
             persistent-hint
-            :color="host.accentColor"
+            color="var(--mcg-switch, #5E6D55)"
           />
         </VCol>
       </VRow>

@@ -70,6 +70,15 @@ class LibraryKeyRequest(BaseModel):
     library: str = Field(default="", max_length=256)
 
 
+class PinnedMediaItem(BaseModel):
+    """单库钉选或排除的媒体条目摘要。"""
+
+    id: str = Field(..., min_length=1, max_length=128)
+    name: str = Field(default="", max_length=256)
+    year: str = Field(default="", max_length=16)
+    type: str = Field(default="", max_length=32)
+
+
 class LibraryOverrideRequest(BaseModel):
     """更新单库细粒度独立配置的请求体。"""
 
@@ -78,6 +87,27 @@ class LibraryOverrideRequest(BaseModel):
     bg_color: str = Field(default="", max_length=64)
     locked: bool = False
     custom_dir: str = Field(default="", max_length=512)
+    pinned_items: Optional[List[PinnedMediaItem]] = None
+    excluded_items: Optional[List[PinnedMediaItem]] = None
+
+
+class ApplyThemePackRequest(BaseModel):
+    """一键应用整库主题套装请求体。"""
+
+    pack_id: str = Field(..., min_length=1, max_length=64)
+    apply_titles: bool = True
+    generate: bool = False
+    confirmed: bool = True
+
+
+class QuickSetupRequest(BaseModel):
+    """新用户 30 秒极简引导一键配置请求体。"""
+
+    action: Literal["setup", "setup_and_generate", "dismiss"] = "setup_and_generate"
+    servers: List[str] = Field(default_factory=list)
+    pack_id: str = Field(default="director_mix", max_length=64)
+    variant: Literal["animated", "static"] = "animated"
+    fill_titles: bool = True
 
 
 class LivePreviewRequest(BaseModel):
@@ -170,6 +200,62 @@ class LibraryOverrideItem(BaseModel):
     bg_color: str = ""
     locked: bool = False
     custom_dir: str = ""
+    pinned_items: List[PinnedMediaItem] = Field(default_factory=list)
+    excluded_items: List[PinnedMediaItem] = Field(default_factory=list)
+
+
+class ThemePackItem(BaseModel):
+    """内置整库主题套装元数据。"""
+
+    id: str
+    name: str
+    tagline: str = ""
+    desc: str = ""
+    recommended: bool = False
+    swatches: List[str] = Field(default_factory=list)
+    variant: str = "animated"
+    preview_styles: List[int] = Field(default_factory=list)
+
+
+class OnboardingServerItem(BaseModel):
+    """引导页检测到的可用媒体服务器。"""
+
+    name: str
+    type: str = ""
+    selected: bool = False
+
+
+class OnboardingData(BaseModel):
+    """新用户 30 秒首屏出图引导状态。"""
+
+    show: bool = False
+    dismissed: bool = False
+    has_servers: bool = False
+    has_covers: bool = False
+    available_servers: List[OnboardingServerItem] = Field(default_factory=list)
+    default_pack_id: str = "director_mix"
+
+
+class LibraryMediaItem(BaseModel):
+    """媒体库内可选影视条目（供选片锁图 / 排除剧照弹窗展示）。"""
+
+    id: str
+    name: str
+    year: str = ""
+    type: str = ""
+    has_backdrop: bool = False
+    has_poster: bool = False
+    thumb_url: str = ""
+    pinned: bool = False
+    excluded: bool = False
+
+
+class LibraryItemsData(BaseModel):
+    """媒体库条目检索响应。"""
+
+    library: str = ""
+    library_name: str = ""
+    items: List[LibraryMediaItem] = Field(default_factory=list)
 
 
 class LibraryEntryItem(BaseModel):
@@ -285,6 +371,8 @@ class StateData(BaseModel):
     cache_fonts: Optional[str] = None
     cache_breakdown: Optional[CacheBreakdownData] = None
     styles: Optional[List[StyleCatalogItem]] = None
+    theme_packs: Optional[List[ThemePackItem]] = None
+    onboarding: Optional[OnboardingData] = None
 
 
 class TaskStateData(BaseModel):

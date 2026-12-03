@@ -74,6 +74,7 @@ from app.plugins.mediacovergenerator.events_stream import WorkshopEventBroker
 from app.plugins.mediacovergenerator.host_compat import ScopedTTLCache, get_mediaserver_chain
 from app.plugins.mediacovergenerator.models import (
     ActionResultData,
+    ApplyThemePackRequest,
     AgentPetStateData,
     AssignStylesRequest,
     ConfirmActionRequest,
@@ -81,12 +82,15 @@ from app.plugins.mediacovergenerator.models import (
     FormLibrariesData,
     FormMetaData,
     GenerateRequest,
+    LibraryItemsData,
     LibraryKeyRequest,
+    LibraryMediaItem,
     LibraryOverrideRequest,
     LivePreviewRequest,
     LivePreviewResultData,
     PresetExportData,
     PresetImportRequest,
+    QuickSetupRequest,
     SelectStyleRequest,
     SetCoverStyleRequest,
     SetStyleVariantRequest,
@@ -100,7 +104,9 @@ from app.plugins.mediacovergenerator.services.media_source import (
     LIVE_TV_TYPE,
     SERVER_TYPE_NAMES,
     SUPPORTED_SERVER_TYPES,
+    fetch_item_thumb_bytes,
     get_all_libraries,
+    search_library_items,
     get_server_adapter,
     set_library_image,
     title_config_from_libraries,
@@ -111,7 +117,12 @@ from app.plugins.mediacovergenerator.services.storage import (
     CoverStorageService,
 )
 from app.plugins.mediacovergenerator.style.catalog import STYLE_CATALOG, style_info
-from app.plugins.mediacovergenerator.ui_presets import TYPOGRAPHY_PRESETS
+from app.plugins.mediacovergenerator.ui_presets import (
+    TYPOGRAPHY_PRESETS,
+    get_theme_pack,
+    resolve_theme_pack_style_index,
+    theme_packs_payload,
+)
 from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
 from app.plugins.mediacovergenerator.widgets import PRIMARY_WIDGET_KEY, build_widget_meta, build_widget_snapshot
 
@@ -167,7 +178,6 @@ class MediaCoverGenerator(_PluginBase):
     _cron: Optional[str] = ""
     _delay = 60
     _rotate_style = False
-    _show_sidebar_nav = False
     _servers: Optional[Dict[str, Any]] = None
     _selected_servers: List[str] = []
     _all_libraries: List[Dict[str, str]] = []
@@ -419,20 +429,6 @@ class MediaCoverGenerator(_PluginBase):
 
     def get_page(self) -> Optional[List[dict]]:
         return None
-
-    def get_sidebar_nav(self) -> List[Dict[str, Any]]:
-        if not self._enabled or not self._show_sidebar_nav:
-            return []
-        return [
-            {
-                "nav_key": "main",
-                "title": self.plugin_name,
-                "icon": "mdi-palette-swatch-outline",
-                "section": "organize",
-                "permission": "manage",
-                "order": 60,
-            }
-        ]
 
     def get_agent_pets(self) -> List[Dict[str, Any]]:
         image = self._plugin_dir / "dist" / "assets" / "kada-avatar.png"
@@ -1000,12 +996,210 @@ class MediaCoverGenerator(_PluginBase):
         key = payload.library.strip()
         if payload.sort_by and payload.sort_by not in VALID_SORT_OVERRIDES:
             return schemas.Response(success=False, message="不支持的选图排序方式")
-        saved = self._save_library_override(key, payload.model_dump())
+        existing = self._get_library_override(key)
+        raw = payload.model_dump()
+        if payload.pinned_items is None:
+            raw["pinned_items"] = existing.get("pinned_items") or []
+        if payload.excluded_items is None:
+            raw["excluded_items"] = existing.get("excluded_items") or []
+        saved = self._save_library_override(key, raw)
         self._publish_event("state_changed", {"reason": "library_override", "library": key})
         return schemas.Response(
             success=True,
             message="已保存媒体库独立设置",
             data=ActionResultData(library=key, detail=json.dumps(saved, ensure_ascii=False)),
+        )
+
+    def _apply_theme_pack_internal(
+        self,
+        pack: Dict[str, Any],
+        *,
+        variant_override: Optional[str] = None,
+        apply_titles: bool = True,
+    ) -> Tuple[int, str]:
+        """将指定主题套装应用到默认样式、字体排版、配色与全部未锁定媒体库。"""
+        eff_variant = variant_override if variant_override in ("animated", "static") else pack.get("variant", "animated")
+        seq = pack.get("sequence") or [1]
+        default_idx = int(seq[0])
+        default_style = f"{eff_variant}_{default_idx}"
+        self._cover_style = default_style
+        self._cover_style_base, self._cover_style_variant = resolve_cover_style_ui(default_style)
+        self._zh_font_preset = str(pack.get("zh_font_preset") or AUTO_FONT)
+        self._en_font_preset = str(pack.get("en_font_preset") or AUTO_FONT)
+        self._bg_color_mode = str(pack.get("bg_color_mode") or "auto")
+        self._custom_bg_color = str(pack.get("custom_bg_color") or "")
+
+        libraries = [item for item in (self._all_libraries or []) if self._in_batch(item["value"], item.get("type"))]
+        new_styles = dict(self._library_styles or {})
+        assigned_count = 0
+        fallback_cursor = 0
+        used_indices: set = set()
+        for item in libraries:
+            key = item["value"]
+            if self._get_library_override(key).get("locked"):
+                continue
+            lib_name = item.get("library") or item.get("name") or ""
+            idx = resolve_theme_pack_style_index(pack, lib_name, fallback_cursor, used_indices=used_indices)
+            used_indices.add(idx)
+            fallback_cursor += 1
+            new_styles[key] = f"{eff_variant}_{idx}"
+            assigned_count += 1
+        self._library_styles = new_styles
+        self.save_data("library_styles", self._library_styles)
+
+        if apply_titles and self._all_libraries:
+            merged_titles = title_config_from_libraries(self._all_libraries, existing=self._title_config or "")
+            if merged_titles:
+                self._title_config = merged_titles
+                self._title_config_error = ""
+
+        self._update_config()
+        return assigned_count, default_style
+
+    def api_apply_theme_pack(
+        self, payload: Optional[ApplyThemePackRequest] = Body(default=None), pack_id: str = "", generate: bool = False
+    ) -> schemas.Response[ActionResultData]:
+        eff_pack_id = (payload.pack_id if payload is not None else pack_id).strip()
+        eff_apply_titles = payload.apply_titles if payload is not None else True
+        eff_generate = payload.generate if payload is not None else generate
+        eff_confirmed = payload.confirmed if payload is not None else True
+        if not eff_confirmed:
+            return schemas.Response(success=False, message="应用整库主题套装需要显式确认")
+        pack = get_theme_pack(eff_pack_id)
+        if not pack:
+            return schemas.Response(success=False, message=f"未找到主题套装：{eff_pack_id}")
+
+        if self._selected_servers and not self._all_libraries:
+            self._refresh_missing_servers()
+            self._reload_servers_and_libraries()
+
+        assigned_count, default_style = self._apply_theme_pack_internal(pack, apply_titles=eff_apply_titles)
+        if eff_generate:
+            error = self._orchestrator.start_generation()
+            if error:
+                self._publish_event("state_changed", {"reason": "theme_pack", "pack": pack["id"]})
+                return schemas.Response(
+                    success=True,
+                    message=f"已应用主题「{pack['name']}」（{assigned_count} 个库），但启动生成失败：{error}",
+                    data=ActionResultData(detail=default_style),
+                )
+        else:
+            self._publish_event("state_changed", {"reason": "theme_pack", "pack": pack["id"]})
+
+        suffix = "，已开始在后台生成" if eff_generate else ""
+        return schemas.Response(
+            success=True,
+            message=f"已一键套用「{pack['name']}」（已为 {assigned_count} 个媒体库分配风格）{suffix}",
+            data=ActionResultData(detail=default_style),
+        )
+
+    def api_quick_setup(
+        self, payload: Optional[QuickSetupRequest] = Body(default=None)
+    ) -> schemas.Response[ActionResultData]:
+        req = payload or QuickSetupRequest()
+        if req.action == "dismiss":
+            self.save_data("onboarding_dismissed", True)
+            self.save_data("onboarding_force", False)
+            self._publish_event("state_changed", {"reason": "onboarding_dismissed"})
+            return schemas.Response(success=True, message="已跳过快速引导", data=ActionResultData())
+
+        available = [item.name for item in self._server_configs()]
+        chosen_servers = [s for s in (req.servers or []) if s in available] or list(available)
+        if not chosen_servers:
+            return schemas.Response(
+                success=False,
+                message="未检测到可用的 Emby / Jellyfin / 极影视媒体服务器，请先在 MoviePilot 系统设置中添加并启用媒体服务器",
+            )
+
+        self._enabled = True
+        self._selected_servers = chosen_servers
+        self._reload_servers_and_libraries()
+
+        pack = get_theme_pack(req.pack_id) or get_theme_pack("director_mix")
+        assigned = 0
+        if pack:
+            assigned, _ = self._apply_theme_pack_internal(
+                pack, variant_override=req.variant, apply_titles=req.fill_titles
+            )
+        else:
+            self._update_config()
+
+        self.save_data("onboarding_dismissed", True)
+        self.save_data("onboarding_force", False)
+        if req.action == "setup_and_generate":
+            error = self._orchestrator.start_generation()
+            if error:
+                self._publish_event("state_changed", {"reason": "quick_setup"})
+                return schemas.Response(
+                    success=True,
+                    message=f"已完成快速配置（{len(chosen_servers)} 台服务器、{assigned} 个库），启动生成提示：{error}",
+                    data=ActionResultData(),
+                )
+            return schemas.Response(
+                success=True,
+                message=f"已完成快速配置并开始生成封面（已套用「{pack['name'] if pack else '默认'}」，共 {assigned} 个库）",
+                data=ActionResultData(),
+            )
+        self._publish_event("state_changed", {"reason": "quick_setup"})
+        return schemas.Response(
+            success=True,
+            message=f"已完成快速配置（已绑定 {', '.join(chosen_servers)}，套用「{pack['name'] if pack else '默认'}」）",
+            data=ActionResultData(),
+        )
+
+    def api_library_items(
+        self, library: str = "", q: str = "", limit: int = 24
+    ) -> schemas.Response[LibraryItemsData]:
+        key = (library or "").strip()
+        if not key:
+            return schemas.Response(success=False, message="请指定目标媒体库")
+        found = self._orchestrator.find_library(key)
+        if not found:
+            return schemas.Response(success=False, message="未找到对应的媒体库，请先刷新媒体库列表")
+        service, lib = found
+        raw_items = search_library_items(service, lib, query=q, limit=limit)
+        ov = self._get_library_override(key)
+        pinned_ids = {str(x.get("id") or "") for x in (ov.get("pinned_items") or []) if isinstance(x, dict)}
+        excluded_ids = {str(x.get("id") or "") for x in (ov.get("excluded_items") or []) if isinstance(x, dict)}
+        prefix = self._api_prefix()
+        encoded_lib = quote(key, safe="")
+        items = [
+            LibraryMediaItem(
+                id=entry["id"],
+                name=entry["name"],
+                year=entry.get("year", ""),
+                type=entry.get("type", ""),
+                has_backdrop=bool(entry.get("has_backdrop")),
+                has_poster=bool(entry.get("has_poster")),
+                thumb_url=f"/api/v1/{prefix}/item_thumb?library={encoded_lib}&item_id={quote(entry['id'], safe='')}",
+                pinned=entry["id"] in pinned_ids,
+                excluded=entry["id"] in excluded_ids,
+            )
+            for entry in raw_items
+        ]
+        return schemas.Response(
+            success=True,
+            message="",
+            data=LibraryItemsData(library=key, library_name=str(lib.get("Name") or key), items=items),
+        )
+
+    def api_item_thumb(self, library: str = "", item_id: str = ""):
+        key = (library or "").strip()
+        iid = (item_id or "").strip()
+        if not key or not iid:
+            return Response(status_code=404)
+        found = self._orchestrator.find_library(key)
+        if not found:
+            return Response(status_code=404)
+        service, _ = found
+        fetched = fetch_item_thumb_bytes(service, iid, max_width=240)
+        if not fetched:
+            return Response(status_code=404)
+        data, mime = fetched
+        return Response(
+            content=data,
+            media_type=mime or "image/jpeg",
+            headers={"Cache-Control": "private, max-age=3600"},
         )
 
     async def api_upload_material(
@@ -1524,6 +1718,33 @@ class MediaCoverGenerator(_PluginBase):
             "cache_breakdown": breakdown,
         }
 
+    def _onboarding_state(self, all_covers: Any = ()) -> Dict[str, Any]:
+        dismissed = bool(self.get_data("onboarding_dismissed"))
+        configs = self._server_configs()
+        selected_set = set(self._selected_servers or [])
+        avail = [
+            {
+                "name": item.name,
+                "type": str(getattr(item, "type", "") or ""),
+                "selected": (item.name in selected_set) if selected_set else True,
+            }
+            for item in configs
+        ]
+        status_map = self.get_data("library_status") or {}
+        has_covers = bool(all_covers) or any(
+            isinstance(v, dict) and v.get("ok") for v in (status_map.values() if isinstance(status_map, dict) else ())
+        )
+        force_show = bool(self.get_data("onboarding_force"))
+        needs_setup = (not self._enabled) or (not self._selected_servers) or (not has_covers)
+        return {
+            "show": force_show or ((not dismissed) and needs_setup),
+            "dismissed": dismissed,
+            "has_servers": bool(avail),
+            "has_covers": has_covers,
+            "available_servers": avail,
+            "default_pack_id": "director_mix",
+        }
+
     def _page_warnings(self) -> List[str]:
         warnings = []
         if not self._enabled:
@@ -1569,6 +1790,8 @@ class MediaCoverGenerator(_PluginBase):
             "last_result": last_message,
             "history_limit": self._covers_history_limit_per_library,
             "styles": self._style_catalog_payload(),
+            "theme_packs": theme_packs_payload(),
+            "onboarding": self._onboarding_state(all_covers=all_covers),
             **library_view,
         }
         if not summary_only:

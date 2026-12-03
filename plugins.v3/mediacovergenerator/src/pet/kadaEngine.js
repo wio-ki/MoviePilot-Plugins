@@ -285,9 +285,7 @@ export default function mountKada(stage) {
   const ICON_PET = `${ICON}<path d="M9 14.5S3.4 11 3.4 6.8a3.2 3.2 0 0 1 5.6-2.1a3.2 3.2 0 0 1 5.6 2.1C14.6 11 9 14.5 9 14.5z"/></svg>`
   const ICON_CLOSE = `${ICON}<path d="M5 5l8 8M13 5l-8 8"/></svg>`
   const workshopTitle = `<span class="m-icon" aria-hidden="true">${ICON}<rect x="2.5" y="4" width="13" height="10" rx="2"/><path d="m7.5 6.8 4 2.2-4 2.2z"/></svg></span><span>动态封面工坊</span>`
-  const menuHeading = stage?.openWorkshop
-    ? `<div class="m-h"><button type="button" role="menuitem" class="m-title-btn" data-act="workshop">${workshopTitle}${ICON.replace('<svg', '<svg class="m-arrow" aria-hidden="true"')}<path d="m7 5 4 4-4 4"/></svg></button><button type="button" class="m-close" data-act="dismiss" title="关闭互动菜单" aria-label="关闭互动菜单">${ICON_CLOSE}</button></div>`
-    : `<div class="m-h"><div class="m-title-static">${workshopTitle}<small class="m-style-tag"></small></div><button type="button" class="m-close" data-act="dismiss" title="关闭互动菜单" aria-label="关闭互动菜单">${ICON_CLOSE}</button></div>`
+  const menuHeading = `<div class="m-h"><div class="m-title-static">${workshopTitle}<small class="m-style-tag"></small></div><button type="button" class="m-close" data-act="dismiss" title="关闭互动菜单" aria-label="关闭互动菜单">${ICON_CLOSE}</button></div>`
   const thirdActionHtml = nativeStage
     ? `<button type="button" role="menuitem" data-act="pet" title="摸摸咔嗒的头">${ICON_PET}<span>摸摸头</span></button>`
     : `<button type="button" role="menuitem" data-act="perch">${ICON_UP}<span>上看台</span></button>`
@@ -1325,14 +1323,6 @@ ${thirdActionHtml}
     if (what === 'stylist') {
       closeMenu()
       stage?.askStylist?.()
-      return
-    }
-    if (what === 'workshop') {
-      closeMenu()
-      Promise.resolve(stage.openWorkshop?.()).then(result => {
-        if (!k.alive || result === true) return
-        say('工坊暂时打不开，请从插件中心打开。', 3200, 2)
-      })
       return
     }
     if (what === 'dismiss') {

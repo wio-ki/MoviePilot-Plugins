@@ -20,6 +20,7 @@ from app.plugins.mediacovergenerator.models import (
     AgentPetStateData,
     FormLibrariesData,
     FormMetaData,
+    LibraryItemsData,
     LivePreviewResultData,
     PresetExportData,
     StateData,
@@ -54,6 +55,8 @@ def build_api_routes(plugin: Any) -> List[Dict[str, Any]]:
         ("/generate_preview", plugin.api_generate_preview, "用媒体库的真实图片生成风格预览"),
         ("/clear_preview", plugin.api_clear_preview, "删除本地预览，恢复示例图"),
         ("/import_preset", plugin.api_import_preset, "导入风格与排版方案包"),
+        ("/apply_theme_pack", plugin.api_apply_theme_pack, "一键应用内置整库主题套装"),
+        ("/quick_setup", plugin.api_quick_setup, "新用户 30 秒极简引导一键配置并出图"),
     ]
 
     routes: List[Dict[str, Any]] = [
@@ -220,6 +223,25 @@ def build_api_routes(plugin: Any) -> List[Dict[str, Any]]:
             "response_class": FileResponse,
             "responses": {200: {"content": {"image/*": {"schema": {"type": "string", "format": "binary"}}}}},
             "summary": "获取本地生成的风格预览",
+        },
+        {
+            "path": "/library_items",
+            "endpoint": plugin.api_library_items,
+            "methods": ["GET"],
+            "auth": "bear",
+            "response_model": schemas.Response[LibraryItemsData],
+            "summary": "检索媒体库影视条目供选片锁图与排除",
+        },
+        {
+            "path": "/item_thumb",
+            "endpoint": plugin.api_item_thumb,
+            "methods": ["GET"],
+            "allow_anonymous": True,
+            "dependencies": [Depends(verify_plugin_resource_access)],
+            "response_model": None,
+            "response_class": Response,
+            "responses": {200: {"content": {"image/*": {"schema": {"type": "string", "format": "binary"}}}}},
+            "summary": "获取媒体库单条影视缩略图",
         },
     ])
     return routes

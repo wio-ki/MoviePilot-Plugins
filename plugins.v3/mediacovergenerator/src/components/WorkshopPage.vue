@@ -112,12 +112,29 @@ const historyItems = computed(() => sections.value.history?.history || [])
 const checks = computed(() => sections.value.maintain?.checks || [])
 const warnings = computed(() => state.value?.warnings || [])
 const localPreview = computed(() => state.value?.local_preview || null)
+const themePacks = computed(() => state.value?.theme_packs || [])
+const onboarding = computed(() => state.value?.onboarding || null)
+const quickServers = ref([])
+const quickPackId = ref('director_mix')
+const quickVariant = ref('animated')
+
+watch(
+  () => onboarding.value?.available_servers,
+  list => {
+    if (!Array.isArray(list) || quickServers.value.length) return
+    quickServers.value = list.filter(item => item.selected).map(item => item.name)
+    if (!quickServers.value.length && list.length) {
+      quickServers.value = list.map(item => item.name)
+    }
+  },
+  { immediate: true },
+)
 
 const sectionProps = computed(() => ({
   libraries: {
     libraries: libraries.value, ownStyleCount: ownStyleCount.value, state: state.value, formatStyleLabel,
     busyAction: busyAction.value, running: running.value, handleResetAllStyles, handleAssignStyles,
-    handleSelectTarget, handleGenerateLibrary, handleSaveLibraryOverride, handleUploadMaterial, openLibraryCover, host,
+    handleSelectTarget, handleGenerateLibrary, handleSaveLibraryOverride, handleUploadMaterial, openLibraryCover, themePacks: themePacks.value, handleApplyThemePack, host,
   },
   history: {
     historyItems: historyItems.value, state: state.value, historyTotal: sections.value.history?.history_total || 0,
@@ -758,6 +775,66 @@ async function handleClearPreview() {
   await runPost('clear_preview', 'clear_preview', {})
 }
 
+function toggleQuickServer(name) {
+  if (quickServers.value.includes(name)) {
+    quickServers.value = quickServers.value.filter(s => s !== name)
+  } else {
+    quickServers.value = [...quickServers.value, name]
+  }
+  host.haptic('light')
+}
+
+async function handleQuickSetup(action = 'setup_and_generate') {
+  const payload = action === 'dismiss'
+    ? { action: 'dismiss' }
+    : {
+        action,
+        servers: quickServers.value,
+        pack_id: quickPackId.value || 'director_mix',
+        variant: quickVariant.value === 'static' ? 'static' : 'animated',
+        fill_titles: true,
+      }
+  await runPost(`quick:${action}`, 'quick_setup', payload, { hapticStyle: 'medium' })
+}
+
+async function handleApplyThemePack(pack, generate = false) {
+  if (!pack?.id) return
+  const confirmed = await askConfirm({
+    title: generate ? `套用「${pack.name}」并立即生成` : `套用整库主题「${pack.name}」`,
+    content: `${pack.desc}（已锁定的媒体库将保持不变；未配置标题的库会自动补齐中英文副标与专属配色）`,
+    confirmText: generate ? '套用并生成' : '确认套用',
+    type: 'info',
+  })
+  if (!confirmed) return
+  await runPost(
+    `pack:${pack.id}:${generate}`,
+    'apply_theme_pack',
+    { pack_id: pack.id, apply_titles: true, generate: Boolean(generate), confirmed: true },
+    { hapticStyle: 'medium' },
+  )
+}
+
+const QUICK_AI_PROMPTS = [
+  '把全部媒体库换成导演全能混搭并立即生成',
+  '把电影库封面首位钉选《星际穿越》并重新生成',
+  '把动漫库锁定，其余媒体库开启每天凌晨 3 点轮换风格',
+]
+
+async function copyPromptText(text) {
+  if (!text) return
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      showMessage('success', `已复制咔嗒指令：「${text}」，直接发给智能助手即可`)
+      host.haptic('light')
+      return
+    }
+  } catch {
+    // fallback below
+  }
+  showMessage('info', `直接对智能助手「咔嗒」说：「${text}」`)
+}
+
 async function handleResetAllStyles() {
   const defaultLabel = formatStyleLabel(state.value?.style_index, state.value?.style_variant)
   const confirmed = await askConfirm({
@@ -1138,6 +1215,134 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else-if="state">
+      <!-- 新用户 30 秒快速出图引导（轻 UI 一键出图 + 咔嗒 AI 懒人定制） -->
+      <section v-if="onboarding?.show && host.isAdmin.value" class="mcg-onboard" aria-label="快速上手引导">
+        <div class="mcg-onboard-head">
+          <div>
+            <div class="mcg-onboard-kicker"><span class="mcg-kicker-dot" aria-hidden="true" /><span>30 秒首屏出图 · 轻界面 × 咔嗒 AI 全托管</span></div>
+            <h2 class="mcg-onboard-title">手动一键懒人出图，或一句话让「咔嗒」AI 定制全库封面</h2>
+          </div>
+          <button
+            type="button"
+            class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+            :disabled="Boolean(busyAction)"
+            @click="handleQuickSetup('dismiss')"
+          >
+            跳过引导
+          </button>
+        </div>
+
+        <div class="mcg-onboard-pillars">
+          <div class="mcg-onboard-pillar mcg-onboard-pillar--sky">
+            <div class="mcg-onboard-pillar-title">
+              <VIcon icon="mdi-flash-outline" size="16" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
+              <span>手动一键懒人出图</span>
+            </div>
+            <div class="mcg-onboard-pillar-desc">
+              自动识别服务器与 50+ 常见中文库中英副标及配色，选套主题套装即可让全库自动配不同动态风格，零手写配置。
+            </div>
+          </div>
+          <div class="mcg-onboard-pillar mcg-onboard-pillar--celadon">
+            <div class="mcg-onboard-pillar-title">
+              <VIcon icon="mdi-sparkles" size="16" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
+              <span>AI 自定义懒人定制化出图</span>
+            </div>
+            <div class="mcg-onboard-pillar-desc">
+              想指定 C 位代表作、排除某部剧照、单库换字体或设定时轮换？无需翻复杂表单，直接一句话交给智能助手「咔嗒」全权代办：
+            </div>
+            <div class="mcg-ai-prompts">
+              <button
+                v-for="(prompt, pi) in QUICK_AI_PROMPTS"
+                :key="pi"
+                type="button"
+                class="mcg-ai-chip"
+                title="点击复制这条咔嗒指令"
+                @click="copyPromptText(prompt)"
+              >
+                <VIcon icon="mdi-content-copy" size="12" aria-hidden="true" />
+                <span>「{{ prompt }}」</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mcg-onboard-step">
+          <div class="mcg-onboard-label"><span class="mcg-step-badge">01</span><span>绑定媒体服务器（已自动识别 Emby / Jellyfin / 极影视）</span></div>
+          <div v-if="onboarding.available_servers?.length" class="mcg-onboard-chips">
+            <button
+              v-for="srv in onboarding.available_servers"
+              :key="srv.name"
+              type="button"
+              class="mcg-target"
+              :class="{ 'mcg-target--on': quickServers.includes(srv.name) }"
+              @click="toggleQuickServer(srv.name)"
+            >
+              <VIcon :icon="quickServers.includes(srv.name) ? 'mdi-check-circle' : 'mdi-circle-outline'" size="15" aria-hidden="true" />
+              <span>{{ srv.name }}</span>
+            </button>
+          </div>
+          <div v-else class="mcg-section-note">
+            尚未在 MoviePilot 中检测到已启用的 Emby / Jellyfin / 极影视服务器，请先前往系统设置添加媒体服务器。
+          </div>
+        </div>
+
+        <div class="mcg-onboard-step">
+          <div class="mcg-onboard-label"><span class="mcg-step-badge">02</span><span>挑选一套整库主题与封面形态（自动配齐中英副标与不重样动态风格）</span></div>
+          <div class="mcg-onboard-chips">
+            <button
+              v-for="pack in themePacks"
+              :key="pack.id"
+              type="button"
+              class="mcg-target"
+              :class="{ 'mcg-target--on': quickPackId === pack.id }"
+              @click="quickPackId = pack.id"
+            >
+              <span class="mcg-color-dot" :style="{ backgroundColor: pack.swatches?.[0] || '#2FA97C' }" />
+              <span>{{ pack.name }}</span>
+            </button>
+          </div>
+          <div class="mcg-onboard-row">
+            <div class="mcg-seg" role="group" aria-label="动静形态">
+              <button
+                type="button"
+                class="mcg-seg-item"
+                :class="{ 'mcg-seg-item--on': quickVariant === 'animated' }"
+                @click="quickVariant = 'animated'"
+              >
+                动态 GIF（推荐）
+              </button>
+              <button
+                type="button"
+                class="mcg-seg-item"
+                :class="{ 'mcg-seg-item--on': quickVariant === 'static' }"
+                @click="quickVariant = 'static'"
+              >
+                高清静态
+              </button>
+            </div>
+            <div class="mcg-banner-actions">
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(busyAction) || !onboarding.available_servers?.length"
+                @click="handleQuickSetup('setup')"
+              >
+                仅保存配置
+              </button>
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--solid mcg-action-btn--sm"
+                :disabled="Boolean(busyAction) || !onboarding.available_servers?.length"
+                @click="handleQuickSetup('setup_and_generate')"
+              >
+                <VIcon icon="mdi-rocket-launch-outline" size="15" aria-hidden="true" />
+                <span>一键配置并立即出图</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- 状态头与场记板 -->
       <section class="mcg-top">
         <h2 class="mcg-status-heading">

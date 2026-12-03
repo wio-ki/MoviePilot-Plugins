@@ -10,7 +10,7 @@ const props = defineProps({
   handleTitleTemplate: { type: Function, required: true },
 })
 
-const COLOR_SWATCHES = ['', '#58DDA3', '#2FA97C', '#3B82F6', '#8B5CF6', '#EC4899', '#F59E0B', '#EF4444', '#B5845C']
+const COLOR_SWATCHES = ['', '#2FA97C', '#B5845C', '#D9604A', '#5B768F', '#7E6E8E', '#A67C37', '#6C8482', '#3A4240']
 const editMode = ref('visual')
 const showTitleRequirements = ref(false)
 const rows = ref([])
@@ -138,12 +138,24 @@ const unusedLibraries = computed(() => {
 
 function addRow(prefill = null) {
   const name = prefill?.name || ''
+  let main = name
+  let sub = ''
+  let color = ''
+  if (prefill?.template) {
+    const parsed = parseTitleYaml(prefill.template)
+    const first = parsed.rows?.[0]
+    if (first) {
+      main = first.main || name
+      sub = first.sub || ''
+      color = first.color || ''
+    }
+  }
   rows.value.push({
     id: `${Date.now()}-${Math.random()}`,
     key: name,
-    main: name,
-    sub: '',
-    color: '',
+    main,
+    sub,
+    color,
   })
   syncToYaml()
   props.host.haptic('light')
@@ -167,7 +179,7 @@ function toggleRequirements() {
       <div class="mcg-bar">
         <div class="mcg-section-head mb-0">
           <div class="mcg-section-title">封面标题</div>
-          <div class="mcg-section-note">未配置的媒体库直接使用媒体库名称，副标题留空；第三项可选点缀色，支持可视化卡片与 YAML 双向同步</div>
+          <div class="mcg-section-note">未手动配置的媒体库会自动套用内置中英文副标与专属点缀色；如需自定义，点「按媒体库补全模板」即可可视化微调</div>
         </div>
         <div class="mcg-seg" role="group" aria-label="编辑模式">
           <button

@@ -47,7 +47,9 @@ from app.plugins.mediacovergenerator.services.media_source import (
     STALE_EPISODE_BATCHES,
     CandidateSelector,
     clear_numbered_images,
+    fetch_items_by_ids,
     get_server_adapter,
+    resolve_builtin_library_profile,
     get_server_libraries,
     image_sets,
     parse_title_config,
@@ -946,7 +948,9 @@ class CoverOrchestrator:
         for idx, source in enumerate(chosen, start=1):
             shutil.copy(source, work_dir / f"{idx}.jpg")
 
-    def get_title_from_config(self, library_name: str) -> Tuple[str, str, Optional[str]]:
+    def get_title_from_config(
+        self, library_name: str, collection_type: str = ""
+    ) -> Tuple[str, str, Optional[str]]:
         title_config, _ = parse_title_config(self.plugin._title_config or "")
         target = str(library_name).strip()
         match = title_config.get(str(library_name))
@@ -956,7 +960,9 @@ class CoverOrchestrator:
                     match = values
                     break
         if match is None:
-            return library_name, "", None
+            # 未手动配置的库自动套用内置中文/英文媒体库副标题与配色字典
+            main_t, sub_t, auto_color = resolve_builtin_library_profile(library_name, collection_type)
+            return main_t or library_name, sub_t, auto_color
         return (
             match[0] or library_name,
             match[1] if len(match) > 1 else "",
@@ -980,9 +986,20 @@ class CoverOrchestrator:
         library_id = adapter.library_id(library)
         lib_key = f"{service.name}-{library_id}"
         override = p._get_library_override(lib_key)
-        zh_title, en_title, config_bg_color = self.get_title_from_config(library_name)
+        collection_type = str(library.get("CollectionType") or "")
+        zh_title, en_title, config_bg_color = self.get_title_from_config(library_name, collection_type)
         effective_bg_color = override["bg_color"] or config_bg_color
         title = (zh_title, en_title)
+        pinned_ids = [
+            str(entry.get("id") or "").strip()
+            for entry in (override.get("pinned_items") or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ]
+        excluded_ids = {
+            str(entry.get("id") or "").strip()
+            for entry in (override.get("excluded_items") or [])
+            if isinstance(entry, dict) and entry.get("id")
+        }
 
         if p._preview_mode and p._preview_stocked:
             return self.generate_cover(service.name, library_name, title, effective_bg_color, bool(override["bg_color"]))
@@ -1002,9 +1019,51 @@ class CoverOrchestrator:
                 sort_override=override["sort_by"],
                 bg_color=effective_bg_color,
                 force_bg_color=bool(override["bg_color"]),
+                pinned_ids=pinned_ids,
+                excluded_ids=excluded_ids,
             )
         p._preview_stocked = p._preview_mode and bool(image_data)
         return image_data
+
+    @staticmethod
+    def _is_excluded_item(item: Dict[str, Any], excluded_ids: set) -> bool:
+        if not excluded_ids:
+            return False
+        iid = str(item.get("Id") or "").strip()
+        sid = str(item.get("SeriesId") or "").strip()
+        return (iid in excluded_ids) or (bool(sid) and sid in excluded_ids)
+
+    def _prepare_pinned_items(
+        self,
+        selector: CandidateSelector,
+        service: Any,
+        pinned_ids: List[str],
+        excluded_ids: set,
+    ) -> List[Dict[str, Any]]:
+        """拉取单库钉选的代表作并保留用户顺序，运行构图/人脸取景评估但不因低分淘汰。"""
+        clean_ids = [iid for iid in pinned_ids if iid and iid not in excluded_ids]
+        if not clean_ids:
+            return []
+        fetched = fetch_items_by_ids(service, clean_ids)
+        if not fetched:
+            return []
+        info = style_info(selector.style_index)
+        s_idx = None if selector.preview_mode else info.index
+        ready: List[Dict[str, Any]] = []
+        for item in fetched:
+            if selector.stop_event.is_set():
+                break
+            if not selector.material_urls(item):
+                continue
+            try:
+                selector._assess_item(item, info.poster, s_idx)
+            except Exception:
+                pass
+            ready.append(item)
+        if ready:
+            names = "、".join(str(x.get("Name") or x.get("Id")) for x in ready[:4])
+            logger.info(f"媒体库 {selector.library.get('Name')} 启用 {len(ready)} 个钉选代表作：{names}")
+        return ready
 
     def _generate_from_server(
         self,
@@ -1015,6 +1074,8 @@ class CoverOrchestrator:
         sort_override: str = "",
         bg_color: Optional[str] = None,
         force_bg_color: bool = False,
+        pinned_ids: Optional[List[str]] = None,
+        excluded_ids: Optional[set] = None,
     ):
         p = self.plugin
         required_items = p._get_required_items()
@@ -1035,9 +1096,21 @@ class CoverOrchestrator:
 
         if library_type == LIVE_TV_TYPE:
             return self._handle_live_tv(selector, service, library, title, required_items, bg_color, force_bg_color)
+        ex_set = set(excluded_ids or ())
+        pin_list = list(pinned_ids or ())
         if library_type in ("boxsets", "playlists"):
             return self._handle_collection_library(
-                selector, service, library, library_id, library_type, title, required_items, bg_color, force_bg_color
+                selector,
+                service,
+                library,
+                library_id,
+                library_type,
+                title,
+                required_items,
+                bg_color,
+                force_bg_color,
+                pinned_ids=pin_list,
+                excluded_ids=ex_set,
             )
 
         include_types = (
@@ -1087,12 +1160,27 @@ class CoverOrchestrator:
                     break
                 offset += 50
 
-        if not items:
-            p._failure_reason = "媒体库里没有可用的图片"
+        if ex_set:
+            items = [item for item in items if not self._is_excluded_item(item, ex_set)]
+
+        pinned_ready = self._prepare_pinned_items(selector, service, pin_list, ex_set)
+        pinned_id_set = {str(item.get("Id") or "") for item in pinned_ready}
+        if pinned_id_set:
+            items = [
+                item for item in items
+                if str(item.get("Id") or "") not in pinned_id_set
+                and str(item.get("SeriesId") or "") not in pinned_id_set
+            ]
+
+        if not items and not pinned_ready:
+            p._failure_reason = "媒体库里没有可用的图片（可能已被排除名单过滤）" if ex_set else "媒体库里没有可用的图片"
             return False
         if effective_sort == "Random" and not p._monitor_sort:
             items.sort(key=lambda item: 0 if all(image_sets(item)) else 1)
-        chosen = selector.choose_items(items[:pool_size], required_items, keep_order)
+
+        remaining = max(0, required_items - len(pinned_ready))
+        extra_chosen = selector.choose_items(items[:pool_size], remaining, keep_order) if (remaining > 0 and items) else []
+        chosen = (pinned_ready + extra_chosen)[:required_items]
         return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg_color)
 
     def _handle_live_tv(
@@ -1123,9 +1211,22 @@ class CoverOrchestrator:
         return self._finish_grid_image(selector, service, library, title, valid_items[:required], bg_color, force_bg)
 
     def _handle_collection_library(
-        self, selector: CandidateSelector, service: Any, library: Dict[str, Any], library_id, lib_type, title, required: int, bg_color, force_bg
+        self,
+        selector: CandidateSelector,
+        service: Any,
+        library: Dict[str, Any],
+        library_id,
+        lib_type,
+        title,
+        required: int,
+        bg_color,
+        force_bg,
+        *,
+        pinned_ids: Optional[List[str]] = None,
+        excluded_ids: Optional[set] = None,
     ):
         p = self.plugin
+        ex_set = set(excluded_ids or ())
         include_types = "BoxSet,Movie" if lib_type == "boxsets" else "Playlist,Movie,Series,Episode,Audio"
         groups = selector.get_items_batch(library_id, include_types=include_types)
         pool_size = min(SELECTION_POOL_MAX, required * SELECTION_POOL_FACTOR)
@@ -1136,10 +1237,18 @@ class CoverOrchestrator:
                     break
                 children = selector.get_items_batch(grp["Id"], include_types=include_types)
                 valid_items.extend(selector.filter_valid_items(children))
-        if not valid_items:
+        if ex_set:
+            valid_items = [item for item in valid_items if not self._is_excluded_item(item, ex_set)]
+        pinned_ready = self._prepare_pinned_items(selector, service, list(pinned_ids or ()), ex_set)
+        pinned_id_set = {str(item.get("Id") or "") for item in pinned_ready}
+        if pinned_id_set:
+            valid_items = [item for item in valid_items if str(item.get("Id") or "") not in pinned_id_set]
+        if not valid_items and not pinned_ready:
             p._failure_reason = "媒体库里没有可用的图片"
             return False
-        chosen = selector.choose_items(valid_items[:pool_size], required, False)
+        remaining = max(0, required - len(pinned_ready))
+        extra = selector.choose_items(valid_items[:pool_size], remaining, False) if (remaining > 0 and valid_items) else []
+        chosen = (pinned_ready + extra)[:required]
         return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg)
 
     def _finish_grid_image(
