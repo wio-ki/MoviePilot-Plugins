@@ -25,6 +25,7 @@ from app.sdk.media import MediaInfo
 from app.plugins.mediacovergenerator.config_store import (
     get_cover_style_parts,
     optional_number,
+    sanitize_rotate_styles,
     to_number,
     update_cover_history,
 )
@@ -156,21 +157,45 @@ class CoverOrchestrator:
     # 风格轮换
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _next_rotation_index(current_index: int, pool: List[int]) -> int:
+        """在指定轮换池内计算下一款风格编号；pool 为空时按 1..STYLE_COUNT 全量循环。"""
+        if not pool:
+            return current_index % STYLE_COUNT + 1
+        if current_index in pool:
+            return pool[(pool.index(current_index) + 1) % len(pool)]
+        if pool == sorted(pool):
+            return next((idx for idx in pool if idx > current_index), pool[0])
+        return pool[0]
+
     def rotate_styles_once(self) -> Tuple[str, int]:
         p = self.plugin
+        pool = sanitize_rotate_styles(getattr(p, "_rotate_styles", None))
         variant, index = p._get_cover_style_parts()
-        next_index = index % STYLE_COUNT + 1
+        next_index = self._next_rotation_index(index, pool)
         p._cover_style = f"{variant}_{next_index}"
         p._cover_style_base = f"static_{next_index}"
         p._cover_style_variant = variant
         p._update_config()
         styles = {}
+        rotated_libs = 0
+        skipped_locked = 0
         for key, st in p._library_styles.items():
+            if p._get_library_override(key).get("locked"):
+                styles[key] = st
+                skipped_locked += 1
+                continue
             own_variant, own_index = get_cover_style_parts(st)
-            styles[key] = f"{own_variant}_{own_index % STYLE_COUNT + 1}"
+            styles[key] = f"{own_variant}_{self._next_rotation_index(own_index, pool)}"
+            rotated_libs += 1
         p.save_data("library_styles", styles)
         p._library_styles = styles
-        logger.info(f"轮换风格：默认使用「{style_info(next_index).name}」，{len(styles)} 个独享库各进一款")
+        pool_desc = f"自选 {len(pool)} 款 {pool}" if pool else f"全量 1-{STYLE_COUNT}"
+        lock_desc = f"，跳过 {skipped_locked} 个锁定库" if skipped_locked else ""
+        logger.info(
+            f"轮换风格（{pool_desc}）：默认使用「{style_info(next_index).name}」，"
+            f"{rotated_libs} 个独享库各进一款{lock_desc}"
+        )
         return p._cover_style, next_index
 
     # ------------------------------------------------------------------

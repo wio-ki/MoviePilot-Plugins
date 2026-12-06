@@ -195,14 +195,22 @@ const slateFields = computed(() => {
   const libsValue = libraries.value.length
     ? `${state.value.library_active} / ${libraries.value.length}` + (ownStyleCount.value ? ` · ${ownStyleCount.value} 个独享` : '')
     : '—'
+  const rotatePool = Array.isArray(state.value.rotate_styles) ? state.value.rotate_styles : []
+  const rotatePoolNames = rotatePool
+    .map(idx => {
+      const entry = styles.value.find(item => item.index === Number(idx))
+      return `${String(idx).padStart(2, '0')} ${entry ? entry.name : `风格 ${idx}`}`
+    })
+    .join('、')
+  const rotateScope = rotatePool.length ? `自选 ${rotatePool.length} 款` : `全量 ${state.value.style_count || 16} 款`
   const rotateValue = state.value.rotate_style
-    ? (state.value.cron ? '每次定时更新换下一款' : '已开启，未设 Cron')
-    : '未开启'
+    ? (state.value.cron ? `${rotateScope}轮换` : `已开启（${rotateScope}），未设 Cron`)
+    : (rotatePool.length ? `未开启定时 · 手动池 ${rotatePool.length} 款` : '未开启')
   return [
     { label: '默认风格', value: formatStyleLabel(state.value.style_index, state.value.style_variant) },
     { label: '媒体库', value: libsValue },
     { label: '上次运行', value: state.value.last_run_text || '尚未运行' },
-    { label: '定时轮换', value: rotateValue },
+    { label: '定时轮换', value: rotateValue, title: rotatePoolNames ? `${rotateValue}：${rotatePoolNames}` : rotateValue },
   ]
 })
 
@@ -817,7 +825,7 @@ async function handleApplyThemePack(pack, generate = false) {
 const QUICK_AI_PROMPTS = [
   '把全部媒体库换成导演全能混搭并立即生成',
   '把电影库封面首位钉选《星际穿越》并重新生成',
-  '把动漫库锁定，其余媒体库开启每天凌晨 3 点轮换风格',
+  '把动漫库锁定，其余库每天凌晨 3 点只在巨幕、焦距、叠影、胶卷里轮换',
 ]
 
 async function copyPromptText(text) {
@@ -1443,7 +1451,7 @@ onBeforeUnmount(() => {
         <div class="mcg-slate">
           <div v-for="field in slateFields" :key="field.label" class="mcg-field">
             <div class="mcg-field-label">{{ field.label }}</div>
-            <div class="mcg-field-value" :title="field.value">{{ field.value }}</div>
+            <div class="mcg-field-value" :title="field.title || field.value">{{ field.value }}</div>
           </div>
         </div>
       </section>

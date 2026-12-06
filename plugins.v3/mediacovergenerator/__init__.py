@@ -51,6 +51,7 @@ from app.plugins.mediacovergenerator.config_store import (
     import_preset_bundle,
     resolve_cover_style_ui,
     sanitize_library_override,
+    sanitize_rotate_styles,
     serialize_plugin_config,
 )
 from app.plugins.mediacovergenerator.constants import (
@@ -91,6 +92,7 @@ from app.plugins.mediacovergenerator.models import (
     PresetExportData,
     PresetImportRequest,
     QuickSetupRequest,
+    RotateStylesRequest,
     SelectStyleRequest,
     SetCoverStyleRequest,
     SetStyleVariantRequest,
@@ -178,6 +180,7 @@ class MediaCoverGenerator(_PluginBase):
     _cron: Optional[str] = ""
     _delay = 60
     _rotate_style = False
+    _rotate_styles: List[int] = []
     _servers: Optional[Dict[str, Any]] = None
     _selected_servers: List[str] = []
     _all_libraries: List[Dict[str, str]] = []
@@ -306,6 +309,7 @@ class MediaCoverGenerator(_PluginBase):
 
         self._library_styles = self._load_library_styles()
         self._library_overrides = self._load_library_overrides()
+        self._rotate_styles = []
         dirty = apply_config_to_plugin(self, config)
 
         if self._clean_images:
@@ -981,14 +985,32 @@ class MediaCoverGenerator(_PluginBase):
             data=ActionResultData(),
         )
 
-    def api_rotate_styles(self) -> schemas.Response[ActionResultData]:
+    def api_rotate_styles(
+        self, payload: Optional[RotateStylesRequest] = Body(default=None), generate: bool = False
+    ) -> schemas.Response[ActionResultData]:
         if self._orchestrator.is_running():
             return schemas.Response(success=False, message="当前有封面生成任务正在运行，暂无法轮换风格")
+        req = payload if isinstance(payload, RotateStylesRequest) else None
+        eff_generate = req.generate if req is not None else generate
+        if req is not None and req.rotate_styles is not None:
+            self._rotate_styles = sanitize_rotate_styles(req.rotate_styles)
         new_style, new_index = self._orchestrator.rotate_styles_once()
         self._publish_event("state_changed", {"reason": "rotate_styles", "style": new_style})
+        pool = sanitize_rotate_styles(self._rotate_styles)
+        scope = f"（自选 {len(pool)} 款循环）" if pool else ""
+        msg = f"已轮换至 {new_index:02d} {style_info(new_index).name}{scope}"
+        if eff_generate:
+            error = self._orchestrator.start_generation()
+            if error:
+                return schemas.Response(
+                    success=True,
+                    message=f"{msg}，但启动生成失败：{error}",
+                    data=ActionResultData(rotated_style=new_style),
+                )
+            msg += "，已开始在后台生成"
         return schemas.Response(
             success=True,
-            message=f"已轮换至 {new_index:02d} {style_info(new_index).name}",
+            message=msg,
             data=ActionResultData(rotated_style=new_style),
         )
 
@@ -1775,6 +1797,7 @@ class MediaCoverGenerator(_PluginBase):
             "asset_base": self._asset_base(),
             "static_asset_base": self._static_example_base(),
             "rotate_style": bool(self._rotate_style),
+            "rotate_styles": sanitize_rotate_styles(self._rotate_styles),
             "cron": self._cron or "",
             "anonymous": True,
             "local_preview": local_preview,
@@ -1841,6 +1864,10 @@ class MediaCoverGenerator(_PluginBase):
                     "server_items": [{"title": name, "value": name} for name in names],
                     "server_hint": (self._server_hint() if not configs else "") or "支持 Emby、Jellyfin 和极影视",
                     "style_count": STYLE_COUNT,
+                    "style_options": [
+                        {"title": f"{entry.index:02d} {entry.name}", "value": entry.index}
+                        for entry in sorted(STYLE_CATALOG, key=lambda x: x.index)
+                    ],
                 })
                 if include_config:
                     data["saved_config"] = self.get_config(self._instance_id()) or {}

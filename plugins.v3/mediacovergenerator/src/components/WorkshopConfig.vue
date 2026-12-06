@@ -89,6 +89,8 @@ const meta = ref({
   static_asset_base: '',
   server_items: [],
   server_hint: '支持 Emby、Jellyfin 和极影视',
+  style_count: 16,
+  style_options: [],
   library_items: [],
   title_example: '',
   zh_font_items: [],
@@ -105,6 +107,7 @@ const draft = reactive({
   notify: false,
   cron: '',
   rotate_style: false,
+  rotate_styles: [],
   delay: 60,
   selected_servers: [],
   include_libraries: [],
@@ -154,6 +157,20 @@ function parseStyleIndex(baseValue, coverStyleValue) {
   return 1
 }
 
+function normalizeRotateStyles(raw) {
+  const maxIndex = Number(meta.value.style_count || meta.value.styles?.length || 16)
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const result = []
+  for (const entry of raw) {
+    const num = Number(entry)
+    if (!Number.isInteger(num) || num < 1 || num > maxIndex || seen.has(num)) continue
+    seen.add(num)
+    result.push(num)
+  }
+  return result
+}
+
 function hydrateDraft(sourceConfig) {
   const merged = { ...(meta.value.default_model || {}), ...(sourceConfig || {}) }
   for (const key of Object.keys(draft)) {
@@ -166,6 +183,7 @@ function hydrateDraft(sourceConfig) {
     : typeof draft.selected_servers === 'string' && draft.selected_servers.trim() ? [draft.selected_servers] : []
   draft.title_config = typeof draft.title_config === 'string' ? draft.title_config : ''
   draft.include_libraries = Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : []
+  draft.rotate_styles = normalizeRotateStyles(draft.rotate_styles)
   if (!draft.cover_style_variant || !['animated', 'static'].includes(draft.cover_style_variant)) {
     draft.cover_style_variant = String(draft.cover_style || '').startsWith('static_') ? 'static' : 'animated'
   }
@@ -193,6 +211,23 @@ const librarySelectItems = computed(() => {
   const items = filteredLibraryItems.value
   const known = new Set(items.map(item => item.value))
   return [...items, ...draft.include_libraries.filter(value => !known.has(value)).map(value => ({ title: value, value }))]
+})
+
+const rotateStyleSelectItems = computed(() => {
+  if (Array.isArray(meta.value.style_options) && meta.value.style_options.length) {
+    return meta.value.style_options
+  }
+  if (Array.isArray(meta.value.styles) && meta.value.styles.length) {
+    return meta.value.styles.map(entry => ({
+      title: `${String(entry.index).padStart(2, '0')} ${entry.name}`,
+      value: Number(entry.index),
+    }))
+  }
+  const count = Number(meta.value.style_count || 16)
+  return Array.from({ length: count }, (_, idx) => ({
+    title: `${String(idx + 1).padStart(2, '0')} 风格 ${idx + 1}`,
+    value: idx + 1,
+  }))
 })
 
 const cronError = computed(() => {
@@ -287,6 +322,7 @@ function buildCompleteConfig() {
     selected_servers: Array.isArray(draft.selected_servers) ? [...draft.selected_servers] : [],
     title_config: String(draft.title_config ?? ''),
     include_libraries: Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : [],
+    rotate_styles: normalizeRotateStyles(draft.rotate_styles),
   }
   for (const key of NULLABLE_NUMERIC_KEYS) {
     normalized[key] = toOptionalNumber(draft[key])
@@ -652,9 +688,28 @@ onMounted(() => {
               <VSwitch
                 v-model="draft.rotate_style"
                 label="定时轮换风格"
-                :hint="`每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.style_count || 16} 款循环`"
+                :hint="draft.rotate_styles.length
+                  ? `每次定时更新，将在已选的 ${draft.rotate_styles.length} 款风格之间循环`
+                  : `每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.style_count || 16} 款循环`"
                 persistent-hint
                 :color="SWITCH_COLOR"
+              />
+            </VCol>
+            <VCol v-if="draft.rotate_style || draft.rotate_styles.length" cols="12" md="6">
+              <VSelect
+                v-model="draft.rotate_styles"
+                label="轮换风格范围"
+                :items="rotateStyleSelectItems"
+                :hint="`留空则全部 ${meta.style_count || 16} 款循环；可自由多选，也可让「咔嗒」AI 一句话配置`"
+                persistent-hint
+                multiple
+                chips
+                closable-chips
+                clearable
+                prepend-inner-icon="mdi-palette-swatch-outline"
+                density="comfortable"
+                variant="outlined"
+                :color="ACCENT"
               />
             </VCol>
           </VRow>

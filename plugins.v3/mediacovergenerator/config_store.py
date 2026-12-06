@@ -34,6 +34,7 @@ EXPORTABLE_CONFIG_KEYS = (
     "notify",
     "cron",
     "rotate_style",
+    "rotate_styles",
     "delay",
     "sort_by",
     "title_config",
@@ -130,6 +131,41 @@ def get_cover_style_parts(style: Optional[str], fallback: str = "animated_1") ->
     return variant, max(1, min(STYLE_COUNT, index))
 
 
+def sanitize_rotate_styles(raw: Any) -> List[int]:
+    """规范化自定义轮换风格编号列表（去重保序，仅保留 1..STYLE_COUNT；空列表表示全量轮换）。"""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, str):
+        items: List[Any] = [part.strip() for part in re.split(r"[,，、\s]+", raw.strip()) if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+
+    result: List[int] = []
+    seen = set()
+    for entry in items:
+        if isinstance(entry, bool):
+            continue
+        num: Optional[int] = None
+        if isinstance(entry, int):
+            num = entry
+        elif isinstance(entry, float) and entry.is_integer():
+            num = int(entry)
+        elif isinstance(entry, str):
+            text = entry.strip()
+            if text.isdigit():
+                num = int(text)
+            else:
+                match = re.fullmatch(r"(?:animated|static|style)_(\d{1,2})", text, re.IGNORECASE)
+                if match:
+                    num = int(match.group(1))
+        if num is not None and 1 <= num <= STYLE_COUNT and num not in seen:
+            seen.add(num)
+            result.append(num)
+    return result
+
+
 def _sanitize_media_items(raw: Any, limit: int) -> List[Dict[str, str]]:
     """规范化单库钉选或排除的媒体条目列表（按 ID 去重并裁剪长度）。"""
     if not isinstance(raw, list):
@@ -196,6 +232,7 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._notify = bool(cfg.get("notify", False))
         plugin._cron = cfg.get("cron") or ""
         plugin._rotate_style = bool(cfg.get("rotate_style", False))
+        plugin._rotate_styles = sanitize_rotate_styles(cfg.get("rotate_styles"))
         plugin._delay = clamp_value(to_number(cfg.get("delay"), 60, int), 0, 3600, 60, "delay", int)
         plugin._selected_servers = list(cfg.get("selected_servers") or [])
         plugin._include_libraries = list(cfg.get("include_libraries") or [])
@@ -317,6 +354,7 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
         "notify": bool(plugin._notify),
         "cron": plugin._cron or "",
         "rotate_style": bool(plugin._rotate_style),
+        "rotate_styles": sanitize_rotate_styles(getattr(plugin, "_rotate_styles", None)),
         "delay": int(plugin._delay or 60),
         "selected_servers": list(plugin._selected_servers or []),
         "include_libraries": list(plugin._include_libraries or []),
