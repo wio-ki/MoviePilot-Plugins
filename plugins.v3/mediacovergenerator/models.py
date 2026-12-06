@@ -96,6 +96,7 @@ class LibraryOverrideRequest(BaseModel):
     custom_dir: str = Field(default="", max_length=512)
     pinned_items: Optional[List[PinnedMediaItem]] = None
     excluded_items: Optional[List[PinnedMediaItem]] = None
+    rotate_styles: Optional[List[int]] = None
 
 
 class ApplyThemePackRequest(BaseModel):
@@ -209,6 +210,7 @@ class LibraryOverrideItem(BaseModel):
     custom_dir: str = ""
     pinned_items: List[PinnedMediaItem] = Field(default_factory=list)
     excluded_items: List[PinnedMediaItem] = Field(default_factory=list)
+    rotate_styles: List[int] = Field(default_factory=list)
 
 
 class ThemePackItem(BaseModel):

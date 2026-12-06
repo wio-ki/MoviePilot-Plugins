@@ -65,6 +65,50 @@ class AgentBusinessService:
             return None, f"未识别轮换风格：{'、'.join(invalid)}。可选风格：{available}"
         return resolved, None
 
+    def _apply_library_rotate_styles_map(
+        self, mapping: Any, *, auto_enable: bool = True
+    ) -> Tuple[List[str], Optional[str]]:
+        """校验并批量保存多个媒体库的独立轮换风格范围。"""
+        p = self.plugin
+        if not isinstance(mapping, dict) or not mapping:
+            return [], "library_rotate_styles 必须为非空对象，格式如 {'电影': ['1', '3', '5'], '日漫': ['2', '3', '8']}。"
+
+        validated: List[Tuple[str, str, List[int]]] = []
+        for lib_query, raw_styles in mapping.items():
+            lib_name = str(lib_query or "").strip()
+            resolved_key = p._resolve_library_key_by_name(lib_name)
+            if not resolved_key:
+                names = "、".join((item.get("library") or item["name"]) for item in p._all_libraries) or "无"
+                return [], f"未找到名为「{lib_name}」的媒体库。可用媒体库：{names}"
+            parsed_pool, err = self._parse_rotate_styles_input(raw_styles)
+            if err:
+                return [], f"媒体库「{lib_name}」的轮换范围无效：{err}"
+            lib_label = next(
+                (item.get("library") or item["name"] for item in p._all_libraries if item["value"] == resolved_key),
+                lib_name,
+            )
+            validated.append((resolved_key, lib_label, parsed_pool or []))
+
+        notices: List[str] = []
+        any_non_empty = False
+        for lib_key, lib_label, pool in validated:
+            ov = p._get_library_override(lib_key)
+            ov["rotate_styles"] = pool
+            p._save_library_override(lib_key, ov)
+            if pool:
+                any_non_empty = True
+                labels = "、".join(f"{idx:02d} {style_info(idx).name}" for idx in pool)
+                notices.append(f"「{lib_label}」独立轮换={labels}")
+            else:
+                notices.append(f"「{lib_label}」已清除独立轮换池（恢复跟随全局）")
+
+        if auto_enable and any_non_empty and not p._rotate_style:
+            p._rotate_style = True
+            p._update_config()
+            notices.append("定时轮换风格=开（已自动开启）")
+        p._publish_event("state_changed", {"reason": "library_rotate_styles"})
+        return notices, None
+
     def describe_status(
         self,
         *,
@@ -83,9 +127,15 @@ class AgentBusinessService:
         preview_meta = p._local_preview_meta()
         fmt_label = "动态 WebP" if p._animation_format == "webp" else "动态 GIF"
         rotate_pool = sanitize_rotate_styles(getattr(p, "_rotate_styles", None))
+        custom_rotate_libs = sum(
+            1
+            for ov in (getattr(p, "_library_overrides", None) or {}).values()
+            if isinstance(ov, dict) and sanitize_rotate_styles(ov.get("rotate_styles"))
+        )
+        custom_lib_suffix = f"，另有 {custom_rotate_libs} 个库设了独立轮换池" if custom_rotate_libs else ""
         rotate_summary = (
-            f"{'已开启' if p._rotate_style else '未开启'}（{self._format_rotate_pool(rotate_pool)}）"
-            if (p._rotate_style or rotate_pool)
+            f"{'已开启' if p._rotate_style else '未开启'}（全局：{self._format_rotate_pool(rotate_pool)}{custom_lib_suffix}）"
+            if (p._rotate_style or rotate_pool or custom_rotate_libs)
             else "未开启"
         )
         lines = [
@@ -120,6 +170,9 @@ class AgentBusinessService:
                     flags.append(f"点缀色={ov['bg_color']}")
                 if ov["custom_dir"]:
                     flags.append(f"素材目录={ov['custom_dir']}")
+                if ov.get("rotate_styles"):
+                    lib_pool_str = "、".join(f"{idx:02d} {style_info(idx).name}" for idx in ov["rotate_styles"])
+                    flags.append(f"独立轮换={lib_pool_str}")
                 flag_str = f" [{'、'.join(flags)}]" if flags else ""
                 st_str = f" | 最近：{st.get('time', '')} {st.get('outcome', '')}" if st else ""
                 lines.append(f"- {item.get('library') or item['name']}（{item['server']}）：{style_desc}{flag_str}{st_str}")
@@ -172,6 +225,7 @@ class AgentBusinessService:
         custom_dir: Optional[str] = None,
         batch_action: Optional[str] = None,
         rotate_styles: Optional[List[str]] = None,
+        library_rotate_styles: Optional[Dict[str, List[str]]] = None,
         theme_pack: Optional[str] = None,
         generate: bool = False,
         pin_titles: Optional[List[str]] = None,
@@ -188,19 +242,33 @@ class AgentBusinessService:
             res = p.api_apply_theme_pack(pack_id=pack["id"], generate=bool(generate))
             return res.message or f"已套用主题「{pack['name']}」"
 
-        rotate_pool_notice = ""
-        if rotate_styles is not None:
-            parsed_pool, err = self._parse_rotate_styles_input(rotate_styles)
+        rotate_notices: List[str] = []
+        if library_rotate_styles is not None:
+            lib_notices, err = self._apply_library_rotate_styles_map(library_rotate_styles, auto_enable=True)
             if err:
                 return err
-            p._rotate_styles = parsed_pool or []
-            if p._rotate_styles and not p._rotate_style:
-                p._rotate_style = True
-                rotate_pool_notice = f"已设置轮换范围为{self._format_rotate_pool(p._rotate_styles)}并开启定时轮换"
+            rotate_notices.extend(lib_notices)
+
+        if rotate_styles is not None:
+            if library_name:
+                lib_notices, err = self._apply_library_rotate_styles_map({library_name: rotate_styles}, auto_enable=True)
+                if err:
+                    return err
+                rotate_notices.extend(lib_notices)
             else:
-                rotate_pool_notice = f"已设置轮换范围为{self._format_rotate_pool(p._rotate_styles)}"
-            p._update_config()
-            p._publish_event("state_changed", {"reason": "rotate_styles_pool"})
+                parsed_pool, err = self._parse_rotate_styles_input(rotate_styles)
+                if err:
+                    return err
+                p._rotate_styles = parsed_pool or []
+                if p._rotate_styles and not p._rotate_style:
+                    p._rotate_style = True
+                    rotate_notices.append(f"已设置全局轮换范围为{self._format_rotate_pool(p._rotate_styles)}并开启定时轮换")
+                else:
+                    rotate_notices.append(f"已设置全局轮换范围为{self._format_rotate_pool(p._rotate_styles)}")
+                p._update_config()
+                p._publish_event("state_changed", {"reason": "rotate_styles_pool"})
+
+        rotate_pool_notice = "；".join(rotate_notices)
 
         if batch_action:
             act = str(batch_action).strip().lower()
@@ -221,7 +289,6 @@ class AgentBusinessService:
             [
                 style_index is not None,
                 variant is not None,
-                library_name,
                 reset_to_default,
                 locked is not None,
                 sort_by is not None,
@@ -459,6 +526,12 @@ class AgentBusinessService:
             if p._rotate_styles and "rotate_style" not in updates and not p._rotate_style:
                 p._rotate_style = True
                 changes.append("定时轮换风格=开（已自动开启）")
+        if "library_rotate_styles" in updates:
+            auto_en = "rotate_style" not in updates
+            lib_notices, err = self._apply_library_rotate_styles_map(updates["library_rotate_styles"], auto_enable=auto_en)
+            if err:
+                return err
+            changes.extend(lib_notices)
         if "delay" in updates:
             p._delay = max(0, min(3600, int(updates["delay"])))
             changes.append(f"入库延迟={p._delay}秒")

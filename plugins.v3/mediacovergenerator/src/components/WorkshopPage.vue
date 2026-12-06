@@ -202,15 +202,23 @@ const slateFields = computed(() => {
       return `${String(idx).padStart(2, '0')} ${entry ? entry.name : `风格 ${idx}`}`
     })
     .join('、')
+  const customRotateLibs = libraries.value.filter(item => Array.isArray(item.override?.rotate_styles) && item.override.rotate_styles.length)
+  const customRotateSummary = customRotateLibs.length ? ` · ${customRotateLibs.length} 库独立池` : ''
+  const customRotateDetail = customRotateLibs
+    .map(item => `${item.name}(${item.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('/')})`)
+    .join('；')
   const rotateScope = rotatePool.length ? `自选 ${rotatePool.length} 款` : `全量 ${state.value.style_count || 16} 款`
   const rotateValue = state.value.rotate_style
-    ? (state.value.cron ? `${rotateScope}轮换` : `已开启（${rotateScope}），未设 Cron`)
-    : (rotatePool.length ? `未开启定时 · 手动池 ${rotatePool.length} 款` : '未开启')
+    ? (state.value.cron ? `${rotateScope}轮换${customRotateSummary}` : `已开启（${rotateScope}${customRotateSummary}），未设 Cron`)
+    : (rotatePool.length || customRotateLibs.length ? `未开启定时 · 已配自选池${customRotateSummary}` : '未开启')
+  const rotateTitleParts = [rotateValue]
+  if (rotatePoolNames) rotateTitleParts.push(`全局：${rotatePoolNames}`)
+  if (customRotateDetail) rotateTitleParts.push(`单库：${customRotateDetail}`)
   return [
     { label: '默认风格', value: formatStyleLabel(state.value.style_index, state.value.style_variant) },
     { label: '媒体库', value: libsValue },
     { label: '上次运行', value: state.value.last_run_text || '尚未运行' },
-    { label: '定时轮换', value: rotateValue, title: rotatePoolNames ? `${rotateValue}：${rotatePoolNames}` : rotateValue },
+    { label: '定时轮换', value: rotateValue, title: rotateTitleParts.join(' | ') },
   ]
 })
 

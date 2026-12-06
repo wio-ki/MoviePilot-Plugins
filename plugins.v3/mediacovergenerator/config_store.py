@@ -214,6 +214,7 @@ def sanitize_library_override(payload: Dict[str, Any]) -> Dict[str, Any]:
         "custom_dir": str(payload.get("custom_dir") or "").strip()[:512],
         "pinned_items": pinned,
         "excluded_items": excluded,
+        "rotate_styles": sanitize_rotate_styles(payload.get("rotate_styles")),
     }
 
 

@@ -997,7 +997,17 @@ class MediaCoverGenerator(_PluginBase):
         new_style, new_index = self._orchestrator.rotate_styles_once()
         self._publish_event("state_changed", {"reason": "rotate_styles", "style": new_style})
         pool = sanitize_rotate_styles(self._rotate_styles)
-        scope = f"（自选 {len(pool)} 款循环）" if pool else ""
+        custom_lib_count = sum(
+            1
+            for ov in (self._library_overrides or {}).values()
+            if isinstance(ov, dict) and sanitize_rotate_styles(ov.get("rotate_styles"))
+        )
+        scope_parts = []
+        if pool:
+            scope_parts.append(f"自选 {len(pool)} 款循环")
+        if custom_lib_count:
+            scope_parts.append(f"含 {custom_lib_count} 个独立轮换库")
+        scope = f"（{'，'.join(scope_parts)}）" if scope_parts else ""
         msg = f"已轮换至 {new_index:02d} {style_info(new_index).name}{scope}"
         if eff_generate:
             error = self._orchestrator.start_generation()
@@ -1024,6 +1034,8 @@ class MediaCoverGenerator(_PluginBase):
             raw["pinned_items"] = existing.get("pinned_items") or []
         if payload.excluded_items is None:
             raw["excluded_items"] = existing.get("excluded_items") or []
+        if payload.rotate_styles is None:
+            raw["rotate_styles"] = existing.get("rotate_styles") or []
         saved = self._save_library_override(key, raw)
         self._publish_event("state_changed", {"reason": "library_override", "library": key})
         return schemas.Response(

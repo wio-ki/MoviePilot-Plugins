@@ -45,6 +45,7 @@ const form = reactive({
   custom_dir: '',
   pinned_items: [],
   excluded_items: [],
+  rotate_styles: [],
 })
 
 function hasOverride(lib) {
@@ -55,7 +56,8 @@ function hasOverride(lib) {
     || ov.bg_color
     || ov.custom_dir
     || (ov.pinned_items && ov.pinned_items.length)
-    || (ov.excluded_items && ov.excluded_items.length),
+    || (ov.excluded_items && ov.excluded_items.length)
+    || (ov.rotate_styles && ov.rotate_styles.length),
   )
 }
 
@@ -71,8 +73,28 @@ function toggleOverrideEditor(lib) {
   form.custom_dir = ov.custom_dir || ''
   form.pinned_items = Array.isArray(ov.pinned_items) ? ov.pinned_items.map(x => ({ ...x })) : []
   form.excluded_items = Array.isArray(ov.excluded_items) ? ov.excluded_items.map(x => ({ ...x })) : []
+  form.rotate_styles = Array.isArray(ov.rotate_styles) ? ov.rotate_styles.map(Number).filter(n => Number.isInteger(n) && n >= 1) : []
   editingKey.value = lib.key
   props.host.haptic('light')
+}
+
+function styleShortName(index) {
+  const num = Number(index)
+  const entry = (props.state?.styles || []).find(item => Number(item.index) === num)
+  return `${String(num).padStart(2, '0')} ${entry ? entry.name : `风格 ${num}`}`
+}
+
+function addRotateStyle(event) {
+  const num = Number(event?.target?.value)
+  if (Number.isInteger(num) && num >= 1 && !form.rotate_styles.includes(num)) {
+    form.rotate_styles.push(num)
+    props.host.haptic('light')
+  }
+  if (event?.target) event.target.value = ''
+}
+
+function removeRotateStyle(index) {
+  form.rotate_styles = form.rotate_styles.filter(n => n !== index)
 }
 
 function movePinToFront(index) {
@@ -123,6 +145,7 @@ async function submitOverride(lib) {
       custom_dir: String(form.custom_dir || '').trim(),
       pinned_items: form.pinned_items.map(x => ({ id: x.id, name: x.name, year: x.year || '', type: x.type || '' })),
       excluded_items: form.excluded_items.map(x => ({ id: x.id, name: x.name, year: x.year || '', type: x.type || '' })),
+      rotate_styles: form.rotate_styles.map(Number).filter(n => Number.isInteger(n) && n >= 1),
     })
     if (ok) editingKey.value = ''
   } finally {
@@ -316,6 +339,14 @@ async function uploadForLibrary(lib) {
                 <span v-if="lib.override?.excluded_items?.length" class="mcg-chip" :title="lib.override.excluded_items.map(x => x.name).join('、')">
                   <VIcon icon="mdi-eye-off-outline" size="12" aria-hidden="true" />
                   <span>排除 {{ lib.override.excluded_items.length }}</span>
+                </span>
+                <span
+                  v-if="lib.override?.rotate_styles?.length"
+                  class="mcg-chip mcg-chip--accent"
+                  :title="`独立轮换：${lib.override.rotate_styles.map(styleShortName).join(' → ')}`"
+                >
+                  <VIcon icon="mdi-autorenew" size="12" aria-hidden="true" />
+                  <span>轮换 {{ lib.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('/') }}</span>
                 </span>
               </div>
             </div>
@@ -562,8 +593,43 @@ async function uploadForLibrary(lib) {
               </div>
             </template>
 
-            <!-- 轻量选片控图：已钉选/排除状态展示 + 咔嗒 AI 托管入口 -->
+            <!-- 轻量单库控图与独立轮换：状态展示 + 咔嗒 AI 托管入口 -->
             <div class="mcg-kada-pin-bar">
+              <div class="mcg-pin-list">
+                <span class="mcg-pin-label">独立轮换：</span>
+                <span
+                  v-for="idx in form.rotate_styles"
+                  :key="idx"
+                  class="mcg-chip mcg-chip--accent mcg-pin-chip"
+                >
+                  <span>{{ styleShortName(idx) }}</span>
+                  <button type="button" class="mcg-chip-x" title="移出本库轮换" @click="removeRotateStyle(idx)">×</button>
+                </span>
+                <span v-if="!form.rotate_styles.length" class="mcg-section-note">跟随全局</span>
+                <select
+                  class="mcg-ai-chip"
+                  aria-label="为本库添加轮换风格"
+                  @change="addRotateStyle"
+                >
+                  <option value="">+ 添加风格</option>
+                  <option
+                    v-for="entry in (state.styles || []).filter(s => !form.rotate_styles.includes(Number(s.index)))"
+                    :key="entry.index"
+                    :value="entry.index"
+                  >
+                    {{ String(entry.index).padStart(2, '0') }} {{ entry.name }}
+                  </option>
+                </select>
+                <button
+                  v-if="form.rotate_styles.length"
+                  type="button"
+                  class="mcg-ai-chip"
+                  @click="form.rotate_styles = []"
+                >
+                  恢复全局
+                </button>
+              </div>
+
               <div v-if="form.pinned_items.length" class="mcg-pin-list">
                 <span class="mcg-pin-label">已钉选代表作：</span>
                 <span v-for="(item, pIdx) in form.pinned_items" :key="item.id" class="mcg-chip mcg-chip--accent mcg-pin-chip">
@@ -584,8 +650,8 @@ async function uploadForLibrary(lib) {
               <div class="mcg-kada-tip">
                 <VIcon icon="mdi-sparkles" size="14" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
                 <span>
-                  想要指定 C 位代表作或排除某部剧照？免翻片单，直接对智能助手「咔嗒」说：
-                  <strong>「把「{{ lib.name }}」封面首位钉选《片名》，排除《片名》并重新生成」</strong>
+                  想给本库单独设定轮换风格、钉选 C 位代表作或排除剧照？直接对「咔嗒」说：
+                  <strong>「把「{{ lib.name }}」设为 1、3、5 循环轮换，或首位钉选《片名》」</strong>
                 </span>
                 <button
                   type="button"

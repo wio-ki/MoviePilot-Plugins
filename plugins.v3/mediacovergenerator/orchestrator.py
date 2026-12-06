@@ -170,31 +170,57 @@ class CoverOrchestrator:
 
     def rotate_styles_once(self) -> Tuple[str, int]:
         p = self.plugin
-        pool = sanitize_rotate_styles(getattr(p, "_rotate_styles", None))
-        variant, index = p._get_cover_style_parts()
-        next_index = self._next_rotation_index(index, pool)
-        p._cover_style = f"{variant}_{next_index}"
+        global_pool = sanitize_rotate_styles(getattr(p, "_rotate_styles", None))
+        old_variant, old_index = p._get_cover_style_parts()
+        next_index = self._next_rotation_index(old_index, global_pool)
+        p._cover_style = f"{old_variant}_{next_index}"
         p._cover_style_base = f"static_{next_index}"
-        p._cover_style_variant = variant
+        p._cover_style_variant = old_variant
         p._update_config()
-        styles = {}
+
+        styles: Dict[str, str] = {}
         rotated_libs = 0
+        custom_pool_libs = 0
         skipped_locked = 0
-        for key, st in p._library_styles.items():
-            if p._get_library_override(key).get("locked"):
-                styles[key] = st
+        candidate_keys = list(p._library_styles.keys())
+        for ov_key, ov_val in (getattr(p, "_library_overrides", None) or {}).items():
+            if isinstance(ov_val, dict) and sanitize_rotate_styles(ov_val.get("rotate_styles")) and ov_key not in p._library_styles:
+                candidate_keys.append(ov_key)
+
+        for key in candidate_keys:
+            existing_style = p._library_styles.get(key)
+            ov = p._get_library_override(key)
+            if ov.get("locked"):
+                if existing_style:
+                    styles[key] = existing_style
                 skipped_locked += 1
                 continue
-            own_variant, own_index = get_cover_style_parts(st)
-            styles[key] = f"{own_variant}_{self._next_rotation_index(own_index, pool)}"
-            rotated_libs += 1
+            lib_pool = sanitize_rotate_styles(ov.get("rotate_styles"))
+            if lib_pool:
+                custom_pool_libs += 1
+                if existing_style:
+                    own_variant, own_index = get_cover_style_parts(existing_style)
+                    next_lib_index = self._next_rotation_index(own_index, lib_pool)
+                else:
+                    own_variant = old_variant
+                    next_lib_index = (
+                        self._next_rotation_index(old_index, lib_pool) if old_index in lib_pool else lib_pool[0]
+                    )
+                styles[key] = f"{own_variant}_{next_lib_index}"
+                rotated_libs += 1
+            elif existing_style:
+                own_variant, own_index = get_cover_style_parts(existing_style)
+                styles[key] = f"{own_variant}_{self._next_rotation_index(own_index, global_pool)}"
+                rotated_libs += 1
+
         p.save_data("library_styles", styles)
         p._library_styles = styles
-        pool_desc = f"自选 {len(pool)} 款 {pool}" if pool else f"全量 1-{STYLE_COUNT}"
+        pool_desc = f"自选 {len(global_pool)} 款 {global_pool}" if global_pool else f"全量 1-{STYLE_COUNT}"
+        custom_desc = f"（含 {custom_pool_libs} 个独立池库）" if custom_pool_libs else ""
         lock_desc = f"，跳过 {skipped_locked} 个锁定库" if skipped_locked else ""
         logger.info(
             f"轮换风格（{pool_desc}）：默认使用「{style_info(next_index).name}」，"
-            f"{rotated_libs} 个独享库各进一款{lock_desc}"
+            f"{rotated_libs} 个媒体库各进一款{custom_desc}{lock_desc}"
         )
         return p._cover_style, next_index
 
