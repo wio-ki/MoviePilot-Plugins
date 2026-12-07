@@ -1,5 +1,5 @@
 <script setup>
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 
 const props = defineProps({
   libraries: { type: Array, required: true },
@@ -83,6 +83,13 @@ function styleShortName(index) {
   const entry = (props.state?.styles || []).find(item => Number(item.index) === num)
   return `${String(num).padStart(2, '0')} ${entry ? entry.name : `风格 ${num}`}`
 }
+
+const rotateStyleOptions = computed(() =>
+  (props.state?.styles || []).map(entry => ({
+    title: `${String(entry.index).padStart(2, '0')} ${entry.name}`,
+    value: Number(entry.index),
+  })),
+)
 
 function addRotateStyle(event) {
   const num = Number(event?.target?.value)
@@ -495,6 +502,21 @@ async function uploadForLibrary(lib) {
                     </button>
                   </div>
                 </VCol>
+                <VCol cols="12">
+                  <VSelect
+                    v-model="form.rotate_styles"
+                    label="独立轮换风格（留空跟随全局）"
+                    :items="rotateStyleOptions"
+                    multiple
+                    chips
+                    closable-chips
+                    clearable
+                    density="compact"
+                    variant="outlined"
+                    :color="host.accentColor"
+                    hide-details
+                  />
+                </VCol>
               </VRow>
             </template>
 
@@ -595,7 +617,7 @@ async function uploadForLibrary(lib) {
 
             <!-- 轻量单库控图与独立轮换：状态展示 + 咔嗒 AI 托管入口 -->
             <div class="mcg-kada-pin-bar">
-              <div class="mcg-pin-list">
+              <div v-if="!host.isAppRuntime.value" class="mcg-pin-list">
                 <span class="mcg-pin-label">独立轮换：</span>
                 <span
                   v-for="idx in form.rotate_styles"
