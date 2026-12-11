@@ -238,6 +238,12 @@ const cronError = computed(() => {
   return ''
 })
 
+const updateNowHint = computed(() => {
+  if (!draft.enabled) return '需同时开启「启用插件」，保存后才会立即更新'
+  if (!draft.selected_servers.length) return '需先选择至少一个媒体服务器，保存后才会立即更新'
+  return '保存后在后台更新全部媒体库封面，触发后自动关闭'
+})
+
 function selectStyleIndex(index) {
   draft.cover_style_base = `static_${index}`
   draft.cover_style = `${draft.cover_style_variant}_${index}`
@@ -340,6 +346,13 @@ function handleSave() {
     return
   }
   const complete = buildCompleteConfig()
+  if (complete.update_now) {
+    if (!complete.enabled) {
+      host.notify('warning', '插件未启用，本次保存不会触发立即更新')
+    } else if (!complete.selected_servers.length) {
+      host.notify('warning', '未选择媒体服务器，本次保存无法触发立即更新')
+    }
+  }
   host.emitAgent('mcg.config.saved', { enabled: complete.enabled, cover_style: complete.cover_style })
   emit('save', complete)
 }
@@ -644,7 +657,13 @@ onMounted(() => {
               />
             </VCol>
             <VCol cols="12" sm="6" md="4">
-              <VSwitch v-model="draft.update_now" label="保存后立即更新一次" :color="SWITCH_COLOR" hide-details />
+              <VSwitch
+                v-model="draft.update_now"
+                label="保存后立即更新一次"
+                :hint="updateNowHint"
+                persistent-hint
+                :color="SWITCH_COLOR"
+              />
             </VCol>
             <VCol cols="12" sm="6" md="4">
               <VTextField

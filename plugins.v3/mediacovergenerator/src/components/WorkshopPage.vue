@@ -575,7 +575,7 @@ async function exitWebWorkshop() {
   }
 }
 
-async function closeSettings({ saved = false } = {}) {
+async function closeSettings({ saved = false, trackUpdate = false } = {}) {
   if (!settingsOpen.value || disposed || (settingsSaving.value && !saved)) return
   settingsOpen.value = false
   initialSettingsRequest?.abort()
@@ -583,8 +583,13 @@ async function closeSettings({ saved = false } = {}) {
   initialSettingsMeta.value = null
   const scroll = savedScroll
   savedScroll = null
-  if (saved || !state.value) void loadState({ silent: Boolean(state.value) })
-  else {
+  if (saved || !state.value) {
+    void loadState({ silent: Boolean(state.value) }).then(() => {
+      if (trackUpdate && !disposed && !settingsOpen.value && running.value) {
+        startPolling()
+      }
+    })
+  } else {
     void loadSection()
     if (running.value) startPolling()
   }
@@ -598,11 +603,19 @@ async function saveSettings(config) {
   if (settingsSaving.value || !settingsOpen.value) return
   settingsSaving.value = true
   settingsError.value = ''
+  const willTriggerUpdate = Boolean(
+    config?.update_now && config?.enabled && Array.isArray(config?.selected_servers) && config.selected_servers.length,
+  )
   try {
     unwrapEnvelope(await host.saveConfig(config))
     if (disposed) return
-    host.notify('success', '已保存设置')
-    void closeSettings({ saved: true })
+    if (willTriggerUpdate) {
+      host.haptic('medium')
+      host.notify('success', '已保存设置，正在后台启动封面更新')
+    } else {
+      host.notify('success', '已保存设置')
+    }
+    void closeSettings({ saved: true, trackUpdate: willTriggerUpdate })
   } catch (error) {
     if (!disposed) settingsError.value = error?.message || '保存设置失败，请重试'
   } finally {

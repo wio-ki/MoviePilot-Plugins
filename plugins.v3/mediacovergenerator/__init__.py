@@ -248,6 +248,7 @@ class MediaCoverGenerator(_PluginBase):
         self._pending_history: List[Any] = []
         self._preview_stocked = False
         self._task: Dict[str, Any] = {"running": False}
+        self._once_pending_task: Optional[Dict[str, Any]] = None
         self._monitor_lock = threading.Lock()
         self._monitor_pending: Dict[str, Any] = {}
         self._monitor_batch_updated: set = set()
@@ -298,6 +299,9 @@ class MediaCoverGenerator(_PluginBase):
         if not self._update_lock.locked():
             self._current_updating_items.clear()
             self._event.clear()
+            self._once_pending_task = None
+            if self._task.get("running"):
+                self._task = {"running": False}
 
         data_path = self.get_data_path()
         (data_path / "input").mkdir(parents=True, exist_ok=True)
@@ -351,24 +355,69 @@ class MediaCoverGenerator(_PluginBase):
         if dirty or config is not None:
             self._update_config()
 
-        if trigger_once and self._enabled:
-            if not self._schedule_once_job(
-                ONCE_JOB_UPDATE,
-                self._orchestrator.update_all_libraries,
-                "动态封面工坊立即更新",
-                delay_seconds=3,
-            ):
-                threading.Thread(
-                    target=self._orchestrator.update_all_libraries,
-                    name=f"{self._instance_id()}-Once",
-                    daemon=True,
-                ).start()
+        if trigger_once:
+            self._trigger_once_update_after_init()
+
+    def _trigger_once_update_after_init(self) -> None:
+        """保存配置勾选「保存后立即更新一次」后，排入宿主一次性任务或回退线程。"""
+        if not self._enabled:
+            logger.warning("已勾选「保存后立即更新一次」，但插件未启用，已跳过本次立即更新")
+            return
+        if not self._selected_servers:
+            logger.warning("已勾选「保存后立即更新一次」，但未选择媒体服务器，已跳过本次立即更新")
+            return
+        if self._orchestrator.is_running():
+            logger.warning("已勾选「保存后立即更新一次」，但当前已有封面更新任务正在执行，已跳过本次重复触发")
+            return
+        self._event.clear()
+        pending_task: Dict[str, Any] = {"running": True, "total": 0, "done": 0, "current": ""}
+        self._once_pending_task = pending_task
+        self._task = pending_task
+        self._publish_event("task_state")
+        if not self._schedule_once_job(
+            ONCE_JOB_UPDATE,
+            self._run_once_update,
+            "动态封面工坊立即更新",
+            delay_seconds=1.5,
+        ):
+            threading.Thread(
+                target=self._run_once_update,
+                name=f"{self._instance_id()}-Once",
+                daemon=True,
+            ).start()
+
+    def _run_once_update(self) -> str:
+        """作为插件本体绑定方法供宿主一次性调度器回调，避免服务重建时被误判为旧实例任务。"""
+        pending_task = self._once_pending_task
+        self._once_pending_task = None
+        if self._event.is_set():
+            self._event.clear()
+            if pending_task is not None and self._task is pending_task:
+                self._task = {"running": False}
+                self._publish_event("task_state")
+            logger.info("已取消待执行的保存后立即更新任务")
+            return "已取消保存后立即更新"
+        try:
+            logger.info("开始执行「保存后立即更新一次」封面更新任务")
+            return self._orchestrator.update_all_libraries()
+        finally:
+            if pending_task is not None and self._task is pending_task:
+                self._task = {"running": False}
+                self._publish_event("task_state")
+
+    def _run_monitor_flush(self) -> None:
+        """作为插件本体绑定方法供宿主入库防抖一次性任务回调，避免服务重建时被误判为旧实例任务。"""
+        self._orchestrator.flush_monitor()
 
     def stop_service(self) -> None:
         """停止后台任务、取消宿主一次性调度任务并释放 SSE 连接。"""
         try:
             if self._update_lock.locked():
                 self._event.set()
+            else:
+                self._once_pending_task = None
+                if self._task.get("running"):
+                    self._task = {"running": False}
             with self._monitor_lock:
                 self._monitor_pending.clear()
             for job_id in (ONCE_JOB_UPDATE, ONCE_JOB_MONITOR):
@@ -481,13 +530,6 @@ class MediaCoverGenerator(_PluginBase):
                     "func": self._scheduled_update,
                     "kwargs": {},
                 })
-        services.append({
-            "id": f"{instance_id}.StopTask",
-            "name": "停止当前封面更新任务",
-            "trigger": None,
-            "func": self.stop_task,
-            "kwargs": {},
-        })
         return services
 
     def get_dashboard_meta(self) -> Optional[List[Dict[str, str]]]:
@@ -1954,6 +1996,21 @@ class MediaCoverGenerator(_PluginBase):
     def stop_task(self) -> Tuple[bool, str]:
         if not self._orchestrator.is_running():
             return True, "当前没有正在执行的封面更新任务"
+        if (
+            self._once_pending_task is not None
+            and self._task is self._once_pending_task
+            and not self._update_lock.locked()
+        ):
+            try:
+                scheduler_sdk.remove_plugin_once_job(self._instance_id(), ONCE_JOB_UPDATE)
+            except Exception:
+                pass
+            self._once_pending_task = None
+            self._task = {"running": False}
+            self._event.clear()
+            self._publish_event("task_state")
+            logger.info("已取消待执行的保存后立即更新任务")
+            return True, "已取消待执行的立即更新任务"
         if not self._event.is_set():
             logger.info("正在发送停止任务信号...")
             self._event.set()

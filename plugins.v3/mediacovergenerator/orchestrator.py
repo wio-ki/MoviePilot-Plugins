@@ -235,12 +235,12 @@ class CoverOrchestrator:
         logger.info(f"将在 {p._delay} 秒后合并处理入库封面刷新（待处理 {len(p._monitor_pending)} 项）")
         if not p._schedule_once_job(
             ONCE_JOB_MONITOR,
-            self.flush_monitor,
+            p._run_monitor_flush,
             "动态封面工坊入库合并刷新",
             delay_seconds=p._delay,
         ):
             threading.Thread(
-                target=self.flush_monitor,
+                target=p._run_monitor_flush,
                 name=f"{p._instance_id()}-MonitorFallback",
                 daemon=True,
             ).start()
@@ -410,12 +410,15 @@ class CoverOrchestrator:
     ) -> str:
         p = self.plugin
         if not p._enabled:
+            logger.warning("跳过封面更新：插件未启用")
             return "插件未启用"
         if not p._servers:
             p._refresh_missing_servers()
         if not p._servers:
+            logger.warning("跳过封面更新：未配置媒体服务器或所选服务器暂不可用")
             return "未配置媒体服务器"
         if not p._update_lock.acquire(blocking=False):
+            logger.warning("跳过封面更新：已有媒体库封面更新任务正在执行")
             return "已有媒体库封面更新任务正在执行"
 
         if not p._task.get("running"):
