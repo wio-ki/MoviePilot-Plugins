@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { isPluginHostSDK, PLUGIN_HOST_SDK_VERSION } from '../sdk/moviepilot/v1'
 import { extractEnvelopeMessage, unwrapEnvelope, versionedStaticUrl } from '../utils/host'
@@ -104,5 +106,38 @@ describe('Kada modularized constants, cross-device storage, and SVG assets', () 
     expect(css).toContain('pointer-events:none!important')
     expect(css).not.toMatch(/(^|[}\s])\.v-/)
     expect(css).not.toMatch(/(^|[}\s])\.mdi-/)
+  })
+})
+
+describe('MoviePilot V3 host CSS cascade shield', () => {
+  const pluginRoot = resolve(import.meta.dirname, '../..')
+
+  it('keeps button color variants on compound selectors in workshop.css', () => {
+    const rawCss = readFileSync(resolve(pluginRoot, 'src/styles/workshop.css'), 'utf8')
+    // 防止单类名按钮变体在被 MP 宿主前移样式后输给 [type=button]{color:inherit}
+    expect(rawCss).toContain('.mcg-action-btn.mcg-action-btn--ink')
+    expect(rawCss).toContain('.mcg-action-btn.mcg-action-btn--solid')
+    expect(rawCss).toContain('.mcg-action-btn.mcg-action-btn--danger')
+    expect(rawCss).toContain('.mcg-shell.mcg-dark .mcg-action-btn.mcg-action-btn--ink')
+    expect(rawCss).not.toMatch(/(^|[\n}])\s*\.mcg-action-btn--(ink|solid|danger|line|active)\s*\{/m)
+  })
+
+  it('applies :not(#mcg-host-shield) to built workshop CSS without boosting universal selectors', () => {
+    const assetsDir = resolve(pluginRoot, 'dist/assets')
+    if (!existsSync(assetsDir)) return
+    const workshopCssName = readdirSync(assetsDir).find(name => /^workshop-.*\.css$/.test(name))
+    expect(workshopCssName).toBeTruthy()
+    const builtCss = readFileSync(resolve(assetsDir, workshopCssName!), 'utf8')
+
+    // 关键按钮与交互控件必须携带 (1, 0, 0) 宿主护盾，确保压过 MP style-*.css 的 [type=button]{color:inherit}
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--ink{background:#1f2a30;border-color:#1f2a30;color:#faf9f6}')
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--solid{background:var(--mcg-mint);color:var(--mcg-mint-ink)}')
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--danger{')
+    expect(builtCss).toContain('.mcg-nav-tab:not(#mcg-host-shield){')
+    expect(builtCss).toContain('.mcg-target:not(#mcg-host-shield).mcg-target--on{')
+    // 不得提升通配规则 `.mcg-shell *` 的权重，且不得泄漏宿主 .v- / .mdi- 选择器
+    expect(builtCss).not.toContain('.mcg-shell:not(#mcg-host-shield) *')
+    expect(builtCss).not.toMatch(/(^|[}\s])\.v-/)
+    expect(builtCss).not.toMatch(/(^|[}\s])\.mdi-/)
   })
 })

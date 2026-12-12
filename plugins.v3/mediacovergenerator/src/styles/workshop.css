@@ -1,5 +1,16 @@
 /* 动态封面工坊：Web 端与 MoviePilot-App 三端共享设计系统
  * 严格避免 .v-* / .mdi-* 选择器（由宿主提供），全链路透出 App 原生动态背景。
+ *
+ * 【宿主样式顺序避坑说明（重要，修改样式前必读）】
+ * MoviePilot V3 Web 宿主（mp-host-styles-start）会把所有插件 CSS 强行插入到宿主 style-*.css 之前。
+ * 宿主 style-*.css 中的 Vuetify 全局 reset（例如 `[type=button], [role=button] { color: inherit; cursor: pointer; }`）
+ * 具有 (0, 1, 0) 特异度且后声明，会直接覆盖插件中任何单类名 (0, 1, 0) 按钮文字色（曾导致浅色模式下
+ * `.mcg-action-btn--ink` 保存按钮变成深底深字看不清）。
+ *
+ * 双重防线：
+ * 1. 本文件中所有按钮/控件变体尽量使用复合类名（如 `.mcg-action-btn.mcg-action-btn--ink`），不依赖单类名拼顺序；
+ * 2. vite.config.js 内置 `mcg-host-cascade-shield` PostCSS 插件，构建时会自动为本文件每条 `.mcg-*` 规则注入
+ *    `:not(#mcg-host-shield)` 以提供稳定 (1, 0, 0) 护盾且不使用 `!important`。切勿绕过该构建链路。
  */
 
 .mcg-shell {
@@ -111,7 +122,10 @@
   gap: 6px;
 }
 
-/* 主按钮风格（不依赖 .v-btn 覆写，纯自定义按钮 + 辅助 VBtn 共存） */
+/* 主按钮风格（不依赖 .v-btn 覆写，纯自定义按钮 + 辅助 VBtn 共存）
+ * 注意：所有按钮变体均采用 `.mcg-action-btn.mcg-action-btn--*` 复合选择器（并叠加构建期 `:not(#mcg-host-shield)` 护盾），
+ * 防止 MoviePilot V3 Web 宿主将插件样式前移后，被宿主 `[type=button] { color: inherit }` 覆盖文字颜色。
+ */
 .mcg-action-btn {
   display: inline-flex;
   align-items: center;
@@ -151,46 +165,51 @@
   outline-offset: 2px;
 }
 
-.mcg-action-btn--solid {
+.mcg-action-btn.mcg-action-btn--solid {
   background: var(--mcg-mint);
   color: var(--mcg-mint-ink);
 }
 
-.mcg-action-btn--ink {
+/* 设置页主保存按钮（温润黛青墨黑底 + 素宣白字）：
+ * 切勿简化为单类名 `.mcg-action-btn--ink`，否则浅色模式下易被宿主 `[type=button] { color: inherit }` 覆盖成黑底黑字。
+ */
+.mcg-action-btn.mcg-action-btn--ink {
   background: #1F2A30;
   border-color: #1F2A30;
   color: #FAF9F6;
 }
 
-.mcg-action-btn--ink:hover:not(:disabled) {
+.mcg-action-btn.mcg-action-btn--ink:hover:not(:disabled) {
   filter: none;
   background: #2B3941;
   border-color: #2B3941;
+  color: #FAF9F6;
 }
 
-.mcg-dark .mcg-action-btn--ink {
+.mcg-shell.mcg-dark .mcg-action-btn.mcg-action-btn--ink {
   background: #2C3A42;
   border-color: rgba(250, 249, 246, 0.22);
   color: #FAF9F6;
 }
 
-.mcg-dark .mcg-action-btn--ink:hover:not(:disabled) {
+.mcg-shell.mcg-dark .mcg-action-btn.mcg-action-btn--ink:hover:not(:disabled) {
   filter: none;
   background: #364750;
   border-color: rgba(250, 249, 246, 0.32);
+  color: #FAF9F6;
 }
 
-.mcg-action-btn--line {
+.mcg-action-btn.mcg-action-btn--line {
   background: transparent;
   border-color: var(--mcg-rule-2);
   color: var(--mcg-ink);
 }
 
-.mcg-action-btn--line:hover:not(:disabled) {
+.mcg-action-btn.mcg-action-btn--line:hover:not(:disabled) {
   background: var(--mcg-fill);
 }
 
-.mcg-action-btn--danger {
+.mcg-action-btn.mcg-action-btn--danger {
   background: rgba(217, 96, 74, 0.12);
   border-color: rgba(217, 96, 74, 0.42);
   color: var(--mcg-bad);
@@ -529,7 +548,7 @@
 
 .mcg-nav-tab:hover { color: var(--mcg-ink); }
 
-.mcg-nav-tab--active {
+.mcg-nav-tab.mcg-nav-tab--active {
   color: var(--mcg-ink);
   font-weight: 700;
   border-bottom-color: var(--mcg-accent);
@@ -649,14 +668,14 @@
   background: var(--mcg-fill);
 }
 
-.mcg-target--on {
+.mcg-target.mcg-target--on {
   background: var(--mcg-mint);
   border-color: transparent;
   color: var(--mcg-mint-ink);
   font-weight: 700;
 }
 
-.mcg-target--on:hover {
+.mcg-target.mcg-target--on:hover {
   background: var(--mcg-mint);
   color: var(--mcg-mint-ink);
 }
@@ -705,7 +724,7 @@
   }
 }
 
-.mcg-seg-item--on {
+.mcg-seg-item.mcg-seg-item--on {
   background: var(--mcg-elevated);
   color: var(--mcg-ink);
   font-weight: 700;
@@ -1372,7 +1391,7 @@
   background: var(--mcg-mint);
 }
 
-.mcg-action-btn--active {
+.mcg-action-btn.mcg-action-btn--active {
   border-color: var(--mcg-accent);
   color: var(--mcg-accent);
   background: rgba(88, 221, 163, 0.1);
@@ -2068,7 +2087,7 @@
   background: var(--mcg-soft-input-hover);
 }
 
-.mcg-soft-toggle--on {
+.mcg-soft-toggle.mcg-soft-toggle--on {
   color: var(--mcg-ink);
   border-color: var(--mcg-rule-2);
   background: var(--mcg-soft-card-bg);

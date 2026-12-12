@@ -826,6 +826,7 @@ onMounted(() => {
         <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('close')">
           取消
         </button>
+        <!-- 保存按钮使用黛青墨黑底配素宣白字；颜色权重由 workshop.css 复合选择器 + vite.config.js 宿主样式护盾双重保障，防止被 MP Web 宿主 [type=button]{color:inherit} 覆盖 -->
         <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="saving || !persistedConfig" @click="handleSave">
           <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
           <span>{{ saving ? '正在保存…' : '保存设置' }}</span>
