@@ -449,6 +449,8 @@ async function uploadForLibrary(lib) {
                     density="compact"
                     variant="outlined"
                     :color="host.accentColor"
+                    :menu-props="host.selectMenuProps.value"
+                    :list-props="host.selectListProps.value"
                     hide-details
                   />
                 </VCol>
@@ -508,14 +510,18 @@ async function uploadForLibrary(lib) {
                     label="独立轮换风格（留空跟随全局）"
                     :items="rotateStyleOptions"
                     multiple
-                    chips
-                    closable-chips
                     clearable
                     density="compact"
                     variant="outlined"
                     :color="host.accentColor"
+                    :menu-props="host.selectMenuProps.value"
+                    :list-props="host.selectListProps.value"
                     hide-details
-                  />
+                  >
+                    <template #selection="{ index }">
+                      <span v-if="index === 0" class="mcg-app-select-count">已选 {{ form.rotate_styles.length }} 款</span>
+                    </template>
+                  </VSelect>
                 </VCol>
               </VRow>
             </template>

@@ -2178,3 +2178,51 @@
   line-height: 1.55;
   color: var(--mcg-ink-2);
 }
+
+/* Web 与 App 双端 VSelect 下拉菜单主题隔离（统一为中性黑白 / 偏黑深墨绿克制观感）：
+ * 1. VSelect 下拉层会 teleport 到 .v-overlay-container（脱离 .mcg-shell），且 Vuetify 3 会把
+ *    `.v-theme--plain` / `.v-theme--glass` 直接挂在每个子级 `.v-list`、`.v-list-item` 和 `.v-checkbox-btn` 上；
+ *    Web 端宿主 `<style id="vuetify-theme-stylesheet">` 会在 `.v-theme--plain` 上重新声明 `--v-theme-primary: 141,81,249`（紫色），
+ *    从而遮蔽父容器上定义的主题变量！
+ * 2. App 端 VSelect 通过 `:color="ACCENT"`（`var(--mp-accent, #2FA97C)`）透传给 VListItem 产生行内 `color: var(--mp-accent)`，
+ *    而 App 宿主在 `:root` 注入的 `--mp-accent` 为系统蓝色，导致 App 下拉选中文字与背景偏蓝；
+ *    因此必须在子项上同时覆写 `--mp-accent`、`--mp-primary-fg` 与 `--v-theme-primary`，让 Web 与 App 双端彻底统一。
+ * 3. 通过覆盖 `.mcg-select-menu *` 与 `.mcg-select-list *` 所有后代节点（而不能只写 `> *`），仅覆写 CSS 变量而不改布局属性：
+ *    - 无需触碰任何 `.v-*` 选择器（完全通过 vite.config.js 的 vuetify-filter）；
+ *    - 叠加构建期 `:not(#mcg-host-shield)` 护盾，特异度 (1, 1, 0) 稳压每个子项上的 `.v-theme--plain` (0, 1, 0)；
+ *    - 配色对齐中性黑白克制观感：浅色采用偏黑深墨绿（#1F2D27 文字 + 极淡墨灰选中底 + #263830 深墨绿复选框），
+ *      深色采用素白文字 + 淡灰选中底 + 柔和银灰复选框，避免宿主紫色、系统蓝色或高饱和亮绿显得突兀；
+ *    - 完全不污染 MoviePilot 主程序其他页面的下拉框。
+ */
+.mcg-select-menu,
+.mcg-select-menu *,
+.mcg-select-list,
+.mcg-select-list * {
+  --v-theme-primary: 31, 45, 39;
+  --mp-primary-rgb: 31, 45, 39;
+  --mp-primary-fg: #1F2D27;
+  --mp-accent: #1F2D27;
+  --mp-primary-soft: rgba(31, 45, 39, 0.1);
+  --v-activated-opacity: 0.1;
+}
+
+.mcg-select-menu.mcg-select-menu--dark,
+.mcg-select-menu.mcg-select-menu--dark *,
+.mcg-select-list.mcg-select-list--dark,
+.mcg-select-list.mcg-select-list--dark * {
+  --v-theme-primary: 220, 228, 223;
+  --mp-primary-rgb: 220, 228, 223;
+  --mp-primary-fg: #EEF2F0;
+  --mp-accent: #EEF2F0;
+  --mp-primary-soft: rgba(238, 242, 240, 0.12);
+  --v-activated-opacity: 0.12;
+}
+
+/* App 端多选下拉框收起态精简计数文本（避免窄胶囊内 chip 截断成「服务…」或撑高多行显得臃肿） */
+.mcg-app-select-count {
+  white-space: nowrap;
+  color: var(--mcg-ink);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.2;
+}

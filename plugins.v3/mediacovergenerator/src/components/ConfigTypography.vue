@@ -183,6 +183,8 @@ async function uploadFont(slot) {
             density="comfortable"
             variant="outlined"
             :color="host.accentColor"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
           />
         </VCol>
         <VCol cols="12" md="6">
@@ -196,6 +198,8 @@ async function uploadFont(slot) {
             density="comfortable"
             variant="outlined"
             :color="host.accentColor"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
           />
         </VCol>
         <VCol cols="12" md="6">

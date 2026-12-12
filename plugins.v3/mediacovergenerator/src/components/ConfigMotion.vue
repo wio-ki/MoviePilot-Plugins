@@ -1,6 +1,7 @@
 <script setup>
 defineProps({
   draft: { type: Object, required: true },
+  host: { type: Object, required: true },
 })
 
 const ACCENT = 'var(--mp-accent, #2FA97C)'
@@ -34,13 +35,13 @@ const ANIM_COLOR_ITEMS = [
       </div>
       <VRow>
         <VCol cols="12" md="6">
-          <VSelect v-model="draft.animation_format" label="动图格式" :items="ANIM_FORMAT_ITEMS" prepend-inner-icon="mdi-file-video-outline" density="comfortable" variant="outlined" :color="ACCENT" />
+          <VSelect v-model="draft.animation_format" label="动图格式" :items="ANIM_FORMAT_ITEMS" prepend-inner-icon="mdi-file-video-outline" density="comfortable" variant="outlined" :color="ACCENT" :menu-props="host.selectMenuProps.value" :list-props="host.selectListProps.value" />
         </VCol>
         <VCol cols="12" md="6">
-          <VSelect v-model="draft.animation_resolution" label="尺寸" :items="ANIM_RES_ITEMS" prepend-inner-icon="mdi-aspect-ratio" density="comfortable" variant="outlined" :color="ACCENT" />
+          <VSelect v-model="draft.animation_resolution" label="尺寸" :items="ANIM_RES_ITEMS" prepend-inner-icon="mdi-aspect-ratio" density="comfortable" variant="outlined" :color="ACCENT" :menu-props="host.selectMenuProps.value" :list-props="host.selectListProps.value" />
         </VCol>
         <VCol v-if="draft.animation_format !== 'webp'" cols="12" md="4">
-          <VSelect v-model="draft.animation_reduce_colors" label="GIF 颜色数量" :items="ANIM_COLOR_ITEMS" prepend-inner-icon="mdi-palette-outline" density="comfortable" variant="outlined" :color="ACCENT" />
+          <VSelect v-model="draft.animation_reduce_colors" label="GIF 颜色数量" :items="ANIM_COLOR_ITEMS" prepend-inner-icon="mdi-palette-outline" density="comfortable" variant="outlined" :color="ACCENT" :menu-props="host.selectMenuProps.value" :list-props="host.selectListProps.value" />
         </VCol>
         <VCol cols="12" :md="draft.animation_format === 'webp' ? 4 : 4">
           <VTextField v-model="draft.animation_image_count" label="轮播图片数量" hint="3 到 12 张，默认 6" persistent-hint type="number" min="3" max="12" prepend-inner-icon="mdi-image-multiple" density="comfortable" variant="outlined" :color="ACCENT" />

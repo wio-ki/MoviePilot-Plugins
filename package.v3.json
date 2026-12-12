@@ -3,7 +3,7 @@
         "name": "动态封面工坊",
         "description": "16 款 GIF/WebP 动态与海报封面风格，支持 Emby/Jellyfin/极影视；自带智能助手「咔嗒」可 AI 一键全权操控",
         "labels": "动态封面,封面生成,GIF,WebP,海报,智能助手,AI,媒体库,Emby,Jellyfin,极影视",
-        "version": "2.9.4",
+        "version": "2.9.5",
         "icon": "https://raw.githubusercontent.com/wio-ki/MoviePilot-Plugins/main/icons/kada-director-v2.8.1.png",
         "author": "Kioo",
         "author_url": "https://github.com/wio-ki",
@@ -12,6 +12,7 @@
         "release": true,
         "system_version": ">=3.0.0",
         "history": {
+            "v2.9.5": "统一 Web 与 App 双端设置页及详情页下拉菜单视觉风格，并优化 App 端多选框展示：1）解决下拉菜单受宿主 `.v-theme--plain` / `.v-theme--glass` 紫色主题及 App 端蓝色 `--mp-accent` 影响导致风格割裂的问题，通过全后代变量覆写与 `color: 'primary'` 通道隔离，将双端全部下拉选中态统一为克制的中性黑白 / 偏黑深墨绿系（浅色偏黑深墨绿 `#1F2D27` 配极淡中性灰底、深色素白配柔和灰底），且完全不污染 MoviePilot 主程序其他页面；2）优化 MoviePilot-App 端多选下拉框（媒体服务器、批量更新的媒体库、全局与单库轮换风格范围），移除窄胶囊内易被截断且撑高行距的 chip 标签，收起态改为单行精简占位（`已选 N 项` / `已选 N 款`），下拉展开后查看与勾选完整选项。",
             "v2.9.4": "彻底修复 MoviePilot V3 Web 端在浅色模式下设置页右下角「保存设置」按钮深底深字看不清的问题，并同步加固深色模式下薄荷绿实心按钮、危险按钮与标签切换态的文字对比度：适配 MoviePilot V3 新版样式隔离机制（宿主会将所有插件样式表强行前移至主样式表 style-*.css 之前，导致宿主 Vuetify reset 中的 `[type=button] { color: inherit }` 覆盖插件单类名按钮文字色），通过构建期 PostCSS 宿主样式护盾（`:not(#mcg-host-shield)`）与复合按钮选择器双重防御，在不引入 `!important`、不干扰宿主主题与工具类的前提下，一劳永逸避免后续宿主更新再次覆盖插件控件样式。",
             "v2.9.3": "修复设置页勾选「保存后立即更新一次」保存后只注册一次性任务但不执行的问题（#15）：将立即更新与入库合并防抖一次性任务的回调改为绑定在插件本体上，避免宿主保存配置重建插件服务时误判为旧实例任务并立即移除；同时移除 get_service() 中无触发器（trigger=None）的 StopTask 遗留声明，防止配置保存后被调度器立即触发并取消任务；保存后同步进入运行态并在 Web 与 App 双端及时展示进度、触感反馈与前置条件提示，杜绝静默跳过。",
             "v2.9.2": "修复 MoviePilot-App 端在媒体库「独立设置」中点击「+ 添加风格」无法弹出下拉菜单的问题：App 端改用原生 Vuetify 多选组件设置单库独立轮换风格（留空跟随全局），Web 端保持轻量内联交互。",

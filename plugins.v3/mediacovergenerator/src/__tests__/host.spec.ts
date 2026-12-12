@@ -135,6 +135,8 @@ describe('MoviePilot V3 host CSS cascade shield', () => {
     expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--danger{')
     expect(builtCss).toContain('.mcg-nav-tab:not(#mcg-host-shield){')
     expect(builtCss).toContain('.mcg-target:not(#mcg-host-shield).mcg-target--on{')
+    expect(builtCss).toContain('.mcg-select-menu:not(#mcg-host-shield) *')
+    expect(builtCss).toContain('.mcg-select-list:not(#mcg-host-shield) *')
     // 不得提升通配规则 `.mcg-shell *` 的权重，且不得泄漏宿主 .v- / .mdi- 选择器
     expect(builtCss).not.toContain('.mcg-shell:not(#mcg-host-shield) *')
     expect(builtCss).not.toMatch(/(^|[}\s])\.v-/)

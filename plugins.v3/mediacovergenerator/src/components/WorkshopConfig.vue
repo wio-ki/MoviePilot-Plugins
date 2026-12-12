@@ -22,6 +22,8 @@ const host = usePluginHost(props)
 
 const ACCENT = 'var(--mp-accent, #2FA97C)'
 const SWITCH_COLOR = 'var(--mcg-switch, #5E6D55)'
+// App 端窄胶囊多选框收起态不展示会被截断的 chip 列表，仅用动态插槽显示单行「已选 N 项」；Web 端保持原生 chips 渲染
+const appSelectionSlot = computed(() => (host.isAppRuntime.value ? 'selection' : '__mcg_web_default'))
 
 const CONFIG_TABS = [
   { key: 'basic', label: '基础', icon: 'mdi-tune-variant' },
@@ -198,7 +200,7 @@ const panelProps = computed(() => ({
   style: { draft, meta: meta.value, host, selectedStyleIndex: selectedStyleIndex.value, selectStyleIndex, setStyleVariant },
   title: { draft, meta: meta.value, host, loadingLibraries: loadingLibraries.value, librariesError: librariesError.value, handleTitleTemplate },
   typography: { draft, meta: meta.value, host },
-  motion: { draft },
+  motion: { draft, host },
   storage: { draft, host },
 }))
 
@@ -722,14 +724,20 @@ onMounted(() => {
                 :hint="`留空则全部 ${meta.style_count || 16} 款循环；可自由多选，也可让「咔嗒」AI 一句话配置`"
                 persistent-hint
                 multiple
-                chips
-                closable-chips
+                :chips="!host.isAppRuntime.value"
+                :closable-chips="!host.isAppRuntime.value"
                 clearable
                 prepend-inner-icon="mdi-palette-swatch-outline"
                 density="comfortable"
                 variant="outlined"
                 :color="ACCENT"
-              />
+                :menu-props="host.selectMenuProps.value"
+                :list-props="host.selectListProps.value"
+              >
+                <template #[appSelectionSlot]="{ index }">
+                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.rotate_styles.length }} 款</span>
+                </template>
+              </VSelect>
             </VCol>
           </VRow>
         </div>
@@ -749,13 +757,19 @@ onMounted(() => {
                 :hint="meta.server_hint"
                 persistent-hint
                 multiple
-                chips
+                :chips="!host.isAppRuntime.value"
                 clearable
                 prepend-inner-icon="mdi-server"
                 density="comfortable"
                 variant="outlined"
                 :color="ACCENT"
-              />
+                :menu-props="host.selectMenuProps.value"
+                :list-props="host.selectListProps.value"
+              >
+                <template #[appSelectionSlot]="{ index }">
+                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.selected_servers.length }} 项</span>
+                </template>
+              </VSelect>
             </VCol>
             <VCol cols="12" md="6">
               <VSelect
@@ -768,6 +782,8 @@ onMounted(() => {
                 density="comfortable"
                 variant="outlined"
                 :color="ACCENT"
+                :menu-props="host.selectMenuProps.value"
+                :list-props="host.selectListProps.value"
               />
             </VCol>
             <VCol cols="12">
@@ -779,14 +795,19 @@ onMounted(() => {
                 hint="留空表示全部媒体库；电视直播不包含在内，需要时单独勾选"
                 persistent-hint
                 multiple
-                chips
+                :chips="!host.isAppRuntime.value"
                 clearable
                 prepend-inner-icon="mdi-folder-multiple-image"
                 density="comfortable"
                 variant="outlined"
                 :color="ACCENT"
+                :menu-props="host.selectMenuProps.value"
+                :list-props="host.selectListProps.value"
                 @update:menu="open => { if (open) loadLibraries() }"
               >
+                <template #[appSelectionSlot]="{ index }">
+                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.include_libraries.length }} 项</span>
+                </template>
                 <template #no-data>
                   <div class="mcg-section-note px-4 py-2" role="status">
                     {{ loadingLibraries ? '正在读取媒体库…' : librariesError ? '读取失败，重新打开列表可重试' : draft.selected_servers.length ? '没有可选的媒体库' : '请先选择媒体服务器' }}

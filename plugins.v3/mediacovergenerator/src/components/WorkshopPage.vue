@@ -1697,6 +1697,8 @@ onBeforeUnmount(() => {
             density="compact"
             variant="outlined"
             :color="host.accentColor"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
             hide-details
           />
         </VCardText>

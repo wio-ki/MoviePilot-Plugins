@@ -86,6 +86,8 @@ const BG_COLOR_MODES = [
             density="comfortable"
             variant="outlined"
             :color="ACCENT"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
           />
         </VCol>
         <VCol cols="12" md="6">
@@ -99,6 +101,8 @@ const BG_COLOR_MODES = [
             density="comfortable"
             variant="outlined"
             :color="ACCENT"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
           />
         </VCol>
       </VRow>
@@ -119,6 +123,8 @@ const BG_COLOR_MODES = [
             density="comfortable"
             variant="outlined"
             :color="ACCENT"
+            :menu-props="host.selectMenuProps.value"
+            :list-props="host.selectListProps.value"
           />
         </VCol>
         <VCol cols="12" md="6">

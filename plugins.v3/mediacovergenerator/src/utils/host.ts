@@ -117,6 +117,19 @@ export function usePluginHost(props: PluginHostProps) {
   // V3 Environment 订阅（主题、语言、网络状态与权限快照）
   const envSnapshot = ref<PluginEnvironmentSnapshot | null>(null)
   const isDark = ref(false)
+  // Web 与 App 双端统一 VSelect 下拉菜单视觉主题（浅色偏黑深墨绿 + 淡灰底，深色素白 + 柔和灰底）
+  // 保留 v-select__content 类名以免覆盖 Vuetify 自身下拉定位与滚动样式
+  const selectMenuProps = computed(() => ({
+    contentClass: isDark.value
+      ? 'v-select__content mcg-select-menu mcg-select-menu--dark'
+      : 'v-select__content mcg-select-menu',
+  }))
+  const selectListProps = computed(() => ({
+    class: isDark.value ? 'mcg-select-list mcg-select-list--dark' : 'mcg-select-list',
+    // 强制下拉列表走 primary 主题通道并由 .mcg-select-list * 统一覆写 --v-theme-primary，
+    // 避免 VSelect 的 :color="var(--mp-accent, ...)" 透传到 VListItem 在 App 端被宿主蓝色 --mp-accent 劫持
+    color: 'primary',
+  }))
   const locale = computed(() => envSnapshot.value?.locale || (typeof navigator !== 'undefined' ? navigator.language : 'zh-CN'))
   const isOnline = computed(() => (envSnapshot.value ? Boolean(envSnapshot.value.online) : (typeof navigator === 'undefined' ? true : navigator.onLine !== false)))
   const isAdmin = computed(() => {
@@ -143,6 +156,10 @@ export function usePluginHost(props: PluginHostProps) {
     if (snapTheme === 'dark') return true
     if (snapTheme === 'light') return false
     if (typeof document !== 'undefined') {
+      // MP V3.3+ 使用 v-theme--plain / v-theme--glass，亮暗由 html[data-glass-color-scheme] 决定
+      const scheme = document.documentElement.getAttribute('data-glass-color-scheme')
+      if (scheme === 'dark') return true
+      if (scheme === 'light') return false
       const appEl = document.querySelector('.v-application')
       if (appEl?.classList.contains('v-theme--dark')) return true
       if (appEl?.classList.contains('v-theme--light')) return false
@@ -177,10 +194,15 @@ export function usePluginHost(props: PluginHostProps) {
     mq?.addEventListener?.('change', syncTheme)
     cleanups.push(() => mq?.removeEventListener?.('change', syncTheme))
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
-      const target = document.querySelector('.v-application') || document.documentElement
-      const mo = new MutationObserver(syncTheme)
-      mo.observe(target, { attributes: true, attributeFilter: ['class', 'data-theme'] })
-      cleanups.push(() => mo.disconnect())
+      const appEl = document.querySelector('.v-application')
+      const moDoc = new MutationObserver(syncTheme)
+      moDoc.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'data-glass-color-scheme'] })
+      cleanups.push(() => moDoc.disconnect())
+      if (appEl && appEl !== document.documentElement) {
+        const moApp = new MutationObserver(syncTheme)
+        moApp.observe(appEl, { attributes: true, attributeFilter: ['class', 'data-theme'] })
+        cleanups.push(() => moApp.disconnect())
+      }
     }
   }
 
@@ -1000,6 +1022,8 @@ export function usePluginHost(props: PluginHostProps) {
     isHarmony,
     isDark,
     accentColor,
+    selectMenuProps,
+    selectListProps,
     pluginId,
     sourcePluginId,
     sourceSlug,
