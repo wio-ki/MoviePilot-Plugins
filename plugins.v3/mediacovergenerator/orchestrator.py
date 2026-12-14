@@ -43,14 +43,19 @@ from app.plugins.mediacovergenerator.models import LivePreviewRequest
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT
 from app.plugins.mediacovergenerator.services.media_source import (
     LIVE_TV_TYPE,
+    MIXED_COLLECTION_TYPES,
+    MIXED_FALLBACK_ITEM_TYPES,
     SELECTION_POOL_FACTOR,
     SELECTION_POOL_MAX,
     STALE_EPISODE_BATCHES,
+    UNSUPPORTED_COLLECTION_TYPES,
     CandidateSelector,
     clear_numbered_images,
+    collection_type_label,
     fetch_items_by_ids,
     get_server_adapter,
     resolve_builtin_library_profile,
+    resolve_library_item_types,
     get_server_libraries,
     image_sets,
     parse_title_config,
@@ -370,6 +375,12 @@ class CoverOrchestrator:
             logger.error(f"入库监控更新媒体库 {library['Name']} 失败: {error}", exc_info=True)
             outcome, message = "failed", str(error)
         finally:
+            if outcome == "failed":
+                lib_type = str(library.get("CollectionType") or "").strip().lower()
+                logger.warning(
+                    f"入库监控更新媒体库 {server}：{library['Name']}"
+                    f"（类型：{collection_type_label(lib_type)}）失败：{message or '未知原因'}"
+                )
             self.record_library_result(server, library_id, library["Name"], outcome, message, run_style)
             p._monitor_sort = ""
             p._run_style = None
@@ -431,6 +442,7 @@ class CoverOrchestrator:
         stopped = False
         latest_saved_path: Optional[Path] = None
         detail_entries: List[Tuple[str, str]] = []
+        failed_details: List[str] = []
 
         try:
             targets = []
@@ -482,6 +494,20 @@ class CoverOrchestrator:
                 counts[outcome] += 1
                 p._task["done"] = sum(counts.values())
                 p._publish_event("task_state")
+                if outcome == "failed":
+                    variant, style_idx = get_cover_style_parts(p._run_style)
+                    lib_type = str(library.get("CollectionType") or "").strip().lower()
+                    reason = message or "未知原因"
+                    logger.warning(
+                        f"媒体库 {server}：{library['Name']}"
+                        f"（类型：{collection_type_label(lib_type)}，风格：{style_label(style_idx, variant)}）"
+                        f"封面更新失败：{reason}"
+                    )
+                    failed_details.append(f"{library['Name']}（{reason}）")
+                elif outcome == "skipped" and message:
+                    logger.info(f"媒体库 {server}：{library['Name']} 已跳过：{message}")
+                elif outcome == "local" and message:
+                    logger.info(f"媒体库 {server}：{library['Name']} 仅本地保存：{message}")
                 status_icon = {"uploaded": "✅", "local": "💾", "skipped": "⏭️", "failed": "❌"}.get(outcome, "•")
                 detail_entries.append((f"{status_icon} {library['Name']}", message or "已更新"))
         finally:
@@ -496,6 +522,8 @@ class CoverOrchestrator:
                 if counts["skipped"]:
                     tips += f"，已跳过 {counts['skipped']} 个"
             logger.info(tips)
+            if failed_details:
+                logger.warning(f"失败媒体库明细（共 {len(failed_details)} 个）：{'；'.join(failed_details)}")
             try:
                 p.save_data(
                     "last_run",
@@ -809,6 +837,8 @@ class CoverOrchestrator:
             if not done:
                 shutil.rmtree(folder, ignore_errors=True)
                 message = "预览已停止" if p._event.is_set() else f"预览没有生成：{p._failure_reason or '媒体库里没有可用的图片'}"
+                if not p._event.is_set():
+                    logger.warning(f"媒体库 {service.name}：{name} {message}")
                 return
 
             previous = p._local_preview_meta()
@@ -1145,11 +1175,16 @@ class CoverOrchestrator:
             stop_event=p._event,
             assessment_cache=p._assessment_cache,
         )
-        library_type = library.get("CollectionType")
+        library_type = str(library.get("CollectionType") or "").strip().lower()
         library_id = get_server_adapter(service).library_id(library)
 
         if library_type == LIVE_TV_TYPE:
             return self._handle_live_tv(selector, service, library, title, required_items, bg_color, force_bg_color)
+        if library_type in UNSUPPORTED_COLLECTION_TYPES:
+            p._failure_reason = (
+                f"暂不支持媒体库类型「{collection_type_label(library_type)}」，可使用自定义素材目录"
+            )
+            return False
         ex_set = set(excluded_ids or ())
         pin_list = list(pinned_ids or ())
         if library_type in ("boxsets", "playlists"):
@@ -1167,11 +1202,7 @@ class CoverOrchestrator:
                 excluded_ids=ex_set,
             )
 
-        include_types = (
-            "MusicAlbum,Audio"
-            if library_type == "music"
-            else ("Movie,Episode" if effective_sort == "DateCreated" else "Movie,Series")
-        )
+        include_types = resolve_library_item_types(library_type, sort_by=effective_sort)
         keep_order = effective_sort == "DateCreated" or bool(p._monitor_sort)
         is_gaze = (not p._preview_mode) and (p._current_index() == 16)
         pool_cap = 44 if (is_gaze and not keep_order) else SELECTION_POOL_MAX
@@ -1182,6 +1213,7 @@ class CoverOrchestrator:
         )
 
         items: List[Dict[str, Any]] = []
+        raw_fetched = 0
         offset = 0
         stale = 0
         for _ in range(20):
@@ -1190,6 +1222,7 @@ class CoverOrchestrator:
             batch = selector.get_items_batch(library_id, offset=offset, limit=50, include_types=include_types)
             if not batch:
                 break
+            raw_fetched += len(batch)
             valid = selector.filter_valid_items(batch)
             items.extend(valid)
             if len(items) >= pool_size:
@@ -1209,11 +1242,34 @@ class CoverOrchestrator:
                 )
                 if not batch:
                     break
+                raw_fetched += len(batch)
                 items.extend(selector.filter_valid_items(batch))
                 if len(items) >= pool_size:
                     break
                 offset += 50
 
+        # 混合内容库（CollectionType 为空或 mixed）若未查到影视条目，继续尝试拉取视频/照片/音频素材
+        if not items and library_type in MIXED_COLLECTION_TYPES:
+            offset = 0
+            for _ in range(20):
+                if p._event.is_set():
+                    return False
+                batch = selector.get_items_batch(
+                    library_id,
+                    offset=offset,
+                    limit=50,
+                    include_types=MIXED_FALLBACK_ITEM_TYPES,
+                    exact_types=True,
+                )
+                if not batch:
+                    break
+                raw_fetched += len(batch)
+                items.extend(selector.filter_valid_items(batch))
+                if len(items) >= pool_size:
+                    break
+                offset += 50
+
+        valid_before_exclude = len(items)
         if ex_set:
             items = [item for item in items if not self._is_excluded_item(item, ex_set)]
 
@@ -1227,7 +1283,14 @@ class CoverOrchestrator:
             ]
 
         if not items and not pinned_ready:
-            p._failure_reason = "媒体库里没有可用的图片（可能已被排除名单过滤）" if ex_set else "媒体库里没有可用的图片"
+            p._failure_reason = self._diagnose_empty_library(
+                selector,
+                library_id,
+                library_type,
+                raw_fetched=raw_fetched,
+                valid_before_exclude=valid_before_exclude,
+                has_excluded=bool(ex_set),
+            )
             return False
         if effective_sort == "Random" and not p._monitor_sort:
             items.sort(key=lambda item: 0 if all(image_sets(item)) else 1)
@@ -1236,6 +1299,39 @@ class CoverOrchestrator:
         extra_chosen = selector.choose_items(items[:pool_size], remaining, keep_order) if (remaining > 0 and items) else []
         chosen = (pinned_ready + extra_chosen)[:required_items]
         return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg_color)
+
+    @staticmethod
+    def _diagnose_empty_library(
+        selector: CandidateSelector,
+        library_id: Any,
+        library_type: str,
+        *,
+        raw_fetched: int,
+        valid_before_exclude: int,
+        has_excluded: bool,
+    ) -> str:
+        """区分空库、无可用图片、被排除名单过滤、类型不支持与服务器查询失败，避免笼统提示误导排查。"""
+        if selector.last_error and raw_fetched == 0:
+            return f"从媒体服务器读取媒体库条目失败：{selector.last_error}"
+        if valid_before_exclude > 0 and has_excluded:
+            return "媒体库可用图片已全部被排除名单过滤，请调整单库排除设置"
+        if raw_fetched > 0:
+            return "媒体库里有条目，但都没有可用的海报、背景图或缩略图（可检查元数据刮削或使用自定义素材）"
+
+        probe_count, probe_types, probe_err = selector.probe_library_content(library_id)
+        if probe_err:
+            return f"从媒体服务器读取媒体库条目失败：{probe_err}"
+        if probe_count == 0:
+            if library_type == "boxsets":
+                return "合集库里暂无可用的合集条目"
+            if library_type == "playlists":
+                return "播放列表里暂无可用的条目"
+            return "媒体库为空，暂未扫描到任何媒体条目"
+        detected = "、".join(probe_types[:5]) if probe_types else "未知类型"
+        return (
+            f"当前暂不支持媒体库类型「{collection_type_label(library_type)}」内的条目"
+            f"（检测到：{detected}），可使用自定义素材目录"
+        )
 
     def _handle_live_tv(
         self, selector: CandidateSelector, service: Any, library: Dict[str, Any], title, required: int, bg_color, force_bg
@@ -1281,8 +1377,9 @@ class CoverOrchestrator:
     ):
         p = self.plugin
         ex_set = set(excluded_ids or ())
-        include_types = "BoxSet,Movie" if lib_type == "boxsets" else "Playlist,Movie,Series,Episode,Audio"
+        include_types = "BoxSet,Movie" if lib_type == "boxsets" else "Playlist,Movie,Series,Episode,Audio,Video,Photo"
         groups = selector.get_items_batch(library_id, include_types=include_types)
+        raw_fetched = len(groups)
         pool_size = min(SELECTION_POOL_MAX, required * SELECTION_POOL_FACTOR)
         valid_items = selector.filter_valid_items(groups)
         if len(valid_items) < pool_size:
@@ -1290,7 +1387,9 @@ class CoverOrchestrator:
                 if len(valid_items) >= pool_size or p._event.is_set():
                     break
                 children = selector.get_items_batch(grp["Id"], include_types=include_types)
+                raw_fetched += len(children)
                 valid_items.extend(selector.filter_valid_items(children))
+        valid_before_exclude = len(valid_items)
         if ex_set:
             valid_items = [item for item in valid_items if not self._is_excluded_item(item, ex_set)]
         pinned_ready = self._prepare_pinned_items(selector, service, list(pinned_ids or ()), ex_set)
@@ -1298,7 +1397,14 @@ class CoverOrchestrator:
         if pinned_id_set:
             valid_items = [item for item in valid_items if str(item.get("Id") or "") not in pinned_id_set]
         if not valid_items and not pinned_ready:
-            p._failure_reason = "媒体库里没有可用的图片"
+            p._failure_reason = self._diagnose_empty_library(
+                selector,
+                library_id,
+                lib_type,
+                raw_fetched=raw_fetched,
+                valid_before_exclude=valid_before_exclude,
+                has_excluded=bool(ex_set),
+            )
             return False
         remaining = max(0, required - len(pinned_ready))
         extra = selector.choose_items(valid_items[:pool_size], remaining, False) if (remaining > 0 and valid_items) else []

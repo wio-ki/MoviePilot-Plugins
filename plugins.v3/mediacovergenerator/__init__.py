@@ -1712,6 +1712,7 @@ class MediaCoverGenerator(_PluginBase):
             entry_dict: Dict[str, Any] = {
                 "name": library_name,
                 "server": library.get("server", ""),
+                "type": str(library.get("type") or ""),
                 "key": key,
                 "encoded_key": quote(key, safe=""),
                 "zspace": getattr((self._servers or {}).get(library.get("server")), "type", "") == "zspace",

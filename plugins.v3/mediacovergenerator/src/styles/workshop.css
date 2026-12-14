@@ -300,6 +300,65 @@
   text-wrap: pretty;
 }
 
+.mcg-fail-summary {
+  flex: 0 0 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(217, 96, 74, 0.28);
+  background: rgba(217, 96, 74, 0.08);
+  min-width: 0;
+}
+
+.mcg-fail-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.mcg-fail-summary-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--mcg-bad);
+}
+
+.mcg-fail-summary-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mcg-fail-summary-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--mcg-ink-2);
+  word-break: break-word;
+}
+
+.mcg-fail-summary-item strong {
+  color: var(--mcg-ink);
+  font-weight: 600;
+}
+
+.mcg-fail-summary-more {
+  font-size: 11.5px;
+  color: var(--mcg-ink-3);
+}
+
 /* 宽屏媒体库看台（同时保持 .mcg-reel / .mcg-frame 类名供 Web 端咔嗒识别） */
 .mcg-reel {
   display: none;
@@ -901,6 +960,10 @@
   min-width: 0;
 }
 
+.mcg-lib--error {
+  align-items: flex-start;
+}
+
 .mcg-lib-art {
   flex: none;
   width: 96px;
@@ -941,6 +1004,15 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.mcg-lib-note--error {
+  color: var(--mcg-bad);
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+  line-height: 1.45;
 }
 
 .mcg-lib-tags {

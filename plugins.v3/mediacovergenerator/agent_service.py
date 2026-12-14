@@ -174,8 +174,15 @@ class AgentBusinessService:
                     lib_pool_str = "、".join(f"{idx:02d} {style_info(idx).name}" for idx in ov["rotate_styles"])
                     flags.append(f"独立轮换={lib_pool_str}")
                 flag_str = f" [{'、'.join(flags)}]" if flags else ""
-                st_str = f" | 最近：{st.get('time', '')} {st.get('outcome', '')}" if st else ""
-                lines.append(f"- {item.get('library') or item['name']}（{item['server']}）：{style_desc}{flag_str}{st_str}")
+                lib_type = str(item.get("type") or "").strip().lower()
+                type_suffix = f"/{lib_type}" if lib_type and lib_type not in ("movies", "tvshows") else ""
+                st_msg = str(st.get("message") or "").strip() if st else ""
+                st_outcome = str(st.get("outcome") or "") if st else ""
+                st_detail = f"（{st_msg}）" if st_msg and st_outcome != "uploaded" else ""
+                st_str = f" | 最近：{st.get('time', '')} {st_outcome}{st_detail}" if st else ""
+                lines.append(
+                    f"- {item.get('library') or item['name']}（{item['server']}{type_suffix}）：{style_desc}{flag_str}{st_str}"
+                )
         else:
             lines.append("当前未发现已连接媒体库。")
 

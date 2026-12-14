@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import yaml
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.sdk.logging import logger
 from app.sdk.network import RequestUtils
@@ -28,12 +28,33 @@ from app.plugins.mediacovergenerator.style.quality import (
     ACCEPT_SCORE,
     GOOD_WIDE_SCORE,
     GOOD_WIDE_SCORE_ANIME,
+    POSTER_ASPECT,
     POSTER_BONUS,
     assess,
     rank,
 )
 
 LIVE_TV_TYPE = "livetv"
+HOME_VIDEOS_TYPES = frozenset({"homevideos", "photos"})
+MUSIC_VIDEOS_TYPE = "musicvideos"
+MIXED_COLLECTION_TYPES = frozenset({"", "mixed"})
+UNSUPPORTED_COLLECTION_TYPES = frozenset({"books", "audiobooks", "games"})
+COLLECTION_TYPE_LABELS = {
+    "movies": "电影",
+    "tvshows": "剧集",
+    "music": "音乐",
+    "musicvideos": "音乐视频",
+    "homevideos": "家庭视频",
+    "photos": "照片",
+    "boxsets": "合集",
+    "playlists": "播放列表",
+    "livetv": "电视直播",
+    "mixed": "混合内容",
+    "books": "书籍",
+    "audiobooks": "有声书",
+    "games": "游戏",
+}
+MIXED_FALLBACK_ITEM_TYPES = "Video,Photo,MusicVideo,MusicAlbum,Audio"
 EMBY_COMPATIBLE_TYPES = ("emby", "zspace")
 SUPPORTED_SERVER_TYPES = EMBY_COMPATIBLE_TYPES + ("jellyfin",)
 SERVER_TYPE_NAMES = {
@@ -272,6 +293,11 @@ BUILTIN_LIBRARY_PROFILES: Dict[str, Tuple[str, str]] = {
     "播放列表": ("PLAYLISTS", "#58DDA3"),
     "电视直播": ("LIVE TV", "#EF6C57"),
     "家庭视频": ("HOME VIDEOS", "#81B29A"),
+    "家庭相册": ("FAMILY ALBUM", "#81B29A"),
+    "照片": ("PHOTOS", "#81B29A"),
+    "相册": ("PHOTOS", "#81B29A"),
+    "个人视频": ("HOME VIDEOS", "#81B29A"),
+    "混合内容": ("MIXED MEDIA", "#81B29A"),
 }
 
 BUILTIN_LIBRARY_KEYWORD_RULES: List[Tuple[Tuple[str, ...], str, str]] = [
@@ -294,6 +320,7 @@ BUILTIN_LIBRARY_KEYWORD_RULES: List[Tuple[Tuple[str, ...], str, str]] = [
     (("泰剧", "东南亚剧"), "ASIAN DRAMAS", "#4DB6AC"),
     (("悬疑", "惊悚", "恐怖", "犯罪"), "THRILLER & MYSTERY", "#C45B5B"),
     (("科幻", "太空", "sci-fi"), "SCI-FI", "#60A5FA"),
+    (("家庭视频", "相册", "照片", "摄影", "vlog", "homevideo", "photo"), "HOME VIDEOS", "#81B29A"),
     (("电影", "影院", "大片", "movie", "film", "cinema"), "MOVIES", "#D4A359"),
     (("剧集", "电视", "连续剧", "series", "drama", "tv"), "TV SHOWS", "#58DDA3"),
     (("合集", "系列", "专题", "collection", "boxset"), "COLLECTIONS", "#B5845C"),
@@ -304,11 +331,48 @@ _COLLECTION_TYPE_FALLBACKS: Dict[str, Tuple[str, str]] = {
     "movies": ("MOVIES", "#D4A359"),
     "tvshows": ("TV SHOWS", "#58DDA3"),
     "music": ("MUSIC", "#8E7CC3"),
+    "musicvideos": ("MUSIC VIDEOS", "#8E7CC3"),
     "boxsets": ("COLLECTIONS", "#B5845C"),
     "playlists": ("PLAYLISTS", "#58DDA3"),
     "homevideos": ("HOME VIDEOS", "#81B29A"),
+    "photos": ("PHOTOS", "#81B29A"),
     "livetv": ("LIVE TV", "#EF6C57"),
 }
+
+
+def resolve_library_item_types(
+    collection_type: Optional[str], *, sort_by: str = "Random", for_search: bool = False
+) -> str:
+    """按媒体库 CollectionType 决定 Emby / Jellyfin 条目查询类型白名单。"""
+    ctype = str(collection_type or "").strip().lower()
+    if ctype == "music":
+        return "MusicAlbum,Audio"
+    if ctype == "homevideos":
+        return "Video,Photo"
+    if ctype == "photos":
+        return "Photo,Video"
+    if ctype == MUSIC_VIDEOS_TYPE:
+        return "MusicVideo,Video"
+    if for_search:
+        if ctype == "boxsets":
+            return "Movie,Series,BoxSet"
+        if ctype == "playlists":
+            return "Movie,Series,Video,Photo,MusicAlbum,Audio"
+        if ctype in MIXED_COLLECTION_TYPES:
+            return "Movie,Series,Video,Photo"
+        return "Movie,Series"
+    if sort_by == "DateCreated":
+        return "Movie,Episode"
+    return "Movie,Series"
+
+
+def collection_type_label(collection_type: Optional[str]) -> str:
+    """将 Emby/Jellyfin CollectionType 转为可读中文标签（带原始标识）。"""
+    ctype = str(collection_type or "").strip().lower()
+    if not ctype:
+        return "混合/未分类"
+    zh = COLLECTION_TYPE_LABELS.get(ctype)
+    return f"{zh}（{ctype}）" if zh else ctype
 
 
 def resolve_builtin_library_profile(library_name: str, collection_type: str = "") -> Tuple[str, str, str]:
@@ -422,6 +486,25 @@ def get_all_libraries(server: str, service: Any) -> List[Dict[str, str]]:
         return []
 
 
+def _item_primary_aspect(item: Dict[str, Any]) -> Optional[float]:
+    """从条目元数据估算 Primary 图的宽高比（优先 PrimaryImageAspectRatio，其次 Width/Height）。"""
+    ratio = item.get("PrimaryImageAspectRatio")
+    try:
+        val = float(ratio) if ratio is not None else 0.0
+        if val > 0:
+            return val
+    except (TypeError, ValueError):
+        pass
+    try:
+        width = float(item.get("Width") or 0)
+        height = float(item.get("Height") or 0)
+        if width > 0 and height > 0:
+            return width / height
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 def image_sets(item: Dict[str, Any]) -> Tuple[List[Tuple[Any, str, Any]], List[Tuple[Any, str, Any]]]:
     """提取媒体条目可用的 (竖版海报候选, 横版剧照候选)。"""
     item_type = item.get("Type")
@@ -447,6 +530,16 @@ def image_sets(item: Dict[str, Any]) -> Tuple[List[Tuple[Any, str, Any]], List[T
     elif item_type == "Episode":
         tall = [series_primary]
         wide.append(own_primary)
+    elif item_type in ("Video", "Photo", "MusicVideo"):
+        # 家庭视频与照片通常只有 Primary 图；按实际宽高比归入竖版或横版候选，避免横版素材被误按竖版海报扣分
+        aspect = _item_primary_aspect(item)
+        if aspect is not None and aspect < POSTER_ASPECT:
+            tall = [own_primary]
+        elif aspect is not None or item_type in ("Video", "MusicVideo"):
+            tall = []
+            wide.append(own_primary)
+        else:
+            tall = [own_primary]
     else:
         tall = [own_primary]
 
@@ -557,6 +650,7 @@ class CandidateSelector:
         self.assessment_cache = assessment_cache
         self.seen_keys: set[str] = set()
         self.anime_library = bool(ANIME_LIBRARY.search(str(library.get("Name") or "")))
+        self.last_error: str = ""
         self._sizes_lock = threading.Lock()
         self._image_sizes: Dict[Any, Dict[Tuple[str, int], Tuple[int, int]]] = {}
 
@@ -615,13 +709,42 @@ class CandidateSelector:
                 f"{api_root(self.service)}Items/?api_key=[APIKEY]"
                 f"&ParentId={parent_id}&SortBy={sort_by}&Limit={limit}"
                 f"&StartIndex={offset}&IncludeItemTypes={include_types}"
-                f"&Recursive=True&SortOrder=Descending&Fields=Genres,ProductionYear"
+                f"&Recursive=True&SortOrder=Descending&Fields=Genres,ProductionYear,Width,Height"
             )
             res = self.service.instance.get_data(url=url)
-            return res.json().get("Items", []) if res else []
+            if res is None:
+                self.last_error = "媒体服务器无响应或连接超时"
+                return []
+            status = getattr(res, "status_code", 200)
+            if status is not None and status >= 400:
+                self.last_error = f"媒体服务器返回 HTTP {status}"
+                return []
+            return res.json().get("Items", [])
         except Exception as err:
+            self.last_error = str(err)
             logger.error(f"获取媒体项失败：{err}")
             return []
+
+    def probe_library_content(self, parent_id: Any, limit: int = 20) -> Tuple[int, List[str], str]:
+        """当按白名单类型查不到条目时，探测媒体库内实际存在的非目录条目类型以区分空库与类型不支持。"""
+        try:
+            if not self.service:
+                return 0, [], "媒体服务器未连接"
+            url = (
+                f"{api_root(self.service)}Items/?api_key=[APIKEY]"
+                f"&ParentId={parent_id}&Recursive=True&IsFolder=false&Limit={limit}"
+            )
+            res = self.service.instance.get_data(url=url)
+            if res is None:
+                return 0, [], "媒体服务器无响应或连接超时"
+            status = getattr(res, "status_code", 200)
+            if status is not None and status >= 400:
+                return 0, [], f"媒体服务器返回 HTTP {status}"
+            raw_items = res.json().get("Items", [])
+            found_types = sorted({str(item.get("Type") or "").strip() for item in raw_items if item.get("Type")})
+            return len(raw_items), found_types, ""
+        except Exception as err:
+            return 0, [], str(err)
 
     def filter_valid_items(self, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         valid_items = []
@@ -689,7 +812,7 @@ class CandidateSelector:
                 native = self._native_size(candidate)
                 with Image.open(BytesIO(response.content)) as opened:
                     result = assess(
-                        opened.convert("RGB"),
+                        ImageOps.exif_transpose(opened).convert("RGB"),
                         key=url,
                         requested=SELECTION_PREVIEW_SIZE,
                         native=native,
@@ -766,8 +889,11 @@ class CandidateSelector:
                 item["_mcg_use"] = "tall"
             return dc_replace(tall_result, score=score, reasons=reasons)
 
-        poster_reasons = [f"海报{tall_result.describe()}"] if tall_result.reasons else []
+        tall_label = "主图" if item.get("Type") in ("Video", "Photo", "MusicVideo") else "海报"
+        poster_reasons = [f"{tall_label}{tall_result.describe()}"] if tall_result.reasons else []
         if wide_result is None:
+            if not tall_result.poster:
+                return tall_result
             return poster_only(min(tall_result.score - POSTER_BONUS, 0.0) - 0.1, poster_reasons)
         wide_note = [f"背景图{wide_result.describe() if wide_result.reasons else '平平'}"]
         if tall_result.score >= GOOD_WIDE_SCORE:
@@ -958,14 +1084,9 @@ def search_library_items(
     if not lib_id:
         return []
     lib_type = str(library.get("CollectionType") or "").lower()
-    if lib_type == LIVE_TV_TYPE:
+    if lib_type == LIVE_TV_TYPE or lib_type in UNSUPPORTED_COLLECTION_TYPES:
         return []
-    if lib_type == "music":
-        include_types = "MusicAlbum,Audio"
-    elif lib_type in ("boxsets", "playlists"):
-        include_types = "Movie,Series,BoxSet"
-    else:
-        include_types = "Movie,Series"
+    include_types = resolve_library_item_types(lib_type, for_search=True)
 
     safe_limit = max(1, min(48, int(limit or 24)))
     params = [

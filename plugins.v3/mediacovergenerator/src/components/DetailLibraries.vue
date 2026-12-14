@@ -25,6 +25,18 @@ const SORT_LABELS = {
   DateCreated: '最新入库',
   PremiereDate: '最新发行',
 }
+const COLLECTION_TYPE_LABELS = {
+  homevideos: '家庭视频',
+  photos: '照片',
+  music: '音乐',
+  musicvideos: '音乐视频',
+  boxsets: '合集',
+  playlists: '播放列表',
+  livetv: '电视直播',
+  books: '书籍',
+  audiobooks: '有声书',
+  games: '游戏',
+}
 const SORT_OPTIONS = [
   { title: '继承全局默认', value: '' },
   { title: '随机', value: 'Random' },
@@ -59,6 +71,18 @@ function hasOverride(lib) {
     || (ov.excluded_items && ov.excluded_items.length)
     || (ov.rotate_styles && ov.rotate_styles.length),
   )
+}
+
+function isFailedLibrary(lib) {
+  const st = lib?.status
+  if (!st) return false
+  const outcome = st.outcome || (st.ok ? 'uploaded' : 'failed')
+  return outcome === 'failed'
+}
+
+function collectionTypeLabel(lib) {
+  const raw = String(lib?.type || '').trim().toLowerCase()
+  return COLLECTION_TYPE_LABELS[raw] || ''
 }
 
 function toggleOverrideEditor(lib) {
@@ -279,7 +303,7 @@ async function uploadForLibrary(lib) {
 
       <div class="mcg-libs">
         <div v-for="lib in libraries" :key="lib.key" class="mcg-lib-group">
-          <div class="mcg-lib">
+          <div class="mcg-lib" :class="{ 'mcg-lib--error': isFailedLibrary(lib) }">
             <button
               v-if="lib.thumb"
               type="button"
@@ -295,7 +319,11 @@ async function uploadForLibrary(lib) {
 
             <div class="mcg-lib-info">
               <div class="mcg-lib-name" :title="lib.name">{{ lib.name }}</div>
-              <div class="mcg-lib-note" :title="lib.status?.message || ''">
+              <div
+                class="mcg-lib-note"
+                :class="{ 'mcg-lib-note--error': isFailedLibrary(lib) && Boolean(lib.status?.message) }"
+                :title="lib.status?.message || ''"
+              >
                 <template v-if="lib.status && !lib.status.ok && lib.status.message">
                   {{ lib.status.message }}
                 </template>
@@ -307,6 +335,7 @@ async function uploadForLibrary(lib) {
                 </template>
               </div>
               <div class="mcg-lib-tags">
+                <span v-if="collectionTypeLabel(lib)" class="mcg-chip">{{ collectionTypeLabel(lib) }}</span>
                 <span v-if="lib.own_style" class="mcg-chip mcg-chip--accent">
                   {{ formatStyleLabel(lib.own_index, lib.own_variant) }}
                 </span>

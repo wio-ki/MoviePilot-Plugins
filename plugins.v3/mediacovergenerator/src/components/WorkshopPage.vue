@@ -190,6 +190,15 @@ const statusHeading = computed(() => {
 
 const ownStyleCount = computed(() => libraries.value.filter(item => item.own_style).length)
 
+const failedLibraries = computed(() =>
+  libraries.value.filter(lib => {
+    const st = lib?.status
+    if (!st) return false
+    const outcome = st.outcome || (st.ok ? 'uploaded' : 'failed')
+    return outcome === 'failed'
+  }),
+)
+
 const slateFields = computed(() => {
   if (!state.value) return []
   const libsValue = libraries.value.length
@@ -1429,6 +1438,32 @@ onBeforeUnmount(() => {
           {{ statusNote }}
         </div>
 
+        <div v-if="!running && failedLibraries.length" class="mcg-fail-summary" role="status">
+          <div class="mcg-fail-summary-head">
+            <span class="mcg-fail-summary-title">
+              <VIcon icon="mdi-alert-circle-outline" size="15" aria-hidden="true" />
+              <span>最近有 {{ failedLibraries.length }} 个媒体库生成失败</span>
+            </span>
+            <button
+              v-if="activeTab !== 'libraries'"
+              type="button"
+              class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+              @click="activeTab = 'libraries'"
+            >
+              查看媒体库
+            </button>
+          </div>
+          <ul class="mcg-fail-summary-list">
+            <li v-for="lib in failedLibraries.slice(0, 5)" :key="lib.key" class="mcg-fail-summary-item">
+              <strong>{{ lib.name }}</strong>
+              <span>{{ lib.status?.message || '生成失败' }}</span>
+            </li>
+            <li v-if="failedLibraries.length > 5" class="mcg-fail-summary-more">
+              另有 {{ failedLibraries.length - 5 }} 个失败项，请前往「媒体库」页签查看全部明细
+            </li>
+          </ul>
+        </div>
+
         <!-- 宽屏媒体库看台 -->
         <div
           v-if="libraries.length"
@@ -1448,7 +1483,7 @@ onBeforeUnmount(() => {
             :data-now="running && task.library === lib.name ? '' : undefined"
             :data-ok="(!running || task.library !== lib.name) && lib.status && lib.status.outcome !== 'skipped' && lib.status.outcome !== 'local' && lib.status.ok ? '' : undefined"
             :data-fail="(!running || task.library !== lib.name) && lib.status && lib.status.outcome !== 'skipped' && lib.status.outcome !== 'local' && !lib.status.ok ? '' : undefined"
-            :title="`${lib.name}：点击给它切换风格`"
+            :title="lib.status && !lib.status.ok && lib.status.message ? `${lib.name}（失败：${lib.status.message}）· 点击切换风格` : `${lib.name}：点击给它切换风格`"
             @click="handleSelectTarget(lib.encoded_key)"
           >
             <div class="mcg-frame-head">

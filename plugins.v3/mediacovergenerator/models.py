@@ -274,6 +274,7 @@ class LibraryEntryItem(BaseModel):
 
     name: str
     server: str = ""
+    type: str = ""
     key: str
     encoded_key: str
     zspace: bool = False
