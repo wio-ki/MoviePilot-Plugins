@@ -145,17 +145,13 @@ function removeExcluded(id) {
 
 async function copyKadaPinPrompt(lib) {
   const prompt = `把「${lib.name}」封面首位钉选《星际穿越》并重新生成`
-  try {
-    if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(prompt)
-      copiedTipKey.value = lib.key
-      window.setTimeout(() => {
-        if (copiedTipKey.value === lib.key) copiedTipKey.value = ''
-      }, 2200)
-      props.host.haptic('light')
-    }
-  } catch {
-    // ignore clipboard fallback
+  const copied = await props.host.copyText(prompt)
+  if (copied) {
+    copiedTipKey.value = lib.key
+    window.setTimeout(() => {
+      if (copiedTipKey.value === lib.key) copiedTipKey.value = ''
+    }, 2200)
+    props.host.haptic('light')
   }
 }
 

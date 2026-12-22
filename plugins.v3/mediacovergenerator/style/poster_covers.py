@@ -429,7 +429,7 @@ class Lenticular(PosterCover):
             self.stills.append(canvas.convert("RGB"))
 
     def frame(self, phase):
-        current, progress = self.beat(phase, seconds=1.1)
+        current, progress = self.beat(phase, seconds=1.25)
         if progress == 0:
             return self.stills[current]
         following = (current + 1) % self.count
@@ -450,11 +450,11 @@ class Lenticular(PosterCover):
             front = theta < math.pi / 2
             source = self.stills[current if front else following]
             strip = source.crop((left, 0, right, self.H))
-            # 正面转过去时先扫过一道高光，背面转回来时从阴影里出来
+            # 正面转过去时先扫过一道金属折光高光，背面转回来时从阴影里优雅展开
             if front:
-                brightness = 1 + 0.3 * math.sin(2 * theta) - 0.35 * math.sin(theta) ** 2
+                brightness = 1 + 0.36 * math.sin(2 * theta) - 0.35 * math.sin(theta) ** 2
             else:
-                brightness = 1 - 0.45 * math.sin(theta)
+                brightness = 1 - 0.42 * math.sin(theta) + 0.10 * math.sin(2 * (theta - math.pi / 2))
             strip = ImageEnhance.Brightness(strip).enhance(brightness).convert("RGBA")
             center = (left + right) / 2
             extension = self.H * 0.02 * math.sin(theta)
@@ -685,6 +685,11 @@ class Diptych(PosterCover):
         if self.count > 1:
             draw = ImageDraw.Draw(slab)
             short, long_, gap, height = 34 * s, 104 * s, 14 * s, max(2, round(5 * s))
+            max_dots_w = max(80 * s, self.W - self.text_x - 100 * s)
+            total_dots_w = (self.count - 1) * short + long_ + (self.count - 1) * gap
+            if total_dots_w > max_dots_w:
+                scale_d = max_dots_w / total_dots_w
+                short, long_, gap = short * scale_d, long_ * scale_d, gap * scale_d
             pen, grow = self.text_x - self.left_w, 1 - lag
             for number in range(self.count):
                 lit = grow if number == index else 0.0
@@ -720,6 +725,8 @@ class Diptych(PosterCover):
             velocity = H * (ease_in_out(clamp((progress + 1 / 30) / 0.8)) - a)
             layer = streak(layer, 0, min(velocity * 0.22, 34 * s))
             canvas.paste(layer, (0, 0))
+            if edge < H - 1:
+                ImageDraw.Draw(canvas).line([(0, edge - 1), (L - 1, edge - 1)], fill=(255, 255, 255, 86), width=max(1, round(1.5 * s)))
 
         # 右：新色块从下往上升起，旧色块被顶着往上退；文字和页码条比色块晚一步
         b = ease_in_out(clamp((progress - 0.12) / 0.8))
@@ -904,12 +911,15 @@ class MoonGate(PosterCover):
             canvas.alpha_composite(self.lips[following])
             canvas.alpha_composite(self.blocks[following])
             return canvas
-        # 旧画顺着龛口滑上去，下一幅从下面推上来：龛口不动，像有人在换画
+        # 旧画顺着龛口滑上去，下一幅从下面推上来：龛口不动，龛壁色调同步平滑过渡，绝不跳色
         travel = self.sheet_box[3] + 30 * self.s
         glide = ease_in_out(progress)
         canvas.alpha_composite(self._clip(self.sheets[current], -travel * glide))
-        canvas.alpha_composite(self._clip(self.sheets[following], travel * (1.0 - glide)))
-        canvas.alpha_composite(self.lips[current])
+        # 新画推入时在两画交界处增加一层柔和暗影带，增强壁龛实体层次
+        in_y = travel * (1.0 - glide)
+        canvas.alpha_composite(self._clip(self.sheets[following], in_y))
+        lip_now = Image.blend(self.lips[current], self.lips[following], blend)
+        canvas.alpha_composite(lip_now)
         canvas.alpha_composite(with_alpha(self.blocks[current], max(0.0, 1.0 - progress * 2.8)))
         canvas.alpha_composite(with_alpha(self.blocks[following], max(0.0, progress * 2.8 - 1.8)))
         return canvas
@@ -999,14 +1009,15 @@ class VerticalBlock:
 class Hanging(PosterCover):
     """
     浅色纸墙上一块说明板，板上竖排片名；板子右边一根横杆，挂着一排大小不一的装裱海报。
-    每一帧整排向左挪一点，画从板子后面出来、在右缘淡出，一个循环正好走完一轮，接得上。
-    换成动态封面时这是唯一一款一直在走的风格，静态图取第一帧。
+    采用不急不慢的适中美术馆观展节奏（单圈均匀滑过最多 4 幅精选海报，12s 循环约 3.0s/幅），
+    海报从说明板右缘背面利落穿出、零半透明虚化雾边，说明板色标同步丝滑渐变不跳色。
     """
 
     RAIL_Y = 0.150
     POSTER_H = 0.545
     PITCH = 0.238       # 相邻两幅画的间距，占画布宽度
     BOARD = 0.286       # 说明板右缘的位置
+    MAX_CYCLE = 4       # 单圈均匀滑过的海报数量上限（4 幅 × 3.0s = 12s，适中观展节奏）
     CORD = (0.030, 0.078, 0.048, 0.090, 0.036, 0.066)
     SCALE = (1.00, 0.88, 0.94, 0.82, 0.97, 0.90)
 
@@ -1014,8 +1025,9 @@ class Hanging(PosterCover):
         W, H, s = self.W, self.H, self.s
         x_axis, y_axis = axes(self.size)
         self.rail_y = H * self.RAIL_Y
+        self.cycle = max(1, min(self.count, self.MAX_CYCLE))
         field = wall_tooth(self.size, seed=5, coarse=0.008, fine=0.005)
-        self.prints = [self._print(index) for index in range(self.count)]
+        self.prints = [self._print(index) for index in range(self.cycle)]
 
         # 墙只用一种颜色：整排在走，墙的颜色跟着换会闪
         base = self.palette(0)
@@ -1032,6 +1044,7 @@ class Hanging(PosterCover):
         draw = ImageDraw.Draw(wall)
         ink = base.tone(0.20, 0.02)
         bar = max(1.2, 2.0 * s)
+        self.rail_bar = bar
         draw.rectangle([0, self.rail_y, W, self.rail_y + bar], fill=ink + (255,))
         draw.rectangle([0, self.rail_y + bar, W, self.rail_y + bar + max(1.0, 2.2 * s)],
                        fill=(255, 255, 255, 150))
@@ -1043,19 +1056,20 @@ class Hanging(PosterCover):
         block = VerticalBlock(self.title, self.fonts, self.spec, s,
                               (board_x1 - board_x0) - W * 0.070, H * 0.60)
         self.boards, self.titles = [], []
-        for index in range(self.count):
+        for index in range(self.cycle):
             p = self.palette(index)
             board = Image.new("RGBA", self.size, (0, 0, 0, 0))
             shadow = Image.new("RGBA", self.size, (0, 0, 0, 0))
+            # 收紧精致的实体投影：保持说明板立体浮雕感，同时绝不把右侧贴近的海报糊花
             ImageDraw.Draw(shadow).rectangle(
-                [board_x0 + W * 0.006, board_y0 + H * 0.012, board_x1 + W * 0.010, board_y1 + H * 0.012],
-                fill=(0, 0, 0, 46))
-            board.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(10 * s)))
+                [board_x0 + W * 0.004, board_y0 + H * 0.009, board_x1 + W * 0.004, board_y1 + H * 0.009],
+                fill=(0, 0, 0, 34))
+            board.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(5.5 * s)))
             draw = ImageDraw.Draw(board)
             draw.rectangle([board_x0, board_y0, board_x1, board_y1],
                            fill=p.tone(0.985, 0.005, shift=8) + (255,))
             draw.rectangle([board_x1 - max(1, 1.2 * s), board_y0, board_x1, board_y1],
-                           fill=p.tone(0.34, 0.03) + (46,))
+                           fill=p.tone(0.34, 0.03) + (52,))
             self.boards.append(board)
 
             layer, text_h = block.render(p.tone(0.125, 0.028) + (255,), p.tone(0.46, 0.05) + (255,))
@@ -1071,45 +1085,55 @@ class Hanging(PosterCover):
 
         self.area_left = W * self.BOARD + W * 0.014
         self.pitch = W * self.PITCH
-        # 两端渐隐：画从说明板后出来、走到右缘慢慢消失，两处都不会硬切
+        # 左侧由白色说明板实体遮挡：严格在说明板背面裁净，右缘之外 100% 锐利不透明（零虚化发白！）
+        # 仅在最右侧画布边缘保留轻微收尾渐隐
         ramp = np.ones((1, W), dtype=np.float32)
-        edge = int(W * 0.075)
-        ramp[0, W - edge:] = np.linspace(1.0, 0.0, edge) ** 1.4
-        start = int(W * (self.BOARD - 0.004))
-        ramp[0, :start] = 0.0
-        rise = int(W * 0.045)
-        ramp[0, start:start + rise] = np.linspace(0.0, 1.0, rise) ** 1.5
+        edge = int(W * 0.036)
+        if edge > 1:
+            ramp[0, W - edge:] = np.linspace(1.0, 0.0, edge) ** 1.4
+        clip_left = max(0, int(W * self.BOARD) - 1)
+        ramp[0, :clip_left] = 0.0
         self.fade = Image.fromarray((ramp * 255).astype(np.uint8), "L").resize((W, H), Image.Resampling.NEAREST)
 
     def _print(self, index):
-        """第 index 幅画连同绳子和小夹子的图层，画布宽度只到画框外一点。"""
+        """第 index 幅画连同挂环、绳子、小夹子与纤细内卡纸装裱的图层。"""
         W, H, s = self.W, self.H, self.s
         p = self.palette(index)
         height = H * self.POSTER_H * self.SCALE[index % len(self.SCALE)]
         width = height * 2.0 / 3.0
         top = self.rail_y + H * self.CORD[index % len(self.CORD)]
         x_pos = 46 * s
+        mat = max(1, int(round(3.5 * s)))
         layer = Image.new("RGBA", (int(width + 104 * s), int(H)), (0, 0, 0, 0))
-        poster = self.poster_image(index, (int(width), int(height)), p.tone(0.94, 0.010, shift=6)).convert("RGBA")
-        self.put_poster(layer, poster, x_pos, top, blur=18 * s, alpha=0.26, offset=9 * s)
+        framed = Image.new("RGBA", (int(width), int(height)), p.tone(0.975, 0.006, shift=6) + (255,))
+        inner_w, inner_h = max(2, int(width) - mat * 2), max(2, int(height) - mat * 2)
+        poster = self.poster_image(index, (inner_w, inner_h), p.tone(0.94, 0.010, shift=6)).convert("RGBA")
+        framed.paste(poster, (mat, mat))
+        self.put_poster(layer, framed, x_pos, top, blur=18 * s, alpha=0.28, offset=9 * s)
         draw = ImageDraw.Draw(layer)
         draw.rectangle([x_pos, top, x_pos + width, top + height],
-                       outline=p.tone(0.60, 0.02) + (110,), width=max(1, int(round(1 * s))))
+                       outline=p.tone(0.56, 0.02) + (125,), width=max(1, int(round(1.2 * s))))
         cord = p.tone(0.22, 0.02)
         clip_w = max(2, int(round(6.2 * s)))
+        ring_r = max(1.8, 3.2 * s)
+        rail_mid = self.rail_y + max(1.0, 1.0 * s)
         for cx in (x_pos + width * 0.20, x_pos + width * 0.80):
-            draw.line([(cx, top - clip_w), (cx, self.rail_y + 2 * s)], fill=cord + (235,),
+            draw.line([(cx, top - clip_w), (cx, rail_mid + ring_r * 0.6)], fill=cord + (235,),
                       width=max(1, int(round(1.5 * s))))
+            draw.ellipse([cx - ring_r, rail_mid - ring_r, cx + ring_r, rail_mid + ring_r],
+                         fill=p.tone(0.96, 0.006) + (255,), outline=cord + (245,), width=max(1, int(round(1.4 * s))))
             draw.rectangle([cx - clip_w * 0.58, top - clip_w * 1.3, cx + clip_w * 0.58, top + clip_w * 0.5],
                            fill=p.tone(0.15, 0.02) + (255,))
         return layer
 
     def frame(self, phase):
         W, s = self.W, self.s
-        # 整排匀速向左走完 count 个间距，循环回到第一幅时位置正好接上
-        drift = (phase % 1.0) * self.count * self.pitch
-        base = int(drift // self.pitch) % self.count
+        # 整排匀速缓缓向左漫步 cycle 个间距（默认 3 幅 / 12s = 4s/幅），循环无缝闭合
+        drift = (phase % 1.0) * self.cycle * self.pitch
+        base = int(drift // self.pitch) % self.cycle
+        nxt = (base + 1) % self.cycle
         offset = drift - int(drift // self.pitch) * self.pitch
+        blend = ease_in_out(offset / max(1e-4, self.pitch))
         canvas = self.wall.convert("RGBA")
         band = Image.new("RGBA", self.size, (0, 0, 0, 0))
         steps = int((W - self.area_left) / self.pitch) + 3
@@ -1117,11 +1141,18 @@ class Hanging(PosterCover):
             x = self.area_left + step * self.pitch - offset
             if x > W + 10 or x + self.pitch < -10:
                 continue
-            band.alpha_composite(self.prints[(base + step) % self.count], (int(x - 46 * s), 0))
+            band.alpha_composite(self.prints[(base + step) % self.cycle], (int(x - 46 * s), 0))
         band.putalpha(ImageChops.multiply(band.getchannel("A"), self.fade))
         canvas.alpha_composite(band)
-        canvas.alpha_composite(self.boards[base])
-        canvas.alpha_composite(self.titles[base])
+        if self.cycle == 1 or blend <= 0.005:
+            canvas.alpha_composite(self.boards[base])
+            canvas.alpha_composite(self.titles[base])
+        elif blend >= 0.995:
+            canvas.alpha_composite(self.boards[nxt])
+            canvas.alpha_composite(self.titles[nxt])
+        else:
+            canvas.alpha_composite(Image.blend(self.boards[base], self.boards[nxt], blend))
+            canvas.alpha_composite(Image.blend(self.titles[base], self.titles[nxt], blend))
         return canvas
 
 

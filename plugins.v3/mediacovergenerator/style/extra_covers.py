@@ -187,6 +187,20 @@ class Aperture(Cover):
         self.scale_x = W - self.pad_x - 20 * s
         self.scale_top = H * 0.30
         self.scale_bot = H * 0.70
+        # 右侧极简静态光学焦距标尺直接烘焙到 HUD（已移除突兀的移动小绿点，画面更纯净高级）
+        scale_layer = Image.new("RGBA", (W * 2, H * 2), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(scale_layer)
+        sx2 = self.scale_x * 2
+        ticks = 9
+        sh_o = max(1, round(1.2 * s * 2))
+        for k in range(ticks):
+            ty2 = _lerp(self.scale_top, self.scale_bot, k / float(ticks - 1)) * 2
+            major = k % 2 == 0
+            tw2 = (16.5 if major else 8.5) * s * 2
+            lw2 = max(2, round(1.9 * s * 2))
+            sd.line([(sx2 - tw2 + sh_o, ty2 + sh_o), (sx2 + sh_o, ty2 + sh_o)], fill=(0, 0, 0, 96), width=lw2)
+            sd.line([(sx2 - tw2, ty2), (sx2, ty2)], fill=(248, 250, 255, 148 if major else 82), width=lw2)
+        self.hud.alpha_composite(scale_layer.resize(self.size, Image.Resampling.LANCZOS))
         self._rest_cache = {}
         self._curtain_cache = {}
 
@@ -364,21 +378,6 @@ class Aperture(Cover):
         top = max(0.0, min(H - crop_h, (H - crop_h) / 2.0 - dy_px))
         return img.resize((W, H), Image.Resampling.BILINEAR, box=(left, top, left + crop_w, top + crop_h))
 
-    def _draw_scale(self, draw, step_p):
-        s = self.s
-        sx = self.scale_x
-        ticks = max(self.count * 2 - 1, 7)
-        for k in range(ticks):
-            ty = _lerp(self.scale_top, self.scale_bot, k / max(1, ticks - 1))
-            major = k % 2 == 0
-            tw = 19 * s if major else 9.5 * s
-            draw.line([(sx - tw, ty), (sx, ty)], fill=(248, 250, 255, 162 if major else 90), width=max(1, round(2 * s)))
-        dot_y = _lerp(self.scale_top, self.scale_bot, (step_p % self.count) / max(1, self.count - 1)) if self.count > 1 else self.scale_top
-        r = max(2.8, int(round(5.2 * s)))
-        dx = sx - 29 * s
-        draw.ellipse((dx - r * 1.9, dot_y - r * 1.9, dx + r * 1.9, dot_y + r * 1.9), fill=self.accent + (62,))
-        draw.ellipse((dx - r, dot_y - r, dx + r, dot_y + r), fill=self.accent + (255,))
-
     def frame(self, phase):
         beat_pos = (phase % 1.0) * self.count
         current = int(beat_pos) % self.count
@@ -403,7 +402,6 @@ class Aperture(Cover):
                 canvas.alpha_composite(self.hud)
                 canvas.alpha_composite(self.counters[current])
                 self._draw_reticle(canvas, box_scale=1.0, lock_glow=0.0, flash_white=0.0)
-                self._draw_scale(ImageDraw.Draw(canvas), float(current))
                 self._rest_cache[current] = canvas
                 cached = canvas
             return cached.copy()
@@ -412,7 +410,6 @@ class Aperture(Cover):
         t_f = f - hold_f
         close = speed_blur = flash = shake_y = lock_glow = flash_white_hud = 0.0
         box_scale = 1.0
-        scale_pos = float(current)
         counter = self.counters[current]
         blackout = False
 
@@ -439,14 +436,12 @@ class Aperture(Cover):
             shake_y = 6.0 * s * math.sin(p_c * math.pi)
             box_scale = 0.80
             flash_white_hud = max(0.0, 1.0 - p_c * 1.3)
-            scale_pos = _lerp(float(current), current + 0.45, p_c)
         elif t_f < af_f + cf + lf:
             img = self.frames[following]
             close = 1.0
             speed_blur = 0.0
             blackout = True
             counter = self.counters[following]
-            scale_pos = current + 0.55
         elif t_f < af_f + cf + lf + of:
             p = (t_f - af_f - cf - lf + 0.5) / of
             p_o = clamp(p, 0.08, 0.92)
@@ -460,7 +455,6 @@ class Aperture(Cover):
             counter = self.counters[following]
             box_scale = _lerp(0.84, 1.02, e)
             flash_white_hud = max(0.0, 0.88 * (1.0 - p_o * 1.3))
-            scale_pos = _lerp(current + 0.55, float(current + 1), e)
         else:
             p = clamp((t_f - af_f - cf - lf - of) / settle_f, 0.0, 1.0)
             ep = ease_out(p)
@@ -469,7 +463,6 @@ class Aperture(Cover):
             counter = self.counters[following]
             box_scale = _lerp(1.02, 1.0, ep)
             lock_glow = math.sin(((p - 0.15) / 0.55) * math.pi) * 0.50 if 0.15 <= p <= 0.70 else 0.0
-            scale_pos = float(current + 1)
 
         if not blackout:
             img = self._shift_image(img, shake_y)
@@ -494,7 +487,6 @@ class Aperture(Cover):
                 canvas.alpha_composite(self._render_corners_layer(self.accent + (int(round(220 * lock_glow)),), lw_mult=1.20))
                 canvas.alpha_composite(with_alpha(self.af_lit, lock_glow))
             self._draw_reticle(canvas, box_scale=box_scale, lock_glow=lock_glow, flash_white=flash_white_hud)
-            self._draw_scale(ImageDraw.Draw(canvas), scale_pos)
         return canvas
 
 
@@ -734,7 +726,7 @@ class LayerCard(PosterCover):
                 self._draw_card(
                     canvas, current + slot, cx, cy, ang, sc, br,
                     rear_soft=(1.0 if slot == 2 else 0.0),
-                    sheen_t=(0.14 if slot == 0 else None),
+                    sheen_t=None,
                 )
             canvas.alpha_composite(self.labels[current])
             self._draw_dots(canvas, current, following, 0.0)
@@ -749,15 +741,17 @@ class LayerCard(PosterCover):
         fly_br = _lerp(p0[4], p2[4], t) + 0.08 * arc
         blur_px = arc * 11.5 * s
 
-        # 后方新主角带一丝物理弹性扶正落稳，并在迎光接管 C 位时闪过一缕轻柔镜面高光！
+        # 后方新主角带一丝物理弹性扶正落稳，并在迎光接管 C 位时闪过一缕轻柔镜面高光（收尾自然归零不跳变）
         settle = ease_back(progress, overshoot=0.45)
         c1 = tuple(_lerp(a, b, settle) for a, b in zip(p1, p0))
         c2 = tuple(_lerp(a, b, t) for a, b in zip(p2, p1))
-        hero_sheen = (0.04 + 0.24 * progress) if progress > 0.35 else None
+        hero_sheen = (0.08 + 0.40 * ((progress - 0.40) / 0.56)) if (0.40 < progress < 0.96) else None
+        # 第 4 张底牌使用单调平滑曲线淡入，彻底消除 t=0.5 处的透明度跳变闪烁
+        back_alpha = float(ease_in_out(clamp((t - 0.18) / 0.64)))
 
         if t < 0.5:
-            if self.count > 3:
-                self._draw_card(canvas, current + 3, p2[0], p2[1], p2[2], p2[3], p2[4], alpha=t * 2.0, rear_soft=1.0)
+            if self.count > 3 and back_alpha > 0.01:
+                self._draw_card(canvas, current + 3, p2[0], p2[1], p2[2], p2[3], p2[4], alpha=back_alpha, rear_soft=1.0)
             self._draw_card(canvas, current + 2, *c2, rear_soft=1.0 - t)
             self._draw_card(canvas, current + 1, *c1, sheen_t=hero_sheen)
             self._draw_card(canvas, current, fly_cx, fly_cy, fly_ang, fly_sc, fly_br, motion_blur=blur_px)
@@ -767,9 +761,10 @@ class LayerCard(PosterCover):
                                 motion_blur=blur_px * 0.55, rear_soft=(t - 0.5) * 2.0)
             else:
                 self._draw_card(canvas, current, fly_cx, fly_cy, fly_ang, fly_sc, fly_br,
-                                alpha=max(0.0, 1.0 - (t - 0.5) * 2.0), motion_blur=blur_px * 0.55, rear_soft=1.0)
-                self._draw_card(canvas, current + 3, p2[0], p2[1], p2[2], p2[3], p2[4],
-                                alpha=min(1.0, (t - 0.5) * 2.0 + 0.3), rear_soft=1.0)
+                                alpha=max(0.0, 1.0 - ease_out((t - 0.5) * 2.0)), motion_blur=blur_px * 0.55, rear_soft=1.0)
+                if back_alpha > 0.01:
+                    self._draw_card(canvas, current + 3, p2[0], p2[1], p2[2], p2[3], p2[4],
+                                    alpha=back_alpha, rear_soft=1.0)
             self._draw_card(canvas, current + 2, *c2, rear_soft=max(0.0, 0.8 - t))
             self._draw_card(canvas, current + 1, *c1, sheen_t=hero_sheen)
 
@@ -818,6 +813,7 @@ class Filmstrip(Cover):
 
         self.belt_w = int(round(W * 1.56))
         self.belt_h = self.strip_h
+        self.edge_font = load_font(self.fonts[1], max(7, int(round(16 * s))))
 
         x_axis, y_axis = axes(self.size)
         bot = smooth((y_axis - 0.54) / 0.46) * 0.94
@@ -859,11 +855,17 @@ class Filmstrip(Cover):
             fx = int(round(center_x + slot * self.pitch))
             if fx + self.frame_w < 0 or fx > bw:
                 continue
-            composite_at(belt, self.frames[(current + slot) % self.count], fx, self.pad_y)
+            f_idx = (current + slot) % self.count
+            composite_at(belt, self.frames[f_idx], fx, self.pad_y)
             gx = fx - self.gap // 2
             if 0 < gx < bw:
                 draw.line([(gx, self.pad_y + 10 * s), (gx, bh - self.pad_y - 10 * s)],
                           fill=(255, 255, 255, 26), width=max(1, round(1.2 * s)))
+            # 35mm 电影暗房胶片边缘琥珀色微编码（纯 ASCII 编码防字体缺字，克制低亮不抢主体）
+            if self.H >= 220:
+                mark = f"{f_idx + 1:02d}A"
+                draw.text((fx + 10 * s, max(2, int(round(self.pad_y - 6 * s)))), mark,
+                          font=self.edge_font, fill=(238, 198, 132, 92), anchor="lb")
 
         hole_w = max(4, int(round(34 * s)))
         hole_h = max(3, int(round(22 * s)))
@@ -888,7 +890,8 @@ class Filmstrip(Cover):
 
     def frame(self, phase):
         W, H, s = self.W, self.H, self.s
-        current, following, progress = beats(phase, self.count, hold=0.40, curve=lambda v: v)
+        # hold=0.54 给予每帧画幅更从容的观赏停留，随后放映机抓片干脆过片
+        current, following, progress = beats(phase, self.count, hold=0.54, curve=lambda v: v)
 
         ground = self.grounds[current] if progress <= 0 else Image.blend(self.grounds[current], self.grounds[following], ease_in_out(progress))
         canvas = ground.convert("RGBA")
@@ -1328,7 +1331,14 @@ class GazeVeins(Cover):
             return self._compose(self.frames_arr[following], 0.008, 0.60 + 0.40 * math.sin(p * math.pi), progress)
         p = ease_out((progress - 0.54) / 0.46)
         op = clamp(_lerp(0.008, 1.0, p) + 0.044 * math.sin(p * math.pi) * (1.0 - p * 0.5), 0.008, 1.05)
-        return self._compose(self.frames_arr[following], op, (1.0 - p) * 0.60, progress)
+        # 睁眼瞬间叠加极细微的瞳孔聚焦微缩（1.045 -> 1.000），凝视冲击力更强
+        pic_arr = self.frames_arr[following]
+        if p < 0.96:
+            z = _lerp(1.045, 1.0, p)
+            sx = self.cx + (self.xx - self.cx) / z
+            sy = self.cy + (self.yy - self.cy) / z
+            pic_arr = _warp_bilinear(pic_arr, sx, sy)
+        return self._compose(pic_arr, op, (1.0 - p) * 0.60, progress)
 
 
 EXTRA_DESIGNS = {

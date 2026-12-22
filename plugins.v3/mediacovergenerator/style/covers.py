@@ -114,9 +114,28 @@ def slid(image, zoom=1.0, pan_x=0.0, pan_y=0.0):
 def sweep(size, t, phase, strength=0.22, period=7.0, slant=0.35):
     """
     一道缓慢扫过画面的柔光。返回叠加用的 RGBA 图层；光还没进来时返回 None。
-    画面静止时靠它让人觉得镜头前面有块玻璃，静止的帧也不会完全一样。
+
+    当 period > 1（整圈 phase∈[0,1) 驱动）时，将光带收束在单圈闭区间 [start, start+0.22] ⊂ [0.12, 0.82] 内，
+    既保证 phase=0（静态封面/首帧）清透无白雾、phase=0 与 phase=1 首尾 100% 严丝合缝无跳帧，
+    又让大部分停留帧保持像素静止以便 GIF 高效合并。
+    当 period <= 1（局部转场 progress 驱动）时保持原有单次掠影语义。
     """
-    amount = 0.5 + 0.5 * math.sin((t / period + phase) * 2.0 * math.pi)
+    if period > 1.0:
+        u = t % 1.0
+        shift = (phase % 1.0) * 0.48
+        start = 0.12 + shift
+        span = 0.22
+        if u <= start or u >= start + span:
+            return None
+        local = (u - start) / span
+        envelope = math.sin(local * math.pi)
+        center = -0.35 + local * 1.70
+        x_axis, y_axis = axes(size)
+        band = np.exp(-(((x_axis + y_axis * slant) - center) / 0.16) ** 2)
+        alpha = band * strength * (envelope ** 1.35)
+        return rgba_from_alpha((255, 255, 255), np.clip(alpha, 0.0, 1.0))
+
+    amount = 0.5 + 0.5 * math.sin((t / max(1e-4, period) + phase) * 2.0 * math.pi)
     if amount < 0.16:
         return None
     x_axis, y_axis = axes(size)
@@ -443,12 +462,20 @@ class Gallery(Cover):
         s = self.s
         self.active_w = int(self.W * 0.34)
         self.rest_w = (self.W - self.active_w) / float(self.STRIPS - 1)
-        # 窄条一定会切开海报上的片名，所以优先用没有片名的背景图，围绕人物取景
-        panels = [self.framed(index, (self.active_w, self.H), clean=True) for index in range(self.STRIPS)]
-        self.bright = [ImageEnhance.Contrast(panel[0]).enhance(1.04) for panel in panels]
+        # 将综合排名第 1 的王牌素材（picture(0)）直接落位在首帧展开槽位 START，确保静态封面与首帧最惊艳
+        panels = [
+            self.framed((index - self.START) % self.STRIPS, (self.active_w, self.H), clean=True)
+            for index in range(self.STRIPS)
+        ]
+        self.bright = [ImageEnhance.Contrast(panel[0]).enhance(1.05) for panel in panels]
         # 收窄时露出的那一条对准人物，不是固定取中间
         self.focus = [panel[1] * self.active_w for panel in panels]
-        self.dim = [ImageEnhance.Brightness(panel).enhance(0.84) for panel in self.bright]
+        self.dim = [ImageEnhance.Brightness(panel).enhance(0.82) for panel in self.bright]
+        self.seam_w = max(1, int(round(2.0 * s)))
+        self.edge_shadow_w = max(4, int(round(22.0 * s)))
+        ramp = np.linspace(0.42, 0.0, self.edge_shadow_w, dtype=np.float32)[None, :].repeat(self.H, 0)
+        self.shadow_right = rgba_from_alpha((0, 0, 0), ramp)
+        self.shadow_left = rgba_from_alpha((0, 0, 0), ramp[:, ::-1])
 
         _x_axis, y_axis = axes(self.size)
         alpha = smooth((y_axis - 0.4) / 0.6) * 0.98 * self.scrim_strength()
@@ -475,6 +502,7 @@ class Gallery(Cover):
         upcoming = (self.START + following) % self.STRIPS
         canvas = Image.new("RGB", self.size, (0, 0, 0))
         cursor = 0.0
+        bounds = []
         for index in range(self.STRIPS):
             amount = (1.0 - progress if index == active else 0.0) + (progress if index == upcoming else 0.0)
             width = self.rest_w + (self.active_w - self.rest_w) * amount
@@ -490,9 +518,19 @@ class Gallery(Cover):
             else:
                 strip = Image.blend(self.dim[index].crop(box), self.bright[index].crop(box), amount)
             canvas.paste(strip, (x0, 0))
-        # 画面本身不动：展开的那一幅里扫过一道柔光，像画框前面的玻璃慢慢转了个角度
+            bounds.append((x0, x1, amount))
+        # 画廊分栏暗缝 + 展开幅两侧轻柔纵深投影，让展开幅稳稳浮在前景
         canvas = canvas.convert("RGBA")
-        sheen = sweep(self.size, phase, 0.2, strength=0.16)
+        draw = ImageDraw.Draw(canvas)
+        for index, (x0, x1, amount) in enumerate(bounds):
+            if index > 0:
+                draw.line([(x0, 0), (x0, self.H)], fill=(8, 9, 12, 165), width=self.seam_w)
+            if amount > 0.12:
+                if x0 > 0:
+                    composite_at(canvas, with_alpha(self.shadow_left, amount), x0 - self.edge_shadow_w, 0)
+                if x1 < self.W:
+                    composite_at(canvas, with_alpha(self.shadow_right, amount), x1, 0)
+        sheen = sweep(self.size, phase, 0.2, strength=0.14)
         if sheen is not None:
             canvas.alpha_composite(sheen)
         canvas.alpha_composite(self.overlay)
@@ -535,9 +573,14 @@ class Titan(Cover):
         inset = int(card_h * 0.07)
         self.cards = []
         for index in range(self.count):
-            card = ImageEnhance.Brightness(self.fit(index, self.card_size)).enhance(0.86).convert("RGBA")
+            card = ImageEnhance.Brightness(self.fit(index, self.card_size)).enhance(0.88).convert("RGBA")
             card.alpha_composite(badge, (card_w - badge.width - inset, card_h - badge.height - inset))
-            card.alpha_composite(border_layer(self.card_size, radius, (255, 255, 255, 80), 2 * s))
+            card.alpha_composite(border_layer(self.card_size, radius, (255, 255, 255, 92), 2 * s))
+            ImageDraw.Draw(card).line(
+                [(radius, max(1, int(round(s)))), (card_w - radius, max(1, int(round(s))))],
+                fill=(255, 255, 255, 96),
+                width=max(1, int(round(1.5 * s))),
+            )
             self.cards.append(card.convert("RGB"))
         box = (*self.card_box, self.card_box[0] + card_w, self.card_box[1] + card_h)
         self.overlay.alpha_composite(shadow_layer(self.size, box, radius, 26 * s, 0.55, 10 * s))
@@ -563,11 +606,14 @@ class Titan(Cover):
         if progress <= 0:
             card = card_now
         else:
-            # 小窗里下一张从下方推上来
+            # 小窗里下一张从下方推上来，中间加一条 2px 暗分隔线防止两张亮图糊连
             shift = int(round(self.card_size[1] * progress))
-            card = Image.new("RGB", self.card_size)
-            card.paste(card_now, (0, -shift))
+            card = Image.new("RGB", self.card_size, (10, 12, 16))
+            card.paste(ImageEnhance.Brightness(card_now).enhance(1.0 - 0.18 * progress), (0, -shift))
             card.paste(card_next, (0, self.card_size[1] - shift))
+            seam_y = self.card_size[1] - shift
+            if 1 <= seam_y < self.card_size[1] - 1:
+                ImageDraw.Draw(card).line([(0, seam_y), (self.card_size[0], seam_y)], fill=(12, 14, 18), width=max(1, int(round(2 * self.s))))
         canvas.paste(card, self.card_box, self.card_mask)
         return canvas
 
@@ -583,11 +629,11 @@ class NotFound(Cover):
     """
 
     TEXT = "404"
-    BEATS = 4
-    # 一拍里的时间分配：404 停留、闪烁变成大图、大图停留，其余是闪烁回到 404
-    HOLD = 0.38
-    OUT = 0.2
-    FULL = 0.3
+    BEATS = 3
+    # 一拍（约 4.0s，较原版 3.0s 放慢切图速度）的时间分配：404 停留、加长雪花闪烁切换大图、纯净大图定格、雪花闪烁回下一幅 404
+    HOLD = 0.32
+    OUT = 0.27
+    FULL = 0.25
     # 数字的字高占画面高度的比例
     DIGIT_HEIGHT = 0.5
     # 透图的范围，是以 0 为中心的椭圆。soft 是融回白色，arc 是清晰的曲线，full 是全部透图
@@ -617,6 +663,10 @@ class NotFound(Cover):
         placed = Image.new("L", self.size, 0)
         placed.paste(digits.crop(box), self.box[:2])
         self.alpha = np.asarray(placed, dtype=np.float32) / 255.0
+        # 404 外沿极微弱冷白勾边：在低分辨率缩略图下防止暗图吃掉数字边界
+        rim_grown = placed.filter(ImageFilter.MaxFilter(max(3, int(round(3 * s)) | 1)))
+        rim_diff = ImageChops.subtract(rim_grown, placed)
+        self.digit_rim = np.asarray(rim_diff, dtype=np.float32) / 255.0 * 0.22
 
         x0, y0, x1, y1 = self.box
         wash = self._wash(x1 - x0, y1 - y0)
@@ -673,7 +723,10 @@ class NotFound(Cover):
 
     def _paint(self, fill, alpha=None):
         alpha = self.alpha if alpha is None else alpha
-        return self.base + (fill - self.base) * alpha[..., None]
+        painted = self.base + (fill - self.base) * alpha[..., None]
+        if alpha is self.alpha:
+            painted = painted + (self.white - painted) * self.digit_rim[..., None]
+        return painted
 
     def _hold(self, key, fill, phase=0.0):
         """404 停住的那几秒：数字不动，一条极淡的扫描线从上慢慢走到下，像屏幕在扫。"""
@@ -691,7 +744,7 @@ class NotFound(Cover):
         return frame
 
     def _snow(self, rng):
-        """没有信号时的雪花，颗粒按画面大小缩放。"""
+        """没有信号时的雪花，颗粒按画面大小缩放（保留原版极简高级黑白颗粒美学）。"""
         grain = max(2, self.H // 90)
         rows, columns = self.H // grain + 1, self.W // grain + 1
         field = rng.random((rows, columns), dtype=np.float32) * 255.0
@@ -759,29 +812,29 @@ class NotFound(Cover):
         rng = np.random.default_rng(current * 100000 + int(local * 90000))
         roll = rng.random()
         if local < self.HOLD + self.OUT:
-            # 404 开始闪烁，雪花和白字夹杂着大图，越来越稳，最后定在大图上
+            # 404 开始闪烁，原版高级雪花和白字持续时间更充分，夹杂着大图越来越稳，最后落稳到大图上
             amount = (local - self.HOLD) / self.OUT
-            if amount < 0.35:
-                fill = self.fills[current] if roll < 0.45 else (self.white if roll < 0.7 else self._snow(rng))
-                return self._glitch(fill, 0.55 + amount, rng, dim=0.4 if roll > 0.9 else 1.0)
-            if amount < 0.7:
-                if roll < 0.55:
+            if amount < 0.42:
+                fill = self.fills[current] if roll < 0.28 else (self.white if roll < 0.50 else self._snow(rng))
+                return self._glitch(fill, 0.55 + amount * 0.9, rng, dim=0.45 if roll > 0.92 else 1.0)
+            if amount < 0.76:
+                if roll < 0.40:
                     return self._glitch_screen(self.full[current], 0.9, rng)
-                return self._glitch(self._snow(rng) if roll < 0.8 else self.white, 0.9, rng)
-            return self._glitch_screen(self.full[current], 0.05 + (1.0 - amount) / 0.3 * 0.65, rng)
+                return self._glitch(self._snow(rng) if roll < 0.86 else self.white, 0.9, rng)
+            return self._glitch_screen(self.full[current], 0.05 + (1.0 - amount) / 0.24 * 0.65, rng)
         if local < self.HOLD + self.OUT + self.FULL:
-            # 完整的大图，没有 404，也没有主副标题
+            # 纯净静止的完整大图，没有 404、没有文字、没有往前推缩放
             if ("full", current) not in self._still:
                 self._still[("full", current)] = Image.fromarray(self.full[current].astype(np.uint8))
             return self._still[("full", current)]
 
-        # 再闪烁一次，回到下一张图的 404
-        amount = (local - self.HOLD - self.OUT - self.FULL) / (1.0 - self.HOLD - self.OUT - self.FULL)
-        if amount < 0.4:
+        # 再闪烁一次，以更充分的雪花过渡回到下一张图的 404
+        amount = (local - self.HOLD - self.OUT - self.FULL) / max(1e-4, 1.0 - self.HOLD - self.OUT - self.FULL)
+        if amount < 0.36:
             return self._glitch_screen(self.full[current], 0.5 + amount, rng)
-        if amount < 0.7:
-            return self._glitch(self.fills[following] if roll < 0.7 else self._snow(rng), 0.8, rng)
-        return self._glitch(self.fills[following], (1.0 - amount) / 0.3 * 0.45 + 0.02, rng)
+        if amount < 0.74:
+            return self._glitch(self._snow(rng) if roll < 0.60 else self.fills[following], 0.85, rng)
+        return self._glitch(self.fills[following], (1.0 - amount) / 0.26 * 0.45 + 0.02, rng)
 
 
 # ---------------------------------------------------------------- 风格 4：预告
@@ -808,6 +861,13 @@ class Trailer(Cover):
         bar_left, bar_right = right + W * 0.022, right + W * 0.06
         bar_points = [(bar_left, top), (bar_right, top), (bar_right - skew, bottom), (bar_left - skew, bottom)]
         self.window_mask = polygon_mask(self.size, main_points)
+        # 给右侧斜切主窗和细斜条加上极细半透明白边，让几何切口在暗底上更利落立体
+        edge_k = max(3, int(round(3 * s)) | 1)
+        win_erode = self.window_mask.filter(ImageFilter.MinFilter(edge_k))
+        self.window_rim = rgba_from_alpha((255, 255, 255), np.asarray(ImageChops.subtract(self.window_mask, win_erode), dtype=np.float32) / 255.0 * 0.24)
+        self.bar_mask = polygon_mask(self.size, bar_points)
+        bar_erode = self.bar_mask.filter(ImageFilter.MinFilter(edge_k))
+        self.bar_rim = rgba_from_alpha((255, 255, 255), np.asarray(ImageChops.subtract(self.bar_mask, bar_erode), dtype=np.float32) / 255.0 * 0.18)
         # 把窗口沿斜边切成几条，换图时一条条错开滑入，方向交替
         self.skew_ratio = skew / float(bottom - top)
         self.bands = []
@@ -815,7 +875,6 @@ class Trailer(Cover):
             first = left + (right - left) * band / self.BANDS
             second = left + (right - left) * (band + 1) / self.BANDS
             self.bands.append(polygon_mask(self.size, [(first, top), (second, top), (second - skew, bottom), (first - skew, bottom)]))
-        self.bar_mask = polygon_mask(self.size, bar_points)
         self.window_at = (int(left - skew), top)
         window_size = (int(right - left + skew) + 1, bottom - top)
         self.bar_at = (int(bar_left - skew), top)
@@ -966,9 +1025,19 @@ class Trailer(Cover):
         canvas = ground.convert("RGBA")
         canvas.alpha_composite(self.shade)
         canvas.paste(window, (0, 0), self.window_mask)
+        canvas.alpha_composite(self.window_rim)
         bar_layer = Image.new("RGB", self.size)
-        bar_layer.paste(bar, self.bar_at)
+        if raw > 0:
+            bar_next = self.bars[(following + 1) % self.count]
+            bar_slide = ease_out(raw)
+            b_off_y = int(round((1.0 - bar_slide) * self.H))
+            b_off_x = int(round(-b_off_y * self.skew_ratio))
+            bar_layer.paste(ImageEnhance.Brightness(self.bars[following]).enhance(1.0 - 0.3 * bar_slide), self.bar_at)
+            bar_layer.paste(bar_next, (self.bar_at[0] + b_off_x, self.bar_at[1] + b_off_y))
+        else:
+            bar_layer.paste(bar, self.bar_at)
         canvas.paste(bar_layer, (0, 0), self.bar_mask)
+        canvas.alpha_composite(self.bar_rim)
         # 画面和斜窗都不动：一道光沿着斜边缓缓扫过大图，刻度那边自己有一点起伏
         sheen = glass_sheen(self.size, self.window_mask, phase, period=9.0, offset=0.72, strength=0.15)
         if sheen is not None:
@@ -990,10 +1059,12 @@ class Surround(Cover):
         self.card_size = (int(W * 0.415), int(H * 0.87))
         radius = int(26 * s)
         mask = rounded_mask(self.card_size, radius)
+        card_border = border_layer(self.card_size, radius, (255, 255, 255, 42), 2 * s)
         self.cards = []
         for index in range(self.count):
             # 片名会和底部的大标题撞在一起，优先用背景图
             card = ImageEnhance.Contrast(self.fit(index, self.card_size, clean=True)).enhance(1.05).convert("RGBA")
+            card.alpha_composite(card_border)
             card.putalpha(mask)
             self.cards.append(card)
         self.radius = W * 0.62
@@ -1020,8 +1091,8 @@ class Surround(Cover):
 
     def frame(self, phase):
         current, _following, progress = beats(phase, self.count, hold=0.62, curve=ease_in_out)
-        # 停留时整圈弧幕仍在慢慢转，正面的画面始终有细微的变化
-        swing = 0.05 * math.sin(phase * 2.0 * math.pi * 3)
+        # 停留时整圈弧幕仍在慢慢转，幅度克制沉稳，phase=0 精确归中
+        swing = 0.032 * math.sin(phase * 2.0 * math.pi * 2)
         key = (current, round(progress, 4), round(swing, 4))
         if self._cached and self._cached[0] == key:
             return self._cached[1]
@@ -1064,13 +1135,18 @@ class Depth(Cover):
         self.front_mask = Image.new("L", self.size, 0)
         self.front_mask.paste(mask, (int(round(self.center[0] - self.front_size[0] / 2.0)),
                                      int(round(self.center[1] - self.front_size[1] / 2.0))))
-        border = border_layer(self.front_size, radius, (255, 255, 255, 44), 2 * s)
+        border = border_layer(self.front_size, radius, (255, 255, 255, 52), 2 * s)
         self.cards = []
+        self.back_cards = []
+        dof_r = max(0.8, 1.8 * s)
         for index in range(self.count):
             card = ImageEnhance.Contrast(self.fit(index, self.front_size)).enhance(1.05).convert("RGBA")
             card.alpha_composite(border)
             card.putalpha(mask)
             self.cards.append(card)
+            soft = card.filter(ImageFilter.GaussianBlur(dof_r))
+            soft.putalpha(mask)
+            self.back_cards.append(soft)
 
         # 文字和压暗固定在最前面那张的位置上，每张卡上前时都正好接住
         # 取整方式要和 composite_at 一致，错开一像素时亮图的底边会露出一条白线
@@ -1089,18 +1165,19 @@ class Depth(Cover):
         self.front_shadow = shadow_layer(self.size, shadow_box, radius, 30 * s, 0.6, 12 * s)
         self.overlay_alpha = None
 
-    def _draw(self, canvas, card, level):
+    def _draw(self, canvas, card, level, soft_card=None):
         """level 为 0 是最前面，越大越靠后，负数表示已经飞向镜头。"""
         if level >= 0:
             scale, rise, shade = 1.0 - 0.105 * level, level * self.H * 0.098, 1.0 - 0.24 * level
             fade = 1.0 if level <= self.LEVELS - 1 else max(0.0, self.LEVELS - level)
         else:
             scale, rise, shade = 1.0 - level * 0.34, level * self.H * 0.05, 1.0
-            fade = max(0.0, 1.0 + level * 1.15)
+            fade = max(0.0, 1.0 - ease_out(min(1.0, -level * 1.15)))
         if fade <= 0:
             return
+        src = soft_card if (soft_card is not None and level >= 1.35) else card
         size = (max(2, int(self.front_size[0] * scale)), max(2, int(self.front_size[1] * scale)))
-        layer = card.resize(size, Image.Resampling.BILINEAR)
+        layer = src.resize(size, Image.Resampling.BILINEAR)
         if shade < 1.0:
             layer = ImageEnhance.Brightness(layer).enhance(max(0.2, shade))
         composite_at(canvas, with_alpha(layer, fade), self.center[0] - size[0] / 2.0, self.center[1] - rise - size[1] / 2.0)
@@ -1110,7 +1187,8 @@ class Depth(Cover):
         ground = self.grounds[current] if progress <= 0 else Image.blend(self.grounds[current], self.grounds[following], progress)
         canvas = ground.convert("RGBA")
         for depth in range(self.LEVELS, 1, -1):
-            self._draw(canvas, self.cards[(current + depth) % self.count], depth - progress)
+            idx = (current + depth) % self.count
+            self._draw(canvas, self.cards[idx], depth - progress, soft_card=self.back_cards[idx])
         if progress <= 0:
             self._draw(canvas, self.cards[(current + 1) % self.count], 1.0)
             canvas.alpha_composite(self.front_shadow)
@@ -1146,7 +1224,12 @@ class Detail(Cover):
         self.hero_size = (int(W * 0.5), int(H * 0.585))
         radius = int(36 * s)
         self.hero_mask = rounded_mask(self.hero_size, radius)
-        self.heroes = [ImageEnhance.Contrast(self.fit(index, self.hero_size)).enhance(1.05) for index in range(self.count)]
+        hero_border = border_layer(self.hero_size, radius, (255, 255, 255, 54), 2 * s)
+        self.heroes = []
+        for index in range(self.count):
+            hero_img = ImageEnhance.Contrast(self.fit(index, self.hero_size)).enhance(1.05).convert("RGBA")
+            hero_img.alpha_composite(hero_border)
+            self.heroes.append(hero_img.convert("RGB"))
         hero_full = (*self.hero_box, self.hero_box[0] + self.hero_size[0], self.hero_box[1] + self.hero_size[1])
         # 停留时的那道柔光要落在这张卡的位置和形状里，另存一份整幅画布大小的遮罩
         self.hero_sheen_mask = Image.new("L", self.size, 0)
@@ -1173,8 +1256,11 @@ class Detail(Cover):
         self.thumb_size = (int((W - self.hero_box[0] * 2 - self.thumb_gap * 3) / 4.0), int(H * 0.235))
         self.thumb_y = int(H * 0.715)
         self.thumb_x = self.hero_box[0]
-        self.thumb_mask = rounded_mask(self.thumb_size, int(26 * s))
-        self.thumbs = [ImageEnhance.Brightness(self.fit(index, self.thumb_size)).enhance(0.86) for index in range(self.count)]
+        thumb_rad = int(26 * s)
+        self.thumb_mask = rounded_mask(self.thumb_size, thumb_rad)
+        self.thumb_border = border_layer(self.thumb_size, thumb_rad, (255, 255, 255, 48), 1.8 * s)
+        self.thumb_next_border = border_layer(self.thumb_size, thumb_rad, self.accent + (195,), 2.6 * s)
+        self.thumbs = [ImageEnhance.Brightness(self.fit(index, self.thumb_size)).enhance(0.88) for index in range(self.count)]
 
     def frame(self, phase):
         current, following, progress = beats(phase, self.count, hold=0.56, curve=ease_in_out)
@@ -1200,6 +1286,8 @@ class Detail(Cover):
         for slot in range(1, 5) if progress > 0 else range(0, 4):
             x_pos = int(round(self.thumb_x + (slot - progress) * step))
             canvas.paste(self.thumbs[(current + 1 + slot) % self.count], (x_pos, self.thumb_y), self.thumb_mask)
+            ring = self.thumb_next_border if (progress <= 0 and slot == 0) else self.thumb_border
+            composite_at(canvas, ring, x_pos, self.thumb_y)
         if progress <= 0:
             return canvas
 
@@ -1208,7 +1296,7 @@ class Detail(Cover):
         height = int(self.thumb_size[1] + (self.hero_size[1] - self.thumb_size[1]) * grow)
         x_pos = int(self.thumb_x + (self.hero_box[0] - self.thumb_x) * grow)
         y_pos = int(self.thumb_y + (self.hero_box[1] - self.thumb_y) * grow)
-        flying = ImageOps.fit(self.heroes[following], (width, height), method=Image.Resampling.BILINEAR)
+        flying = ImageOps.fit(self.heroes[following], (width, height), method=Image.Resampling.LANCZOS)
         radius = int(30 * self.s + 6 * self.s * grow)
         canvas.alpha_composite(shadow_layer(self.size, (x_pos, y_pos, x_pos + width, y_pos + height), radius, 26 * self.s, 0.55, 10 * self.s))
         canvas.paste(flying, (x_pos, y_pos), rounded_mask((width, height), radius))
@@ -1259,8 +1347,8 @@ class Fan(Cover):
         center_x = self.pivot[0] + math.sin(angle) * self.orbit
         center_y = self.pivot[1] - math.cos(angle) * self.orbit
         distance = abs(position)
-        shade = 1.0 - min(0.52, distance * 0.2)
-        layer = ImageEnhance.Brightness(poster).enhance(shade) if shade < 1.0 else poster
+        shade = 1.03 if distance < 0.18 else (1.0 - min(0.52, distance * 0.2))
+        layer = ImageEnhance.Brightness(poster).enhance(shade) if abs(shade - 1.0) > 1e-3 else poster
         turned = layer.rotate(-math.degrees(angle), resample=Image.Resampling.BILINEAR, expand=True)
         final = turned.resize((max(1, turned.width // 2), max(1, turned.height // 2)), Image.Resampling.BOX)
         x_pos, y_pos = center_x - final.width / 2.0, center_y - final.height / 2.0
@@ -1272,13 +1360,14 @@ class Fan(Cover):
 
     def frame(self, phase):
         current, following, progress = beats(phase, self.count, hold=0.62, curve=ease_back)
-        # 扇子自己转动、停下时回弹，已经是它该有的动；底图不再跟着晃，只极缓地呼吸
-        key = (current, round(progress, 4))
+        breath = breathe(phase, cycles=2, amount=0.026)
+        # 缓存键包含背景呼吸比例，避免停留期底图冻住或首尾不连贯
+        key = (current, round(progress, 4), round(breath, 3))
         if self._cached and self._cached[0] == key:
             return self._cached[1]
         blend = max(0.0, min(1.0, progress))
         ground = self.grounds[current] if blend <= 0 else Image.blend(self.grounds[current], self.grounds[following], blend)
-        canvas = slid(ground, breathe(phase, cycles=2, amount=0.026)).convert("RGBA")
+        canvas = slid(ground, breath).convert("RGBA")
         canvas.alpha_composite(self.shade)
         slots = sorted(range(-4, 6), key=lambda slot: -abs(slot - progress))
         for slot in slots:

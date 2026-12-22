@@ -10,6 +10,7 @@ const props = defineProps({
   api: { type: Object, default: null },
   hostSdk: { type: Object, default: null },
   pluginId: { type: String, required: true },
+  sourcePluginId: { type: String, default: '' },
 })
 
 const injectedSdk = inject('moviepilot:sdk', null)

@@ -860,15 +860,11 @@ const QUICK_AI_PROMPTS = [
 
 async function copyPromptText(text) {
   if (!text) return
-  try {
-    if (navigator?.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      showMessage('success', `已复制咔嗒指令：「${text}」，直接发给智能助手即可`)
-      host.haptic('light')
-      return
-    }
-  } catch {
-    // fallback below
+  const copied = await host.copyText(text)
+  if (copied) {
+    showMessage('success', `已复制咔嗒指令：「${text}」，直接发给智能助手即可`)
+    host.haptic('light')
+    return
   }
   showMessage('info', `直接对智能助手「咔嗒」说：「${text}」`)
 }
@@ -1071,9 +1067,28 @@ watch(activeTab, nextTab => {
 })
 watch(settingsRef, instance => instance?.focusHeading())
 watch([isWebAppPage, running, () => state.value?.enabled, busyAction], syncShellHeaderButton)
+watch(
+  () => host.isOnline.value,
+  (online, prevOnline) => {
+    if (online && prevOnline === false && !disposed && !settingsOpen.value) {
+      sseSub?.reconnect?.()
+      void loadState({ silent: true })
+    }
+  },
+)
+
+function handleVisibilityResume() {
+  if (document.hidden || disposed || settingsOpen.value) return
+  if (running.value) {
+    void pollTaskState()
+  } else if (!sseConnected.value && state.value) {
+    sseSub?.reconnect?.()
+  }
+}
 
 onMounted(() => {
   emit('layout', { maxWidth: '78rem' })
+  document.addEventListener('visibilitychange', handleVisibilityResume)
   host.registerBack(handleBackPress)
   const dispatchExternalAction = ({ actionId }) => {
     if (actionId === 'generate') void handleGenerateAll()
@@ -1111,6 +1126,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityResume)
   unregisterHeaderBtn?.()
   unregisterHeaderBtn = null
   shellTabsCtrl?.dispose?.()

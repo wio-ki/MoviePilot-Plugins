@@ -64,6 +64,33 @@ function base64ToBlob(base64: string, mimeType = 'application/octet-stream'): Bl
   return new Blob([bytes], { type: mimeType })
 }
 
+function base64ToUtf8(base64: string): string {
+  const clean = String(base64 || '').replace(/^data:[^;]+;base64,/, '')
+  const binary = atob(clean)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new TextDecoder('utf-8').decode(bytes)
+}
+
+function utf8ToBase64(text: string): string {
+  const bytes = new TextEncoder().encode(text)
+  return arrayBufferToBase64(bytes.buffer)
+}
+
+function describePickerError(error: any, fallback: string): string {
+  const code = String(error?.code || '').toUpperCase()
+  if (code === 'PICKER_BUSY') return '已有文件选择窗口打开，请稍候再试'
+  if (code === 'PICKER_INTERRUPTED') return ''
+  if (code === 'PICKER_FAILED') return '无法打开系统文件选择器，请稍后重试'
+  if (code === 'FILE_TOO_LARGE') return '所选文件超过 15 MB 上限，请选择更小的文件'
+  if (code === 'TYPE_MISMATCH') return '所选文件类型不符合要求，请重新选择'
+  if (code === 'UNSUPPORTED_PARAMETER') return '当前系统选择器不支持该文件过滤条件，请重试'
+  if (code === 'PERMISSION_DENIED') return '缺少访问权限，请在系统设置中授权后重试'
+  if (code === 'READ_FAILED') return '读取所选文件失败，请重试'
+  if (code === 'NOTIFY_LIMIT_REACHED') return '系统本地通知额度已满，请稍后再试'
+  return error?.message || fallback
+}
+
 function pickLocalBrowserFile(accept: string): Promise<File | null> {
   return new Promise(resolve => {
     const input = document.createElement('input')
@@ -110,6 +137,7 @@ export function usePluginHost(props: PluginHostProps) {
   const sourceSlug = computed(() => String(sourcePluginId.value || 'mediacovergenerator').toLowerCase())
 
   const platform = ref<'web' | 'app' | 'ios' | 'android' | 'harmonyos'>(isAppRuntime.value ? 'app' : 'web')
+  const deviceCapabilities = ref<Set<string>>(new Set())
   const isAndroid = computed(() => platform.value === 'android')
   const isHarmony = computed(() => platform.value === 'harmonyos')
   const accentColor = 'var(--mp-accent, #2FA97C)'
@@ -221,6 +249,22 @@ export function usePluginHost(props: PluginHostProps) {
       .catch(() => {})
   }
 
+  if (isAppRuntime.value && typeof native?.device?.getCapabilities === 'function') {
+    Promise.resolve(native.device.getCapabilities())
+      .then(report => {
+        if (Array.isArray(report?.capabilities)) {
+          deviceCapabilities.value = new Set(report.capabilities.map(String))
+        }
+        const raw = String(report?.platform || '').toLowerCase()
+        if (platform.value === 'app' && raw) {
+          if (raw.includes('harmony') || raw.includes('ohos')) platform.value = 'harmonyos'
+          else if (raw.includes('android')) platform.value = 'android'
+          else if (raw.includes('ios')) platform.value = 'ios'
+        }
+      })
+      .catch(() => {})
+  }
+
   const dispatchWidgetAction = (payload: any) => {
     const actionId = payload?.actionId || payload?.data?.actionId || payload?.payload?.actionId || ''
     if (!actionId) return
@@ -244,6 +288,12 @@ export function usePluginHost(props: PluginHostProps) {
           }
         } else if (type === 'widget.action') {
           dispatchWidgetAction(data)
+        } else if (type === 'device.notify.error') {
+          const msg = describePickerError(data, data?.message || '')
+          if (msg && String(data?.code || '').toUpperCase() === 'PERMISSION_DENIED') {
+            // 不打断业务流程，仅在权限明确被拒时温和提示一次
+            notify('info', '未授予 App 本地通知权限，可前往系统设置开启')
+          }
         }
       })
       if (typeof offNative === 'function') cleanups.push(offNative)
@@ -375,10 +425,31 @@ export function usePluginHost(props: PluginHostProps) {
   function notifyLocal(title: string, body: string) {
     if (!isAppRuntime.value || typeof native?.device?.notify !== 'function') return
     try {
-      Promise.resolve(native.device.notify({ title, body })).catch(() => {})
+      Promise.resolve(native.device.notify({ id: 'mcg_task_done', title, body })).catch(() => {})
     } catch {
       // ignore unsupported notification API
     }
+  }
+
+  async function copyText(text: string): Promise<boolean> {
+    if (!text) return false
+    if (isAppRuntime.value && typeof native?.device?.copyText === 'function') {
+      try {
+        await native.device.copyText(text)
+        return true
+      } catch {
+        // fallback to Web Clipboard API below
+      }
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+        return true
+      }
+    } catch {
+      // ignore unavailable clipboard
+    }
+    return false
   }
 
   function setKeepAwake(enabled: boolean) {
@@ -632,7 +703,8 @@ export function usePluginHost(props: PluginHostProps) {
     const actionRow = {
       type: 'row',
       gap: 6,
-      align: 'spaceBetween',
+      justify: 'spaceBetween',
+      align: 'center',
       children: [
         { type: 'button', label: '打开工坊', tone: 'secondary', action: { type: 'openPlugin', surface: 'data' } },
         { type: 'button', label: '换风格', tone: 'secondary', action: { type: 'pluginAction', actionId: 'rotate' } },
@@ -650,10 +722,11 @@ export function usePluginHost(props: PluginHostProps) {
       gap: 8,
       align: 'center',
       children: [
-        { type: 'image', url: artworkPath, width: 96, height: 54, cornerRadius: 8 },
+        { type: 'image', url: artworkPath, width: 96, height: 54, radius: 8 },
         {
           type: 'column',
           gap: 3,
+          flex: 1,
           children: [
             { type: 'text', text: `${String(index).padStart(2, '0')} ${styleName} · ${variantLabel}`, size: 'md', weight: 'bold', maxLines: 1 },
             { type: 'text', text: `${libs.length} 个媒体库${ownCount ? ` · ${ownCount} 独享` : ''}`, size: 'sm', tone: 'secondary', maxLines: 1 },
@@ -667,7 +740,7 @@ export function usePluginHost(props: PluginHostProps) {
       type: 'column',
       gap: 4,
       children: [
-        { type: 'image', url: artworkPath, width: 120, height: 68, cornerRadius: 10 },
+        { type: 'image', url: artworkPath, width: 120, height: 68, radius: 10 },
         { type: 'text', text: `${String(index).padStart(2, '0')} ${styleName}`, size: 'sm', weight: 'bold', maxLines: 1 },
         { type: 'badge', text: statusText, tone: statusTone },
       ],
@@ -679,11 +752,21 @@ export function usePluginHost(props: PluginHostProps) {
       children: [
         headerRow,
         ...(running
-          ? [{ type: 'progress', label: task.library ? `正在处理：${task.library}` : '正在生成…', value: progressRatio, valueText: total > 0 ? `${done}/${total}` : '…', tone: 'accent' }]
+          ? [{ type: 'progress', label: task.library ? `正在处理：${task.library}` : '正在生成…', text: total > 0 ? `${done}/${total}` : '…', value: progressRatio, tone: 'accent' }]
           : []),
         actionRow,
       ],
     }
+
+    const kpiCol = (label: string, value: string, tone: string) => ({
+      type: 'column',
+      gap: 2,
+      flex: 1,
+      children: [
+        { type: 'text', text: value, size: 'md', weight: 'bold', tone, tabularNums: true, maxLines: 1 },
+        { type: 'text', text: label, size: 'xs', tone: 'secondary', maxLines: 1 },
+      ],
+    })
 
     const largeLayout = {
       type: 'column',
@@ -693,19 +776,27 @@ export function usePluginHost(props: PluginHostProps) {
         {
           type: 'row',
           gap: 8,
-          align: 'spaceBetween',
+          justify: 'spaceBetween',
+          align: 'center',
           children: [
-            { type: 'metric', label: '媒体库', value: String(libs.length), tone: 'default' },
-            { type: 'metric', label: '独享风格', value: String(ownCount), tone: 'accent' },
-            { type: 'metric', label: '锁定保护', value: String(lockedCount), tone: 'secondary' },
+            kpiCol('媒体库', String(libs.length), 'default'),
+            kpiCol('独享风格', String(ownCount), 'accent'),
+            kpiCol('锁定保护', String(lockedCount), 'secondary'),
           ],
         },
         ...(running
-          ? [{ type: 'progress', label: task.library ? `正在处理：${task.library}` : '正在生成…', value: progressRatio, valueText: total > 0 ? `${done}/${total}` : '…', tone: 'accent' }]
+          ? [{ type: 'progress', label: task.library ? `正在处理：${task.library}` : '正在生成…', text: total > 0 ? `${done}/${total}` : '…', value: progressRatio, tone: 'accent' }]
           : []),
         actionRow,
       ],
     }
+
+    const widgetItems = libs.slice(0, 5).map((item: any, idx: number) => ({
+      id: `lib-${idx}`,
+      title: String(item.name || ''),
+      subtitle: String(item.status?.style || ''),
+      trailing: item.override?.locked ? '已锁定' : (item.status?.ok ? '已更新' : '待命'),
+    }))
 
     const snapshot = {
       widgetKey: WIDGET_KEY,
@@ -714,12 +805,13 @@ export function usePluginHost(props: PluginHostProps) {
       subtitle: `${String(index).padStart(2, '0')} ${styleName} · ${variantLabel}`,
       accentHex: '#2FA97C',
       artworkPath,
-      updatedAt: Date.now() / 1000,
+      updatedAt: Math.floor(Date.now() / 1000),
       metrics: [
         { id: 'libs', label: '媒体库', value: String(libs.length), tone: 'default' },
         { id: 'own', label: '独享风格', value: String(ownCount), tone: 'accent' },
         { id: 'locked', label: '锁定保护', value: String(lockedCount), tone: 'secondary' },
       ],
+      items: widgetItems,
       layout: mediumLayout,
       layouts: {
         small: smallLayout,
@@ -737,9 +829,9 @@ export function usePluginHost(props: PluginHostProps) {
 
   /**
    * 严格按官方 Frontend SDK v1 契约调用宿主目录选择器：
-   * `files.select({ kind: 'directory', multiple: false }) -> PluginOperationResult<PluginFileItem[]>`
+   * 后端仅读取本机挂载路径，默认限定 `storage: 'local'` 防止在 V3 多实例存储下误选云盘目录。
    */
-  async function selectHostDirectory({ storage }: { storage?: string; title?: string } = {}): Promise<string | null> {
+  async function selectHostDirectory({ storage = 'local' }: { storage?: string; title?: string } = {}): Promise<string | null> {
     if (!canSelectFiles.value || !sdk?.files?.select) return null
     try {
       const result = await sdk.files.select({
@@ -762,7 +854,12 @@ export function usePluginHost(props: PluginHostProps) {
     let blob: Blob | null = null
     let filename = 'material.jpg'
 
-    if (isAppRuntime.value && typeof native?.device?.pickMedia === 'function') {
+    const hasNativePickMedia =
+      isAppRuntime.value
+      && typeof native?.device?.pickMedia === 'function'
+      && (deviceCapabilities.value.size === 0 || deviceCapabilities.value.has('device.pickMedia'))
+
+    if (hasNativePickMedia && native?.device?.pickMedia) {
       try {
         const picked = await native.device.pickMedia({ source: 'library', mediaType: 'image', multiple: false, includeBase64: true })
         if (!picked || picked.cancelled) return null
@@ -777,7 +874,8 @@ export function usePluginHost(props: PluginHostProps) {
         filename = item.name || item.fileName || 'material.jpg'
       } catch (error: any) {
         if (error?.code === 'CANCELLED') return null
-        notify('error', error?.message || '选择图片失败')
+        const errMsg = describePickerError(error, '选择图片失败')
+        if (errMsg) notify('error', errMsg)
         return null
       }
     } else {
@@ -807,12 +905,31 @@ export function usePluginHost(props: PluginHostProps) {
     let filename = 'custom.ttf'
 
     if (isAppRuntime.value && typeof native?.device?.pickFile === 'function') {
+      const acceptFallbacks: string[][] = [
+        ['.ttf', '.otf', '.woff', '.woff2', '.ttc', 'font/ttf', 'font/otf', 'font/woff', 'font/woff2'],
+        ['.ttf', '.otf', '.woff', '.woff2'],
+        [],
+      ]
       try {
-        const picked = await native.device.pickFile({
-          accept: ['font/ttf', 'font/otf', 'font/woff', 'font/woff2', 'font/collection', 'application/octet-stream'],
-          multiple: false,
-          includeBase64: true,
-        })
+        let picked: any = null
+        let lastError: any = null
+        for (const accept of acceptFallbacks) {
+          try {
+            picked = await native.device.pickFile({
+              accept,
+              multiple: false,
+              includeBase64: true,
+            })
+            lastError = null
+            break
+          } catch (err: any) {
+            lastError = err
+            if (String(err?.code || '').toUpperCase() !== 'UNSUPPORTED_PARAMETER') {
+              throw err
+            }
+          }
+        }
+        if (lastError) throw lastError
         if (!picked || picked.cancelled) return null
         const list = Array.isArray(picked.files) ? picked.files : (Array.isArray(picked.items) ? picked.items : [])
         const item: any = list[0]
@@ -825,7 +942,8 @@ export function usePluginHost(props: PluginHostProps) {
         filename = item.name || item.fileName || 'custom.ttf'
       } catch (error: any) {
         if (error?.code === 'CANCELLED') return null
-        notify('error', error?.message || '选择字体文件失败')
+        const errMsg = describePickerError(error, '选择字体文件失败')
+        if (errMsg) notify('error', errMsg)
         return null
       }
     } else {
@@ -855,11 +973,42 @@ export function usePluginHost(props: PluginHostProps) {
       const raw = await apiGet('export_preset')
       const data = unwrapEnvelope(raw)
       const jsonText = JSON.stringify(data, null, 2)
+      const fileName = `mcg-preset-${new Date().toISOString().slice(0, 10)}.json`
+
+      if (isAppRuntime.value) {
+        if (isHarmony.value) {
+          const copied = await copyText(jsonText)
+          if (copied) {
+            haptic('success')
+            notify('success', '已将风格方案 JSON 复制到剪贴板，可粘贴保存或分享')
+            return true
+          }
+        } else if (typeof native?.device?.share === 'function') {
+          const res = await native.device.share({
+            title: fileName,
+            text: '动态封面工坊风格方案包',
+            base64: utf8ToBase64(jsonText),
+            mimeType: 'application/json',
+            fileName,
+          })
+          if (res?.cancelled || res?.outcome === 'cancelled') return false
+          haptic('success')
+          notify('success', res?.outcome === 'copied' ? '已复制风格方案 JSON' : '已调起系统分享/保存方案包')
+          return true
+        }
+        const copied = await copyText(jsonText)
+        if (copied) {
+          haptic('success')
+          notify('success', '已将风格方案 JSON 复制到剪贴板')
+          return true
+        }
+      }
+
       const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' })
       const url = URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
-      link.download = `mcg-preset-${new Date().toISOString().slice(0, 10)}.json`
+      link.download = fileName
       document.body.appendChild(link)
       link.click()
       link.remove()
@@ -874,10 +1023,35 @@ export function usePluginHost(props: PluginHostProps) {
   }
 
   async function pickAndImportPresetFile({ merge = false } = {}): Promise<boolean> {
-    const file = await pickLocalBrowserFile('.json,application/json')
-    if (!file) return false
+    let text = ''
+    if (isAppRuntime.value && typeof native?.device?.pickFile === 'function') {
+      try {
+        const picked = await native.device.pickFile({
+          accept: ['application/json', '.json'],
+          multiple: false,
+          includeBase64: true,
+        })
+        if (!picked || picked.cancelled) return false
+        const list = Array.isArray(picked.files) ? picked.files : (Array.isArray(picked.items) ? picked.items : [])
+        const item: any = list[0]
+        if (!item) return false
+        if (item.truncated || !item.base64) {
+          notify('warning', '未能读取完整方案文件，请确认文件小于 15 MB 后重试')
+          return false
+        }
+        text = base64ToUtf8(item.base64)
+      } catch (error: any) {
+        if (error?.code === 'CANCELLED') return false
+        const errMsg = describePickerError(error, '选择方案文件失败')
+        if (errMsg) notify('error', errMsg)
+        return false
+      }
+    } else {
+      const file = await pickLocalBrowserFile('.json,application/json')
+      if (!file) return false
+      text = await file.text()
+    }
     try {
-      const text = await file.text()
       const preset = JSON.parse(text)
       const raw = await apiPost('import_preset', { preset, merge })
       unwrapEnvelope(raw)
@@ -908,11 +1082,18 @@ export function usePluginHost(props: PluginHostProps) {
           notify('success', '已保存到系统相册')
           return true
         }
+        if (res?.cancelled) {
+          return false
+        }
         notify('warning', '未完成保存，请检查相册权限或重试')
         return false
       } catch (error: any) {
+        if (error?.code === 'CANCELLED') return false
         haptic('error')
-        notify('error', error?.message || '保存到相册失败')
+        const msg = error?.code === 'PERMISSION_DENIED'
+          ? '缺少相册写入权限，请在系统设置中授权后重试'
+          : (error?.message || '保存到相册失败')
+        notify('error', msg)
         return false
       }
     }
@@ -968,14 +1149,16 @@ export function usePluginHost(props: PluginHostProps) {
         return false
       }
       const base64 = arrayBufferToBase64(buffer)
-      await native.device.share({
+      const res = await native.device.share({
         title: item.title || item.name,
         text: `${item.title || '媒体库封面'} · 动态封面工坊`,
         base64,
         mimeType: item.mime_type || 'image/jpeg',
         fileName: item.name,
       })
+      if (res?.cancelled || res?.outcome === 'cancelled') return false
       haptic('light')
+      if (res?.outcome === 'copied') notify('success', '已复制到剪贴板')
       return true
     } catch (error: any) {
       if (error?.code === 'ABORTED' || error?.name === 'AbortError') return false
@@ -1012,6 +1195,7 @@ export function usePluginHost(props: PluginHostProps) {
     sdk,
     native,
     platform,
+    deviceCapabilities,
     locale,
     isOnline,
     isAdmin,
@@ -1046,6 +1230,7 @@ export function usePluginHost(props: PluginHostProps) {
     saveConfig,
     emitAgent,
     haptic,
+    copyText,
     notify,
     notifyLocal,
     setKeepAwake,

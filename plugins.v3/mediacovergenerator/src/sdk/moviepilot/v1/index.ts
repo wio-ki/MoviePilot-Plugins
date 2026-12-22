@@ -98,6 +98,7 @@ export interface PluginFileItem {
 export interface PluginFileServices {
   browse(): Promise<PluginOperationResult>
   select(options?: {
+    instances?: boolean
     storage?: string
     initial?: PluginFileItem
     kind?: 'file' | 'directory' | 'any'
@@ -195,16 +196,18 @@ export interface PluginNativeWidgetServices {
 }
 
 export interface PluginNativeDeviceServices {
-  getCapabilities?(): Promise<{ platform: string; capabilities: string[] }>
-  getInfo?(): Promise<{ platform?: string; os?: string; system?: string; locale?: string }>
+  getCapabilities?(): Promise<{ platform: string; capabilities: string[]; features?: Record<string, any> }>
+  getInfo?(): Promise<{ platform?: string; os?: string; system?: string; appVersion?: string; locale?: string }>
   checkPermission?(permission: string, options?: { request?: boolean }): Promise<{ permission: string; status: string; granted?: boolean }>
   haptic?(style?: string): void
-  share?(options: Record<string, unknown>): Promise<{ completed?: boolean; cancelled?: boolean }>
+  copyText?(text: string): Promise<{ copied?: boolean }>
+  readClipboard?(): Promise<{ text: string }>
+  share?(options: Record<string, unknown>): Promise<{ completed?: boolean; cancelled?: boolean; outcome?: 'completed' | 'cancelled' | 'opened' | 'copied' }>
   keepAwake?(enabled: boolean): Promise<{ enabled: boolean }>
-  notify?(options: { title: string; body?: string; id?: string; delaySec?: number }): Promise<{ scheduled: boolean; id: string }>
+  notify?(options: { title: string; body?: string; id?: string; delaySec?: number }): Promise<{ scheduled: boolean; id: string; mechanism?: string; persistent?: boolean }>
   pickMedia?(options?: Record<string, unknown>): Promise<{ cancelled: boolean; files?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>
   pickFile?(options?: Record<string, unknown>): Promise<{ cancelled: boolean; files?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> }>
-  saveMedia?(options: Record<string, unknown>): Promise<{ saved: boolean }>
+  saveMedia?(options: Record<string, unknown>): Promise<{ saved: boolean; cancelled?: boolean; mimeType?: string; destination?: string }>
 }
 
 export interface PluginNativeHostServices {

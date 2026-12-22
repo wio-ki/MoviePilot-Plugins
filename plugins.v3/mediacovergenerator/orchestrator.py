@@ -545,13 +545,27 @@ class CoverOrchestrator:
             p._publish_event("task_state")
 
         if send_notification and p._notify:
-            self._send_rich_notification(tips, detail_entries, latest_saved_path)
+            self._send_rich_notification(
+                tips,
+                detail_entries,
+                latest_saved_path,
+                counts=counts,
+                failed_details=failed_details,
+                default_style=default_style,
+            )
         return tips
 
     def _send_rich_notification(
-        self, summary: str, detail_entries: List[Tuple[str, str]], latest_saved_path: Optional[Path]
+        self,
+        summary: str,
+        detail_entries: List[Tuple[str, str]],
+        latest_saved_path: Optional[Path],
+        *,
+        counts: Optional[Dict[str, int]] = None,
+        failed_details: Optional[List[str]] = None,
+        default_style: str = "",
     ) -> None:
-        """结合 V3 `NotificationContent` 与 `native_image=True` 发送结构化富媒体通知。"""
+        """结合 V3.3+ `NotificationContent` / `notice_type` / `template_vars` 与 `native_image=True` 发送富媒体通知。"""
         p = self.plugin
         lines = [f"{name}：{msg}" for name, msg in detail_entries[:10]]
         body = summary
@@ -561,35 +575,79 @@ class CoverOrchestrator:
                 body += f"\n…等共 {len(detail_entries)} 个媒体库"
 
         sections: List[Tuple[Optional[str], Optional[str]]] = []
+        collapse_details = len(detail_entries) > 4
         if detail_entries:
-            sections.append(("媒体库明细", None))
-            for name, msg in detail_entries[:12]:
-                sections.append((name, msg))
-            if len(detail_entries) > 12:
-                sections.append(("其余", f"另有 {len(detail_entries) - 12} 个媒体库已处理"))
+            if collapse_details:
+                # 媒体库较多时按官方 FAQ #23 合并为可折叠明细块（Telegram 渲染为 <blockquote expandable>），防刷屏
+                detail_lines = [f"{name}：{msg}" for name, msg in detail_entries[:18]]
+                if len(detail_entries) > 18:
+                    detail_lines.append(f"…其余 {len(detail_entries) - 18} 个媒体库已处理")
+                sections.append(("媒体库明细", "\n".join(detail_lines)))
+            else:
+                sections.append(("媒体库明细", None))
+                for name, msg in detail_entries:
+                    sections.append((name, msg))
 
-        rich_content = build_rich_notification("动态封面工坊", summary, sections)
+        c = counts or {}
+        uploaded_cnt = int(c.get("uploaded") or 0)
+        failed_cnt = int(c.get("failed") or 0)
+        local_cnt = int(c.get("local") or 0)
+        skipped_cnt = int(c.get("skipped") or 0)
+        variant, style_idx = get_cover_style_parts(default_style or p._cover_style)
+        style_text = style_label(style_idx, variant)
+        fields: List[Tuple[str, str, bool]] = [
+            ("成功更新", f"{uploaded_cnt} 个", False),
+            ("失败数量" if failed_cnt else "默认风格", f"{failed_cnt} 个" if failed_cnt else style_text, False),
+        ]
+        if failed_cnt:
+            fields.append(("默认风格", style_text, False))
+        if local_cnt:
+            fields.append(("仅本地保存", f"{local_cnt} 个", False))
+        if skipped_cnt:
+            fields.append(("已跳过", f"{skipped_cnt} 个", False))
+
+        notice_type = "cover_failed" if failed_cnt > 0 else "cover_batch_done"
+        footer = "动态封面工坊 · 异常提醒" if failed_cnt > 0 else "动态封面工坊 · 自动更新"
+        rich_content = build_rich_notification(
+            "动态封面工坊",
+            summary,
+            sections,
+            fields=fields,
+            footer=footer,
+            collapsed_details=collapse_details,
+        )
         preview_img = p._storage.extract_first_frame_jpeg(latest_saved_path) if latest_saved_path else None
-        extra_kwargs: Dict[str, Any] = {}
+        extra_kwargs: Dict[str, Any] = {
+            "notice_type": notice_type,
+            "template_vars": {
+                "summary": summary,
+                "uploaded": uploaded_cnt,
+                "failed": failed_cnt,
+                "local": local_cnt,
+                "skipped": skipped_cnt,
+                "style": style_text,
+                "failed_libraries": "；".join((failed_details or [])[:6]),
+            },
+        }
         if rich_content is not None:
             extra_kwargs["rich_content"] = rich_content
+        base_kwargs: Dict[str, Any] = {
+            "mtype": NotificationType.Plugin,
+            "title": "动态封面工坊",
+            "text": body,
+        }
+        if preview_img and preview_img.is_file():
+            base_kwargs["image"] = preview_img
+            base_kwargs["native_image"] = True
         try:
-            if preview_img and preview_img.is_file():
-                p.post_message(
-                    mtype=NotificationType.Plugin,
-                    title="动态封面工坊",
-                    text=body,
-                    image=preview_img,
-                    native_image=True,
-                    **extra_kwargs,
-                )
-            else:
-                p.post_message(
-                    mtype=NotificationType.Plugin,
-                    title="动态封面工坊",
-                    text=body,
-                    **extra_kwargs,
-                )
+            p.post_message(**base_kwargs, **extra_kwargs)
+        except TypeError:
+            # 兼容不支持 notice_type / template_vars 的旧版 MoviePilot 宿主
+            fallback_kwargs = {"rich_content": rich_content} if rich_content is not None else {}
+            try:
+                p.post_message(**base_kwargs, **fallback_kwargs)
+            except Exception as error:
+                logger.warning(f"发送封面更新通知失败: {error}")
         except Exception as error:
             logger.warning(f"发送封面更新通知失败: {error}")
 

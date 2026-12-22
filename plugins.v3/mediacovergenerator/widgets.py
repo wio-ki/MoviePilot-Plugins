@@ -71,7 +71,7 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
             "url": artwork_path,
             "width": 120,
             "height": 68,
-            "cornerRadius": 10,
+            "radius": 10,
         },
         {
             "type": "text",
@@ -90,8 +90,8 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
         small_children.append({
             "type": "progress",
             "label": current_lib or "生成中",
+            "text": f"{done}/{total}" if total > 0 else "…",
             "value": progress_ratio,
-            "valueText": f"{done}/{total}" if total > 0 else "…",
             "tone": "accent",
         })
 
@@ -107,11 +107,12 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
                     "url": artwork_path,
                     "width": 96,
                     "height": 54,
-                    "cornerRadius": 8,
+                    "radius": 8,
                 },
                 {
                     "type": "column",
                     "gap": 3,
+                    "flex": 1,
                     "children": [
                         {
                             "type": "text",
@@ -145,8 +146,8 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
         medium_children.append({
             "type": "progress",
             "label": f"正在处理：{current_lib}" if current_lib else "正在生成封面…",
+            "text": f"{done}/{total}" if total > 0 else "进行中",
             "value": progress_ratio,
-            "valueText": f"{done}/{total}" if total > 0 else "进行中",
             "tone": "accent",
         })
     elif last_message:
@@ -161,7 +162,8 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
     action_row = {
         "type": "row",
         "gap": 6,
-        "align": "spaceBetween",
+        "justify": "spaceBetween",
+        "align": "center",
         "children": [
             {
                 "type": "button",
@@ -188,17 +190,30 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
     }
     medium_children.append(action_row)
 
+    def _kpi_block(label: str, value: str, tone: str) -> Dict[str, Any]:
+        """使用 MP V3.3+ 白名单节点（column + text）绘制单格 KPI，避免非白名单节点被宿主清洗丢弃。"""
+        return {
+            "type": "column",
+            "gap": 2,
+            "flex": 1,
+            "children": [
+                {"type": "text", "text": value, "size": "md", "weight": "bold", "tone": tone, "tabularNums": True, "maxLines": 1},
+                {"type": "text", "text": label, "size": "xs", "tone": "secondary", "maxLines": 1},
+            ],
+        }
+
     # ---- Large (4x4) 详情布局 ----
     large_children: List[Dict[str, Any]] = [
         medium_children[0],
         {
             "type": "row",
             "gap": 8,
-            "align": "spaceBetween",
+            "justify": "spaceBetween",
+            "align": "center",
             "children": [
-                {"type": "metric", "label": "媒体库", "value": str(total_libs), "tone": "default"},
-                {"type": "metric", "label": "独享风格", "value": str(own_count), "tone": "accent"},
-                {"type": "metric", "label": "锁定保护", "value": str(locked_count), "tone": "secondary"},
+                _kpi_block("媒体库", str(total_libs), "default"),
+                _kpi_block("独享风格", str(own_count), "accent"),
+                _kpi_block("锁定保护", str(locked_count), "secondary"),
             ],
         },
     ]
@@ -217,7 +232,8 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
         for item in recent_libs[:3]:
             large_children.append({
                 "type": "row",
-                "align": "spaceBetween",
+                "justify": "spaceBetween",
+                "align": "center",
                 "gap": 6,
                 "children": [
                     {
@@ -252,7 +268,7 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
         "subtitle": f"{index:02d} {info.name} · {variant_label}",
         "accentHex": "#2FA97C",
         "artworkPath": artwork_path,
-        "updatedAt": time.time(),
+        "updatedAt": int(time.time()),
         "metrics": [
             {
                 "id": "style",
@@ -284,3 +300,158 @@ def build_widget_snapshot(plugin: Any, key: str = PRIMARY_WIDGET_KEY) -> Optiona
             "large": {"type": "column", "gap": 6, "children": large_children},
         },
     }
+
+
+def build_native_dashboard_elements(plugin: Any) -> List[Dict[str, Any]]:
+    """
+    为 MoviePilot-App 原生仪表盘与非联邦容器提供 Vuetify JSON 降级展示元素（严格遵循官方 plugin-ui-schema）。
+
+    Web 端 `render_mode="vue"` 仍优先加载联邦 `./Dashboard` 组件不受影响；
+    App 原生仪表盘不启动 WebView 时直接消费本 `elements`，告别空白卡片。
+    """
+    snap = plugin.get_widget_context()
+    index: int = snap["style_index"]
+    variant: str = snap["style_variant"]
+    info = style_info(index)
+    running: bool = snap["running"]
+    done: int = snap["done"]
+    total: int = snap["total"]
+    current_lib: str = snap["current_library"]
+    last_time: str = snap["last_time"]
+    last_message: str = snap["last_message"]
+    total_libs: int = snap["total_libs"]
+    own_count: int = snap["own_count"]
+    locked_count: int = snap["locked_count"]
+    enabled: bool = snap["enabled"]
+    recent_libs: List[Dict[str, Any]] = snap["recent_libs"]
+
+    variant_label = "动态" if variant == "animated" else "静态"
+    status_color = "primary" if running else ("success" if enabled else "warning")
+    status_label = (
+        f"生成中 {done}/{total}" if running and total > 0
+        else ("正在生成…" if running else ("运行就绪" if enabled else "未启用"))
+    )
+
+    rows: List[Dict[str, Any]] = [
+        {
+            "component": "div",
+            "props": {"class": "d-flex align-center justify-space-between flex-wrap ga-2 mb-3"},
+            "content": [
+                {
+                    "component": "VChip",
+                    "props": {"color": "primary", "variant": "tonal", "size": "small", "label": True},
+                    "text": f"{index:02d} {info.name} · {variant_label}",
+                },
+                {
+                    "component": "VChip",
+                    "props": {"color": status_color, "variant": "tonal", "size": "small"},
+                    "text": status_label,
+                },
+            ],
+        },
+    ]
+
+    if running:
+        pct = int(round(min(100, max(5, done * 100 / max(1, total))))) if total > 0 else 25
+        rows.append({
+            "component": "div",
+            "props": {"class": "mb-3"},
+            "content": [
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis mb-1"},
+                    "text": f"正在处理：{current_lib}" if current_lib else "正在后台生成封面…",
+                },
+                {
+                    "component": "VProgressLinear",
+                    "props": {
+                        "modelValue": pct,
+                        "color": "primary",
+                        "height": 6,
+                        "rounded": True,
+                        "indeterminate": total <= 0,
+                    },
+                },
+            ],
+        })
+
+    def _kpi_col(title: str, value: str, color_cls: str = "") -> Dict[str, Any]:
+        return {
+            "component": "VCol",
+            "props": {"cols": 4},
+            "content": [
+                {
+                    "component": "VCard",
+                    "props": {"variant": "tonal", "rounded": "lg"},
+                    "content": [
+                        {
+                            "component": "VCardText",
+                            "props": {"class": "pa-2 text-center"},
+                            "content": [
+                                {
+                                    "component": "div",
+                                    "props": {"class": f"text-h6 font-weight-bold {color_cls}".strip()},
+                                    "text": value,
+                                },
+                                {
+                                    "component": "div",
+                                    "props": {"class": "text-caption text-medium-emphasis"},
+                                    "text": title,
+                                },
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+
+    rows.append({
+        "component": "VRow",
+        "props": {"dense": True, "class": "mb-2"},
+        "content": [
+            _kpi_col("媒体库", str(total_libs)),
+            _kpi_col("独享风格", str(own_count), "text-primary"),
+            _kpi_col("锁定保护", str(locked_count), "text-warning" if locked_count else ""),
+        ],
+    })
+
+    if recent_libs:
+        list_items = []
+        tone_to_color = {"success": "success", "warning": "warning", "danger": "error", "accent": "primary"}
+        for item in recent_libs[:4]:
+            badge = str(item.get("badge") or "待命")
+            sub = str(item.get("style") or "")
+            list_items.append({
+                "component": "VListItem",
+                "props": {
+                    "title": str(item.get("name") or ""),
+                    "subtitle": sub or None,
+                    "density": "compact",
+                },
+                "content": [
+                    {
+                        "component": "VChip",
+                        "props": {
+                            "size": "x-small",
+                            "variant": "tonal",
+                            "color": tone_to_color.get(str(item.get("tone") or ""), "secondary"),
+                        },
+                        "text": badge,
+                    }
+                ],
+            })
+        rows.append({
+            "component": "VList",
+            "props": {"density": "compact", "lines": "one", "class": "pa-0 bg-transparent"},
+            "content": list_items,
+        })
+
+    if last_message or last_time:
+        footer_text = f"{last_time} · {last_message}" if (last_time and last_message) else (last_message or f"上次运行：{last_time}")
+        rows.append({
+            "component": "div",
+            "props": {"class": "text-caption text-medium-emphasis mt-2 text-truncate"},
+            "text": footer_text,
+        })
+
+    return rows

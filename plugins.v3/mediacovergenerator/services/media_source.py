@@ -30,6 +30,7 @@ from app.plugins.mediacovergenerator.style.quality import (
     GOOD_WIDE_SCORE_ANIME,
     POSTER_ASPECT,
     POSTER_BONUS,
+    QUALITY_ALGO_VERSION,
     assess,
     rank,
 )
@@ -797,7 +798,10 @@ class CandidateSelector:
     def _assess_candidate(self, candidate: Tuple[Any, str, Any], style_index: Optional[int]):
         if not candidate or self.stop_event.is_set():
             return None
-        cache_key = f"{getattr(self.service, 'name', '')}:{candidate[0]}:{candidate[1]}:{candidate[2]}:{style_index}"
+        cache_key = (
+            f"{getattr(self.service, 'name', '')}:{candidate[0]}:{candidate[1]}:{candidate[2]}"
+            f":{style_index}:{QUALITY_ALGO_VERSION}"
+        )
         if self.assessment_cache is not None:
             cached = self.assessment_cache.get(cache_key)
             if cached is not None:
@@ -837,7 +841,25 @@ class CandidateSelector:
             chosen_list = (tall or wide) if self.use_primary else (wide or tall)
             return self._assess_candidate(chosen_list[0], style_index)
         if wants_poster and not self.preview_mode:
-            return self._assess_candidate((tall or wide)[0], style_index)
+            poster_res = self._assess_candidate((tall or wide)[0], style_index)
+            # 09 百叶与 10 对开除了前景完整海报外，还会调用同一条目的横版背景图作为百叶/右侧色块光影纹理；
+            # 若条目同时具备优质干净横图，顺带挑出最佳横图作 .alt.jpg 并给予轻微协同加分。
+            if poster_res is not None and style_index in (9, 10) and tall and wide:
+                best_bg = wide[0]
+                best_bg_score = -99.0
+                for alt_bg in wide[:2]:
+                    if self.stop_event.is_set():
+                        break
+                    bg_res = self._assess_candidate(alt_bg, None)
+                    if bg_res is not None and bg_res.score > best_bg_score:
+                        best_bg_score = bg_res.score
+                        best_bg = alt_bg
+                if best_bg != wide[0]:
+                    item["_mcg_wide"] = best_bg
+                if best_bg_score >= 0.0:
+                    bonus = 0.16 if style_index == 9 else 0.14
+                    return dc_replace(poster_res, score=poster_res.score + bonus)
+            return poster_res
 
         good_wide = GOOD_WIDE_SCORE_ANIME if self._is_animation(item) else GOOD_WIDE_SCORE
         best_wide_cand = wide[0] if wide else None

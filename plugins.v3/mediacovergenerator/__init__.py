@@ -72,7 +72,11 @@ from app.plugins.mediacovergenerator.constants import (
     default_form_model,
 )
 from app.plugins.mediacovergenerator.events_stream import WorkshopEventBroker
-from app.plugins.mediacovergenerator.host_compat import ScopedTTLCache, get_mediaserver_chain
+from app.plugins.mediacovergenerator.host_compat import (
+    ScopedTTLCache,
+    build_plugin_notification_types,
+    get_mediaserver_chain,
+)
 from app.plugins.mediacovergenerator.models import (
     ActionResultData,
     ApplyThemePackRequest,
@@ -126,7 +130,12 @@ from app.plugins.mediacovergenerator.ui_presets import (
     theme_packs_payload,
 )
 from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
-from app.plugins.mediacovergenerator.widgets import PRIMARY_WIDGET_KEY, build_widget_meta, build_widget_snapshot
+from app.plugins.mediacovergenerator.widgets import (
+    PRIMARY_WIDGET_KEY,
+    build_native_dashboard_elements,
+    build_widget_meta,
+    build_widget_snapshot,
+)
 
 
 @lru_cache(maxsize=4)
@@ -467,10 +476,17 @@ class MediaCoverGenerator(_PluginBase):
             {
                 "cmd": "/update_covers",
                 "event": EventType.PluginAction,
-                "desc": "更新媒体库封面",
-                "category": "",
+                "desc": "立即更新媒体库封面",
+                "category": "封面工坊",
                 "data": {"action": "update_covers"},
-            }
+            },
+            {
+                "cmd": "/cover_menu",
+                "event": EventType.PluginAction,
+                "desc": "打开动态封面工坊交互菜单",
+                "category": "封面工坊",
+                "data": {"action": "cover_menu"},
+            },
         ]
 
     @staticmethod
@@ -540,17 +556,22 @@ class MediaCoverGenerator(_PluginBase):
     ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], Optional[List[dict]]]]:
         if key not in ("", PRIMARY_WIDGET_KEY, "kada"):
             return None
+        elements = build_native_dashboard_elements(self)
         return (
             {"cols": 12, "md": 6, "lg": 4},
             {"refresh": 20, "border": True, "title": "动态封面工坊", "subtitle": "媒体库动态封面"},
-            None,
+            elements,
         )
 
     def get_widgets(self) -> List[Dict[str, Any]]:
         return build_widget_meta(self)
 
-    def get_widget_data(self, key: str = PRIMARY_WIDGET_KEY) -> Optional[Dict[str, Any]]:
+    def get_widget_data(self, key: str = PRIMARY_WIDGET_KEY, **kwargs: Any) -> Optional[Dict[str, Any]]:
         return build_widget_snapshot(self, key)
+
+    def get_notification_types(self) -> Optional[List[Any]]:
+        """声明 V3.3+ 结构化通知类型与模板预览样本（不依赖插件启用态或外部连接）。"""
+        return build_plugin_notification_types(self.plugin_name)
 
     def get_widget_context(self) -> Dict[str, Any]:
         variant, index = self._get_cover_style_parts(self._cover_style)
@@ -2018,11 +2039,144 @@ class MediaCoverGenerator(_PluginBase):
             return True, "已发送停止信号，请等待当前操作清理完成"
         return True, "任务正在停止中"
 
+    def _menu_callback(self, payload: str) -> str:
+        return f"[PLUGIN]{self._instance_id()}|{payload}"
+
+    def _send_interactive_menu(
+        self,
+        channel: Any,
+        userid: Any,
+        *,
+        source: Any = None,
+        original_message_id: Any = None,
+        original_chat_id: Any = None,
+        notice: str = "",
+    ) -> None:
+        """发送或原地刷新动态封面工坊远程交互主菜单（遵循官方 FAQ #14）。"""
+        snap = self.get_widget_context()
+        idx = snap["style_index"]
+        variant = snap["style_variant"]
+        info = style_info(idx)
+        variant_label = "动态 GIF/WebP" if variant == "animated" else "静态高清"
+        toggle_label = "切静态" if variant == "animated" else "切动态"
+        running = bool(snap["running"])
+
+        lines = [
+            f"状态：{'🔄 正在生成中' if running else ('✅ 已启用' if snap['enabled'] else '⏸ 未启用')}",
+            f"默认风格：{idx:02d} {info.name}（{variant_label}）",
+            f"媒体库：{snap['total_libs']} 个（独享风格 {snap['own_count']} · 锁定 {snap['locked_count']}）",
+        ]
+        if snap["last_message"]:
+            lines.append(f"最近结果：{snap['last_time'] + ' · ' if snap['last_time'] else ''}{snap['last_message']}")
+        if notice:
+            lines.append(f"\n💡 {notice}")
+
+        buttons = [
+            [
+                {
+                    "text": "⏹ 停止任务" if running else "🚀 立即更新全部",
+                    "callback_data": self._menu_callback("stop" if running else "run_all"),
+                },
+                {
+                    "text": "🎨 切换风格",
+                    "callback_data": self._menu_callback("styles_1"),
+                },
+            ],
+            [
+                {
+                    "text": f"✨ {toggle_label}",
+                    "callback_data": self._menu_callback("toggle_variant"),
+                },
+                {
+                    "text": "📊 媒体库状态",
+                    "callback_data": self._menu_callback("status"),
+                },
+            ],
+            [
+                {
+                    "text": "🔄 刷新状态",
+                    "callback_data": self._menu_callback("menu"),
+                },
+            ],
+        ]
+        kwargs: Dict[str, Any] = {
+            "channel": channel,
+            "title": "🎬 动态封面工坊控制台",
+            "text": "\n".join(lines),
+            "userid": userid,
+            "buttons": buttons,
+        }
+        if source is not None:
+            kwargs["source"] = source
+        if original_message_id is not None:
+            kwargs["original_message_id"] = original_message_id
+        if original_chat_id is not None:
+            kwargs["original_chat_id"] = original_chat_id
+        self.post_message(**kwargs)
+
+    def _send_style_picker_menu(
+        self,
+        channel: Any,
+        userid: Any,
+        page: int = 1,
+        *,
+        source: Any = None,
+        original_message_id: Any = None,
+        original_chat_id: Any = None,
+    ) -> None:
+        """发送 16 款封面风格分页选择器（每页 8 款，2 列×4 行）。"""
+        page = 2 if page == 2 else 1
+        variant, current_idx = self._get_cover_style_parts(self._cover_style)
+        entries = list(STYLE_CATALOG[8:] if page == 2 else STYLE_CATALOG[:8])
+        buttons: List[List[Dict[str, str]]] = []
+        for i in range(0, len(entries), 2):
+            row = []
+            for entry in entries[i : i + 2]:
+                mark = "✓ " if entry.index == current_idx else ""
+                row.append({
+                    "text": f"{mark}{entry.index:02d} {entry.name}",
+                    "callback_data": self._menu_callback(f"set_style_{entry.index}"),
+                })
+            buttons.append(row)
+        nav_row = [
+            {
+                "text": "◀ 上一页 (01–08)" if page == 2 else "下一页 (09–16) ▶",
+                "callback_data": self._menu_callback("styles_1" if page == 2 else "styles_2"),
+            },
+            {
+                "text": "🔙 返回主菜单",
+                "callback_data": self._menu_callback("menu"),
+            },
+        ]
+        buttons.append(nav_row)
+        kwargs: Dict[str, Any] = {
+            "channel": channel,
+            "title": f"🎨 选择默认封面风格（第 {page}/2 页）",
+            "text": f"当前：{current_idx:02d} {style_info(current_idx).name} · {'动态' if variant == 'animated' else '静态'}\n点击下方风格立即生效：",
+            "userid": userid,
+            "buttons": buttons,
+        }
+        if source is not None:
+            kwargs["source"] = source
+        if original_message_id is not None:
+            kwargs["original_message_id"] = original_message_id
+        if original_chat_id is not None:
+            kwargs["original_chat_id"] = original_chat_id
+        self.post_message(**kwargs)
+
     @eventmanager.register(EventType.PluginAction)
     def update_covers(self, event: Event) -> None:
-        if not event or not event.event_data or event.event_data.get("action") != "update_covers":
+        if not event or not event.event_data:
             return
-        channel, user = event.event_data.get("channel"), event.event_data.get("user")
+        action = event.event_data.get("action")
+        if action not in ("update_covers", "cover_menu"):
+            return
+        channel = event.event_data.get("channel")
+        source = event.event_data.get("source")
+        user = event.event_data.get("user")
+        if action == "cover_menu":
+            self._send_interactive_menu(channel, user, source=source)
+            return
         if not self._enabled:
             self.post_message(channel=channel, title="媒体库封面插件未启用", userid=user)
             return
@@ -2033,6 +2187,108 @@ class MediaCoverGenerator(_PluginBase):
             self.post_message(channel=channel, title=tips, userid=user)
 
         threading.Thread(target=run, name=f"{self._instance_id()}-Command", daemon=True).start()
+
+    @eventmanager.register(getattr(EventType, "MessageAction", "message.action"))
+    def handle_message_action(self, event: Event) -> None:
+        """响应 Telegram / Slack 等渠道的内联按钮回调（官方 FAQ #14）。"""
+        if not event or not event.event_data:
+            return
+        event_data = event.event_data
+        plugin_id = event_data.get("plugin_id")
+        if plugin_id not in (self._instance_id(), self.__class__.__name__):
+            return
+        text = str(event_data.get("text") or "").strip()
+        channel = event_data.get("channel")
+        source = event_data.get("source")
+        userid = event_data.get("userid")
+        orig_msg_id = event_data.get("original_message_id")
+        orig_chat_id = event_data.get("original_chat_id")
+        ctx = {
+            "source": source,
+            "original_message_id": orig_msg_id,
+            "original_chat_id": orig_chat_id,
+        }
+
+        if text == "menu":
+            self._send_interactive_menu(channel, userid, **ctx)
+            return
+        if text in ("styles_1", "styles_2"):
+            self._send_style_picker_menu(channel, userid, page=2 if text == "styles_2" else 1, **ctx)
+            return
+        if text.startswith("set_style_"):
+            raw_idx = text.replace("set_style_", "", 1)
+            if raw_idx.isdigit() and 1 <= int(raw_idx) <= STYLE_COUNT:
+                idx = int(raw_idx)
+                variant, _ = self._get_cover_style_parts(self._cover_style)
+                self._save_target_style("", f"{variant}_{idx}")
+                self._send_interactive_menu(
+                    channel,
+                    userid,
+                    notice=f"已将默认风格切换为 {idx:02d} {style_info(idx).name}",
+                    **ctx,
+                )
+            return
+        if text == "toggle_variant":
+            variant, idx = self._get_cover_style_parts(self._cover_style)
+            new_v = "static" if variant == "animated" else "animated"
+            self._save_target_style("", f"{new_v}_{idx}")
+            self._send_interactive_menu(
+                channel,
+                userid,
+                notice=f"已切换为{'静态高清' if new_v == 'static' else '动态'}模式",
+                **ctx,
+            )
+            return
+        if text == "stop":
+            _ok, msg = self.stop_task()
+            self._send_interactive_menu(channel, userid, notice=msg, **ctx)
+            return
+        if text == "status":
+            snap = self.get_widget_context()
+            libs = snap["recent_libs"]
+            if libs:
+                rows = [
+                    f"• {item['name']}：{item['badge']}" + (f"（{item['style']}）" if item.get("style") else "")
+                    for item in libs[:12]
+                ]
+                body = "\n".join(rows)
+            else:
+                body = "暂未发现已连接的媒体库，请在插件中配置媒体服务器。"
+            buttons = [
+                [
+                    {"text": "🚀 立即更新全部", "callback_data": self._menu_callback("run_all")},
+                    {"text": "🔙 返回主菜单", "callback_data": self._menu_callback("menu")},
+                ]
+            ]
+            kwargs: Dict[str, Any] = {
+                "channel": channel,
+                "title": f"📊 媒体库封面状态（共 {snap['total_libs']} 个）",
+                "text": body,
+                "userid": userid,
+                "buttons": buttons,
+            }
+            if source is not None:
+                kwargs["source"] = source
+            if orig_msg_id is not None:
+                kwargs["original_message_id"] = orig_msg_id
+            if orig_chat_id is not None:
+                kwargs["original_chat_id"] = orig_chat_id
+            self.post_message(**kwargs)
+            return
+        if text == "run_all":
+            if not self._enabled:
+                self._send_interactive_menu(channel, userid, notice="插件未启用，请先在插件页开启", **ctx)
+                return
+            if self._orchestrator.is_running():
+                self._send_interactive_menu(channel, userid, notice="已有更新任务正在执行，请稍候", **ctx)
+                return
+            self._send_interactive_menu(channel, userid, notice="已启动后台封面批量更新，完成后自动通知", **ctx)
+
+            def _run_menu_update():
+                tips = self._orchestrator.update_all_libraries(send_notification=False)
+                self.post_message(channel=channel, title="动态封面工坊", text=tips, userid=userid)
+
+            threading.Thread(target=_run_menu_update, name=f"{self._instance_id()}-MenuCmd", daemon=True).start()
 
     @eventmanager.register(EventType.TransferComplete)
     def update_library_cover(self, event: Event) -> None:
