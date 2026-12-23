@@ -10,7 +10,7 @@ defineProps({
   setStyleVariant: { type: Function, required: true },
 })
 
-const ACCENT = 'var(--mp-accent, #2FA97C)'
+const ACCENT = 'var(--mcg-accent, #2A8F6B)'
 const COLOR_SWATCHES = ['#58DDA3', '#2FA97C', '#3B82F6', '#8B5CF6', '#EC4899', '#F59E0B', '#EF4444', '#B5845C']
 const RESOLUTION_ITEMS = [
   { title: '1080p（1920×1080）', value: '1080p' },

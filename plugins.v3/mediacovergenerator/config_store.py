@@ -37,6 +37,7 @@ EXPORTABLE_CONFIG_KEYS = (
     "rotate_styles",
     "delay",
     "sort_by",
+    "ai_aesthetic",
     "title_config",
     "cover_style",
     "cover_style_base",
@@ -238,6 +239,7 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._selected_servers = list(cfg.get("selected_servers") or [])
         plugin._include_libraries = list(cfg.get("include_libraries") or [])
         plugin._sort_by = cfg.get("sort_by") or "Random"
+        plugin._ai_aesthetic = bool(cfg.get("ai_aesthetic", False))
         plugin._covers_output = str(cfg.get("covers_output") or "")
         plugin._covers_input = str(cfg.get("covers_input") or "")
         plugin._title_config = str(cfg.get("title_config") or "")
@@ -361,6 +363,7 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
         "include_libraries": list(plugin._include_libraries or []),
         "all_libraries": list(plugin._all_libraries or []),
         "sort_by": plugin._sort_by or "Random",
+        "ai_aesthetic": bool(getattr(plugin, "_ai_aesthetic", False)),
         "covers_output": plugin._covers_output or "",
         "covers_input": plugin._covers_input or "",
         "title_config": plugin._title_config or "",

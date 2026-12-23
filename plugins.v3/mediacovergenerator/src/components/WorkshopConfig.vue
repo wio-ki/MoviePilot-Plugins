@@ -20,7 +20,7 @@ const emit = defineEmits(['save', 'close', 'switch', 'layout'])
 
 const host = usePluginHost(props)
 
-const ACCENT = 'var(--mp-accent, #2FA97C)'
+const ACCENT = host.accentColor
 const SWITCH_COLOR = 'var(--mcg-switch, #5E6D55)'
 // App 端窄胶囊多选框收起态不展示会被截断的 chip 列表，仅用动态插槽显示单行「已选 N 项」；Web 端保持原生 chips 渲染
 const appSelectionSlot = computed(() => (host.isAppRuntime.value ? 'selection' : '__mcg_web_default'))
@@ -85,12 +85,19 @@ const loadedPanels = shallowReactive({})
 const panelRequests = new Map()
 const panelError = ref(false)
 const persistedConfig = ref(null)
+const localSaving = ref(false)
+const localSaveError = ref('')
+const savedNotice = ref('')
+let savedNoticeTimer = null
+const effectiveSaving = computed(() => Boolean(props.saving || localSaving.value))
+const effectiveSaveError = computed(() => props.saveError || localSaveError.value)
 const meta = ref({
   plugin_version: '',
   asset_base: '',
   static_asset_base: '',
   server_items: [],
   server_hint: '支持 Emby、Jellyfin 和极影视',
+  ai_vision_available: null,
   style_count: 16,
   style_options: [],
   library_items: [],
@@ -114,6 +121,7 @@ const draft = reactive({
   selected_servers: [],
   include_libraries: [],
   sort_by: 'Random',
+  ai_aesthetic: false,
   title_config: '',
   cover_style: 'animated_1',
   cover_style_base: 'static_1',
@@ -246,6 +254,19 @@ const updateNowHint = computed(() => {
   return '保存后在后台更新全部媒体库封面，触发后自动关闭'
 })
 
+const aiAestheticHint = computed(() => {
+  if (!draft.ai_aesthetic) {
+    return '默认关闭：优先使用本地视觉算法选图与裁图，零 Token 消耗；可手动开启或让智能助手开启'
+  }
+  if (meta.value.ai_vision_available === true) {
+    return '已检测到宿主视觉AI：AI辅助选图，二次命中缓存不消耗token'
+  }
+  if (meta.value.ai_vision_available === false) {
+    return '当前 MoviePilot 未启用支持视觉的 AI，将自动回退本地算法；接入视觉 AI 后自动生效'
+  }
+  return '借助 MoviePilot 多模态 AI 辅助选图，二次命中缓存不消耗token；无视觉 AI 时自动回退本地算法'
+})
+
 function selectStyleIndex(index) {
   draft.cover_style_base = `static_${index}`
   draft.cover_style = `${draft.cover_style_variant}_${index}`
@@ -331,6 +352,7 @@ function buildCompleteConfig() {
     title_config: String(draft.title_config ?? ''),
     include_libraries: Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : [],
     rotate_styles: normalizeRotateStyles(draft.rotate_styles),
+    ai_aesthetic: Boolean(draft.ai_aesthetic),
   }
   for (const key of NULLABLE_NUMERIC_KEYS) {
     normalized[key] = toOptionalNumber(draft[key])
@@ -339,8 +361,21 @@ function buildCompleteConfig() {
   return normalized
 }
 
-function handleSave() {
-  if (props.saving || !persistedConfig.value) return
+function markSaved(savedCfg, noticeText = '已保存设置') {
+  if (savedCfg && typeof savedCfg === 'object') {
+    persistedConfig.value = { ...savedCfg, update_now: false }
+  }
+  draft.update_now = false
+  localSaveError.value = ''
+  savedNotice.value = noticeText
+  clearTimeout(savedNoticeTimer)
+  savedNoticeTimer = setTimeout(() => {
+    if (!disposed) savedNotice.value = ''
+  }, 3500)
+}
+
+async function handleSave() {
+  if (effectiveSaving.value || !persistedConfig.value) return
   if (cronError.value) {
     activeTab.value = 'basic'
     host.haptic('error')
@@ -356,6 +391,32 @@ function handleSave() {
     }
   }
   host.emitAgent('mcg.config.saved', { enabled: complete.enabled, cover_style: complete.cover_style })
+  // 内联模式交由 WorkshopPage.saveSettings 直接保存并停留在设置页；
+  // 独立弹窗模式（Config.vue）在宿主支持 api.put 时直接通过 host.saveConfig 保存，避免触发宿主 emit('save') 自动关闭插件页面
+  if (!props.inline && host.canSaveConfig.value) {
+    localSaving.value = true
+    localSaveError.value = ''
+    savedNotice.value = ''
+    const willTriggerUpdate = Boolean(
+      complete.update_now && complete.enabled && Array.isArray(complete.selected_servers) && complete.selected_servers.length,
+    )
+    try {
+      unwrapEnvelope(await host.saveConfig(complete))
+      if (disposed) return
+      const msg = willTriggerUpdate ? '已保存设置，正在后台启动封面更新' : '已保存设置'
+      if (willTriggerUpdate) host.haptic('medium')
+      host.notify('success', msg)
+      markSaved(complete, msg)
+    } catch (error) {
+      if (!disposed) {
+        localSaveError.value = error?.message || '保存设置失败，请重试'
+        host.notify('error', localSaveError.value)
+      }
+    } finally {
+      localSaving.value = false
+    }
+    return
+  }
   emit('save', complete)
 }
 
@@ -518,7 +579,7 @@ function focusHeading() {
   heading.value?.focus()
 }
 
-defineExpose({ onBack: handleBackPress, focusHeading })
+defineExpose({ onBack: handleBackPress, focusHeading, markSaved })
 
 watch(
   () => props.initialConfig,
@@ -548,6 +609,7 @@ watch([activeTab, persistedConfig], () => { void loadActivePanel() })
 
 onBeforeUnmount(() => {
   disposed = true
+  clearTimeout(savedNoticeTimer)
   stopWarmup?.()
   basicRequest?.abort()
   libraryRequest?.controller.abort()
@@ -563,7 +625,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div id="mcg-form" class="mcg-shell mcg-form" :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }">
+  <div id="mcg-form" class="mcg-shell mcg-theme-scope mcg-form" :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }">
     <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
         <VIcon icon="mdi-cog-outline" :color="ACCENT" size="22" aria-hidden="true" />
@@ -577,7 +639,7 @@ onMounted(() => {
         <button
           type="button"
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-          :disabled="saving"
+          :disabled="effectiveSaving"
           @click="emit('switch')"
         >
           <VIcon icon="mdi-palette-swatch-outline" size="16" aria-hidden="true" />
@@ -602,8 +664,11 @@ onMounted(() => {
         <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadMeta">重试</button>
       </div>
     </div>
-    <div v-if="saveError" role="alert" class="mcg-banner mcg-banner--error">
-      <div class="mcg-banner-text">{{ saveError }}</div>
+    <div v-if="effectiveSaveError" role="alert" class="mcg-banner mcg-banner--error">
+      <div class="mcg-banner-text">{{ effectiveSaveError }}</div>
+    </div>
+    <div v-else-if="savedNotice" role="status" class="mcg-banner mcg-banner--ok">
+      <div class="mcg-banner-text">{{ savedNotice }}</div>
     </div>
 
     <!-- 6 页签 -->
@@ -639,6 +704,15 @@ onMounted(() => {
           <VRow>
             <VCol cols="12" sm="6" md="4">
               <VSwitch v-model="draft.enabled" label="启用插件" :color="SWITCH_COLOR" hide-details />
+            </VCol>
+            <VCol cols="12" sm="6" md="4">
+              <VSwitch
+                v-model="draft.ai_aesthetic"
+                label="AI 视觉审美选图"
+                :hint="aiAestheticHint"
+                persistent-hint
+                :color="SWITCH_COLOR"
+              />
             </VCol>
             <VCol cols="12" sm="6" md="4">
               <VSwitch
@@ -838,19 +912,19 @@ onMounted(() => {
 
     <!-- 底部安全区吸底保存栏 -->
     <footer class="mcg-sticky-footer">
-      <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('switch')">
+      <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="effectiveSaving" @click="emit('switch')">
         <VIcon icon="mdi-database-eye-outline" size="16" aria-hidden="true" />
         <span>查看数据</span>
       </button>
 
       <div class="mcg-footer-right">
-        <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="saving" @click="emit('close')">
+        <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="effectiveSaving" @click="emit('close')">
           取消
         </button>
         <!-- 保存按钮使用黛青墨黑底配素宣白字；颜色权重由 workshop.css 复合选择器 + vite.config.js 宿主样式护盾双重保障，防止被 MP Web 宿主 [type=button]{color:inherit} 覆盖 -->
-        <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="saving || !persistedConfig" @click="handleSave">
+        <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="effectiveSaving || !persistedConfig" @click="handleSave">
           <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
-          <span>{{ saving ? '正在保存…' : '保存设置' }}</span>
+          <span>{{ effectiveSaving ? '正在保存…' : '保存设置' }}</span>
         </button>
       </div>
     </footer>

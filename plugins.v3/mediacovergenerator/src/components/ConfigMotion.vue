@@ -4,7 +4,7 @@ defineProps({
   host: { type: Object, required: true },
 })
 
-const ACCENT = 'var(--mp-accent, #2FA97C)'
+const ACCENT = 'var(--mcg-accent, #2A8F6B)'
 const ANIM_FORMAT_ITEMS = [
   { title: 'GIF（默认 · 全部客户端最大兼容）', value: 'gif' },
   { title: 'Animated WebP（24 位真彩色 · 体积小 60%+）', value: 'webp' },

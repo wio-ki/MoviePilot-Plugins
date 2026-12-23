@@ -190,7 +190,7 @@ class AgentBusinessService:
             avail_servers = [cfg.name for cfg in p._server_configs()] if hasattr(p, "_server_configs") else []
             lines.extend([
                 "\n当前完整配置：",
-                f"- 基础：已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 轮换范围={self._format_rotate_pool(rotate_pool)} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
+                f"- 基础：AI视觉审美选图={'开' if getattr(p, '_ai_aesthetic', False) else '关'} | 已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 轮换范围={self._format_rotate_pool(rotate_pool)} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
                 f"- 纳入批量库：{p._include_libraries or '全部启用媒体库'}",
                 f"- 外观：静态分辨率={p._resolution} | 优先主图={p._use_primary} | 模糊半径={p._blur_size} | 色彩融合={p._color_ratio} | 背景色模式={p._bg_color_mode}({p._custom_bg_color or '自动'})",
                 f"- 字体排版：中文预设={p._zh_font_preset} | 英文预设={p._en_font_preset} | 自定义中/英={p._zh_font_custom or '无'}/{p._en_font_custom or '无'} | 缩放={p._title_scale} | 字号中/英={p._zh_font_size}/{p._en_font_size} | 偏移={p._zh_font_offset} | 行距={p._title_spacing}/{p._en_line_spacing} | 字距={p._zh_letter_spacing}/{p._en_letter_spacing}",
@@ -505,6 +505,18 @@ class AgentBusinessService:
             p._enabled = bool(updates["enabled"])
             need_scheduler_refresh = True
             changes.append(f"插件启用={'开' if p._enabled else '关'}")
+        if "ai_aesthetic" in updates:
+            p._ai_aesthetic = bool(updates["ai_aesthetic"])
+            if p._ai_aesthetic:
+                try:
+                    from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
+                    has_vision = AIAestheticCurator.probe_host_vision_support()
+                except Exception:
+                    has_vision = False
+                suffix = "（已检测到宿主视觉AI，二次命中缓存不消耗token）" if has_vision else "（当前宿主未启用视觉AI，将自动回退本地算法）"
+                changes.append(f"AI视觉审美选图=开{suffix}")
+            else:
+                changes.append("AI视觉审美选图=关（仅用本地视觉算法）")
         if "transfer_monitor" in updates:
             p._transfer_monitor = bool(updates["transfer_monitor"])
             changes.append(f"入库自动更新={'开' if p._transfer_monitor else '关'}")

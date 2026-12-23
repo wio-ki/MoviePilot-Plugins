@@ -50,4 +50,4 @@ const __mfImport = (src) =>
   if (__mfReactServerModuleCache?.pendingShareLoads) {
     await Promise.all(__mfReactServerModuleCache.pendingShareLoads);
   }
-})().then(() => __mfImport("./_virtual_mf___mfe_internal__MediaCoverGenerator__mf_owner__22484215117077__loadShare__vue__loadShare__-DuV8VEtQ.js"));
+})().then(() => __mfImport("./_virtual_mf___mfe_internal__MediaCoverGenerator__mf_owner__22484215117077__loadShare__vue__loadShare__-94bP1sub.js"));

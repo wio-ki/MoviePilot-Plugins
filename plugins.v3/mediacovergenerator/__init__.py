@@ -105,6 +105,7 @@ from app.plugins.mediacovergenerator.models import (
     UploadResultData,
 )
 from app.plugins.mediacovergenerator.orchestrator import CoverOrchestrator
+from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT, FontService, download_strategies
 from app.plugins.mediacovergenerator.services.media_source import (
     LIVE_TV_TYPE,
@@ -195,6 +196,7 @@ class MediaCoverGenerator(_PluginBase):
     _all_libraries: List[Dict[str, str]] = []
     _include_libraries: List[str] = []
     _sort_by = "Random"
+    _ai_aesthetic = False
     _monitor_sort = ""
     _covers_output = ""
     _covers_input = ""
@@ -1939,6 +1941,7 @@ class MediaCoverGenerator(_PluginBase):
                     "source_plugin_slug": self._source_plugin_slug(),
                     "server_items": [{"title": name, "value": name} for name in names],
                     "server_hint": (self._server_hint() if not configs else "") or "支持 Emby、Jellyfin 和极影视",
+                    "ai_vision_available": AIAestheticCurator.probe_host_vision_support(),
                     "style_count": STYLE_COUNT,
                     "style_options": [
                         {"title": f"{entry.index:02d} {entry.name}", "value": entry.index}

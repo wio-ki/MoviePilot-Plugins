@@ -445,7 +445,7 @@ class CoverStorageService:
         """计算风格源码摘要，判断本地预览是否在风格升级前生成。"""
         if not self._styles_digest_cache:
             hasher = hashlib.md5()
-            for name in ("catalog.py", "covers.py", "extra_covers.py", "poster_covers.py", "typography.py"):
+            for name in ("catalog.py", "covers.py", "extra_covers.py", "poster_covers.py", "typography.py", "quality.py", "framing.py", "faces.py"):
                 try:
                     hasher.update((self.plugin_dir / "style" / name).read_bytes())
                 except OSError:

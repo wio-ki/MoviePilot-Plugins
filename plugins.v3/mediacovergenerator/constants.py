@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 
 from app.plugins.mediacovergenerator.style.catalog import STYLE_COUNT, style_info
 
-PLUGIN_VERSION = "3.0.0"
+PLUGIN_VERSION = "3.1.0"
 ACCENT = "#2FA97C"
 
 STATIC_STYLES = frozenset(f"static_{index}" for index in range(1, STYLE_COUNT + 1))
@@ -74,6 +74,7 @@ def default_form_model() -> Dict[str, Any]:
         "selected_servers": [],
         "include_libraries": [],
         "sort_by": "Random",
+        "ai_aesthetic": False,
         "title_config": "",
         "cover_style": "animated_1",
         "cover_style_base": "static_1",

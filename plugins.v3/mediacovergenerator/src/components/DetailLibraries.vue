@@ -701,7 +701,7 @@ async function uploadForLibrary(lib) {
               </div>
 
               <div class="mcg-kada-tip">
-                <VIcon icon="mdi-sparkles" size="14" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
+                <VIcon icon="mdi-sparkles" size="14" :color="host.accentColor" aria-hidden="true" />
                 <span>
                   想给本库单独设定轮换风格、钉选 C 位代表作或排除剧照？直接对「咔嗒」说：
                   <strong>「把「{{ lib.name }}」设为 1、3、5 循环轮换，或首位钉选《片名》」</strong>

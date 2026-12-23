@@ -1,45 +1,162 @@
 /* 动态封面工坊：Web 端与 MoviePilot-App 三端共享设计系统
  * 严格避免 .v-* / .mdi-* 选择器（由宿主提供），全链路透出 App 原生动态背景。
  *
- * 【宿主样式顺序避坑说明（重要，修改样式前必读）】
- * MoviePilot V3 Web 宿主（mp-host-styles-start）会把所有插件 CSS 强行插入到宿主 style-*.css 之前。
- * 宿主 style-*.css 中的 Vuetify 全局 reset（例如 `[type=button], [role=button] { color: inherit; cursor: pointer; }`）
- * 具有 (0, 1, 0) 特异度且后声明，会直接覆盖插件中任何单类名 (0, 1, 0) 按钮文字色（曾导致浅色模式下
- * `.mcg-action-btn--ink` 保存按钮变成深底深字看不清）。
+ * 【五层前端 UI 颜色永久免疫架构（重要，修改样式前必读）】
+ * 历史痛点：MoviePilot V3 更新时曾多次通过以下路径改变插件 UI 颜色：
+ *   - 宿主 style lease（mp-host-styles-start）把插件 CSS 前移到宿主 style-*.css 之前，导致 `[type=button]{color:inherit}` 覆盖按钮文字色；
+ *   - 宿主 `.v-theme--plain` / `.v-theme--glass` 在子级 Vuetify 控件上重声明 `--v-theme-primary: 141,81,249`（紫色），污染下拉框/焦点框/弹窗；
+ *   - 宿主/App 在 `:root` 注入 `--mp-accent`（系统蓝）或调整 `--v-theme-on-surface` / `--mp-text-*`，劫持插件强调色与层级对比度。
  *
- * 双重防线：
- * 1. 本文件中所有按钮/控件变体尽量使用复合类名（如 `.mcg-action-btn.mcg-action-btn--ink`），不依赖单类名拼顺序；
- * 2. vite.config.js 内置 `mcg-host-cascade-shield` PostCSS 插件，构建时会自动为本文件每条 `.mcg-*` 规则注入
- *    `:not(#mcg-host-shield)` 以提供稳定 (1, 0, 0) 护盾且不使用 `!important`。切勿绕过该构建链路。
+ * 永久防线（五层协同，零 `!important` 污染宿主，保持现有已定稿的浅/深色配色 100% 不变）：
+ * 1. 【零宿主色值依赖】：所有 `--mcg-*` 颜色令牌均由插件自持定死（浅色/深色两套明确色盘），仅透传非颜色几何变量
+ *    （`--mp-safe-top/bottom`、`--mp-surface-blur`、`--mp-panel-radius`）与透明背景；严禁再引用 `--mp-accent` 或 `--v-theme-on-surface`；
+ * 2. 【全子树宿主变量防火墙（`.mcg-theme-scope, .mcg-theme-scope *`）】：覆盖页内与全部 teleport 弹窗/下拉的每一个后代节点，
+ *    仅覆写 `--v-theme-*` 与 `--mp-primary-*` / `--mp-accent` 等 CSS 变量（不改任何布局属性），彻底截断 `.v-theme--plain` / `.v-theme--glass` 串色；
+ * 3. 【构建期 `(2, 0, 0)` 级联护盾】：`vite.config.js` 自动注入 `:not(#mcg-host-shield):not(#mcg-host-shield-2)`，稳压未来任意多类名乃至单 ID 宿主 reset；
+ * 4. 【复合按钮变体类名】：所有按钮/控件变体使用 `.mcg-action-btn.mcg-action-btn--*`，不依赖声明顺序；
+ * 5. 【多信号亮暗检测 + Vitest 自动化回归单测】：`host.ts` 综合 SDK、属性、`color-scheme` 与计算亮度识别亮暗，单测禁止回流宿主色值变量。
  */
 
+.mcg-theme-scope,
 .mcg-shell {
+  /* —— 浅色模式自包含色盘（与已定稿宣纸墨韵配色 1:1 锁定，完全不读宿主色值） —— */
   --mcg-mint: #58DDA3;
   --mcg-mint-ink: #05281A;
   --mcg-switch: #5E6D55;
-  --mcg-accent: var(--mp-accent, #2FA97C);
-  --mcg-focus-ring: rgba(47, 169, 124, 0.22);
+  --mcg-accent: #2A8F6B;
+  --mcg-accent-rgb: 42, 143, 107;
+  --mcg-focus-ring: rgba(42, 143, 107, 0.24);
   --mcg-soft-card-bg: #FFFFFF;
   --mcg-soft-input-bg: #EEF1F7;
   --mcg-soft-input-hover: #E6EBF4;
   --mcg-bad: #D9604A;
   --mcg-warn: #C98A1B;
-  --mcg-ink: var(--mp-text-primary, rgb(var(--v-theme-on-surface)));
-  --mcg-ink-2: var(--mp-text-secondary, rgba(var(--v-theme-on-surface), 0.72));
-  --mcg-ink-3: var(--mp-text-secondary, rgba(var(--v-theme-on-surface), 0.52));
-  --mcg-rule: var(--mp-divider, rgba(var(--v-theme-on-surface), 0.12));
-  --mcg-rule-2: var(--mp-surface-border, rgba(var(--v-theme-on-surface), 0.22));
-  --mcg-fill: var(--mp-surface-glass, rgba(var(--v-theme-on-surface), 0.045));
-  --mcg-fill-2: var(--mp-chip-fill, rgba(var(--v-theme-on-surface), 0.09));
-  --mcg-elevated: var(--mp-surface-elevated, rgb(var(--v-theme-surface)));
+  --mcg-ink: #1C2329;
+  --mcg-ink-2: rgba(28, 35, 41, 0.72);
+  --mcg-ink-3: rgba(28, 35, 41, 0.54);
+  --mcg-rule: rgba(28, 35, 41, 0.11);
+  --mcg-rule-2: rgba(28, 35, 41, 0.22);
+  --mcg-fill: rgba(28, 35, 41, 0.045);
+  --mcg-fill-2: rgba(28, 35, 41, 0.085);
+  --mcg-elevated: #FFFFFF;
+  /* 非颜色几何变量仍友好跟随宿主安全区/模糊/圆角 */
   --mcg-blur: var(--mp-surface-blur, 14px);
   --mcg-radius: var(--mp-panel-radius, 12px);
   --mcg-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --mcg-target: 34px;
 
+  color-scheme: light;
+  accent-color: var(--mcg-accent);
+  color: var(--mcg-ink);
+}
+
+.mcg-theme-scope.mcg-dark,
+.mcg-shell.mcg-dark {
+  /* —— 深色模式自包含色盘（高对比柔和冷白文字 + 亮薄荷强调 + 沉稳墨绿开关） —— */
+  --mcg-mint: #58DDA3;
+  --mcg-mint-ink: #05281A;
+  --mcg-switch: #7F9674;
+  --mcg-accent: #6FE0B0;
+  --mcg-accent-rgb: 111, 224, 176;
+  --mcg-focus-ring: rgba(88, 221, 163, 0.26);
+  --mcg-soft-card-bg: rgba(255, 255, 255, 0.036);
+  --mcg-soft-input-bg: rgba(255, 255, 255, 0.075);
+  --mcg-soft-input-hover: rgba(255, 255, 255, 0.11);
+  --mcg-bad: #E47662;
+  --mcg-warn: #DF9E2E;
+  --mcg-ink: #EFF3F6;
+  --mcg-ink-2: rgba(239, 243, 246, 0.74);
+  --mcg-ink-3: rgba(239, 243, 246, 0.54);
+  --mcg-rule: rgba(239, 243, 246, 0.12);
+  --mcg-rule-2: rgba(239, 243, 246, 0.22);
+  --mcg-fill: rgba(239, 243, 246, 0.055);
+  --mcg-fill-2: rgba(239, 243, 246, 0.10);
+  --mcg-elevated: #232830;
+
+  color-scheme: dark;
+  accent-color: var(--mcg-accent);
+  color: var(--mcg-ink);
+}
+
+/* 全子树宿主主题变量防火墙（仅覆写 CSS 自定义属性，不改动任何布局/盒模型属性）：
+ * 携带构建期 (2, 0, 0) 护盾，稳压所有后代 Vuetify 节点上的 `.v-theme--plain` / `.v-theme--glass` / App `:root`，
+ * 确保输入焦点框、玻璃高光、进度条、芯片、按钮与内置弹窗彻底告别宿主紫色或系统蓝串色。
+ */
+.mcg-theme-scope,
+.mcg-theme-scope * {
+  --v-theme-primary: 42, 143, 107;
+  --v-theme-on-primary: 250, 249, 246;
+  --v-theme-secondary: 94, 109, 85;
+  --v-theme-on-secondary: 250, 249, 246;
+  --v-theme-success: 42, 143, 107;
+  --v-theme-on-success: 250, 249, 246;
+  --v-theme-warning: 201, 138, 27;
+  --v-theme-on-warning: 250, 249, 246;
+  --v-theme-error: 217, 96, 74;
+  --v-theme-on-error: 250, 249, 246;
+  --v-theme-info: 42, 143, 107;
+  --v-theme-on-info: 250, 249, 246;
+  --v-theme-on-surface: 28, 35, 41;
+  --v-theme-surface: 255, 255, 255;
+  --v-theme-surface-variant: 238, 241, 247;
+  --v-theme-on-surface-variant: 78, 88, 96;
+  --v-theme-outline: 28, 35, 41;
+  --v-border-color: 28, 35, 41;
+  --mp-primary-rgb: 42, 143, 107;
+  --mp-primary-fg: #2A8F6B;
+  --mp-primary-soft: rgba(42, 143, 107, 0.12);
+  --mp-primary-border: rgba(42, 143, 107, 0.32);
+  --mp-accent: #2A8F6B;
+  --mp-ring: rgba(42, 143, 107, 0.28);
+  --mp-destructive-rgb: 217, 96, 74;
+  --mp-destructive-fg: #D9604A;
+  --mp-destructive-soft: rgba(217, 96, 74, 0.12);
+  --mp-destructive-border: rgba(217, 96, 74, 0.38);
+  --mp-fg: #1C2329;
+  --mp-fg-rgb: 28, 35, 41;
+  --mp-muted-fg: rgba(28, 35, 41, 0.68);
+  --glass-control-prominent-focus-shadow: 0 0 0 3px rgba(42, 143, 107, 0.22);
+}
+
+.mcg-theme-scope.mcg-dark,
+.mcg-theme-scope.mcg-dark * {
+  --v-theme-primary: 111, 224, 176;
+  --v-theme-on-primary: 5, 40, 26;
+  --v-theme-secondary: 127, 150, 116;
+  --v-theme-on-secondary: 250, 249, 246;
+  --v-theme-success: 111, 224, 176;
+  --v-theme-on-success: 5, 40, 26;
+  --v-theme-warning: 223, 158, 46;
+  --v-theme-on-warning: 28, 22, 8;
+  --v-theme-error: 228, 118, 98;
+  --v-theme-on-error: 250, 249, 246;
+  --v-theme-info: 111, 224, 176;
+  --v-theme-on-info: 5, 40, 26;
+  --v-theme-on-surface: 239, 243, 246;
+  --v-theme-surface: 30, 35, 43;
+  --v-theme-surface-variant: 44, 52, 62;
+  --v-theme-on-surface-variant: 188, 198, 206;
+  --v-theme-outline: 239, 243, 246;
+  --v-border-color: 239, 243, 246;
+  --mp-primary-rgb: 111, 224, 176;
+  --mp-primary-fg: #6FE0B0;
+  --mp-primary-soft: rgba(111, 224, 176, 0.14);
+  --mp-primary-border: rgba(111, 224, 176, 0.34);
+  --mp-accent: #6FE0B0;
+  --mp-ring: rgba(111, 224, 176, 0.28);
+  --mp-destructive-rgb: 228, 118, 98;
+  --mp-destructive-fg: #E47662;
+  --mp-destructive-soft: rgba(228, 118, 98, 0.14);
+  --mp-destructive-border: rgba(228, 118, 98, 0.42);
+  --mp-fg: #EFF3F6;
+  --mp-fg-rgb: 239, 243, 246;
+  --mp-muted-fg: rgba(239, 243, 246, 0.72);
+  --glass-control-prominent-focus-shadow: 0 0 0 3px rgba(111, 224, 176, 0.24);
+}
+
+.mcg-shell {
   container: mcg / inline-size;
   background: transparent;
-  color: var(--mcg-ink);
   font-size: 14px;
   line-height: 1.5;
   font-feature-settings: "palt";
@@ -48,17 +165,16 @@
   scroll-padding-bottom: calc(84px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)));
 }
 
-.mcg-shell.mcg-dark {
-  --mcg-switch: #7F9674;
-  --mcg-focus-ring: rgba(88, 221, 163, 0.24);
-  --mcg-soft-card-bg: rgba(255, 255, 255, 0.036);
-  --mcg-soft-input-bg: rgba(255, 255, 255, 0.075);
-  --mcg-soft-input-hover: rgba(255, 255, 255, 0.11);
-}
-
-@supports (color: color-mix(in srgb, red, blue)) {
+/* Windows 高对比度模式（Forced Colors）无障碍兜底 */
+@media (forced-colors: active) {
+  .mcg-theme-scope,
   .mcg-shell {
-    --mcg-accent: color-mix(in srgb, var(--mp-accent, #58DDA3) 60%, var(--mcg-ink));
+    --mcg-ink: CanvasText;
+    --mcg-ink-2: CanvasText;
+    --mcg-ink-3: GrayText;
+    --mcg-accent: Highlight;
+    --mcg-rule: ButtonBorder;
+    --mcg-rule-2: ButtonBorder;
   }
 }
 
@@ -645,6 +761,11 @@
 .mcg-banner--error {
   background: rgba(217, 96, 74, 0.12);
   border-color: rgba(217, 96, 74, 0.38);
+}
+
+.mcg-banner--ok {
+  background: rgba(42, 143, 107, 0.12);
+  border-color: rgba(42, 143, 107, 0.38);
 }
 
 .mcg-banner-text {
@@ -2271,8 +2392,10 @@
 .mcg-select-list,
 .mcg-select-list * {
   --v-theme-primary: 31, 45, 39;
+  --v-theme-on-primary: 250, 249, 246;
   --mp-primary-rgb: 31, 45, 39;
   --mp-primary-fg: #1F2D27;
+  --mp-primary-border: rgba(31, 45, 39, 0.28);
   --mp-accent: #1F2D27;
   --mp-primary-soft: rgba(31, 45, 39, 0.1);
   --v-activated-opacity: 0.1;
@@ -2283,11 +2406,18 @@
 .mcg-select-list.mcg-select-list--dark,
 .mcg-select-list.mcg-select-list--dark * {
   --v-theme-primary: 220, 228, 223;
+  --v-theme-on-primary: 24, 30, 28;
   --mp-primary-rgb: 220, 228, 223;
   --mp-primary-fg: #EEF2F0;
+  --mp-primary-border: rgba(238, 242, 240, 0.26);
   --mp-accent: #EEF2F0;
   --mp-primary-soft: rgba(238, 242, 240, 0.12);
   --v-activated-opacity: 0.12;
+}
+
+/* Teleported VDialog（原图 Lightbox / 内置确认弹窗）脱离 .mcg-shell 后仍由 .mcg-dialog.mcg-theme-scope 锁定文字与强调色 */
+.mcg-dialog {
+  color: var(--mcg-ink);
 }
 
 /* App 端多选下拉框收起态精简计数文本（避免窄胶囊内 chip 截断成「服务…」或撑高多行显得臃肿） */

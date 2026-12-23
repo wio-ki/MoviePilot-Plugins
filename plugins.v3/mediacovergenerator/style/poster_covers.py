@@ -178,12 +178,13 @@ class PosterCover(Cover):
         return layout
 
     def palette(self, index):
+        n = max(1, int(getattr(self, "beat_count", None) or getattr(self, "cycle", None) or self.count))
         if "_palettes" not in self.__dict__:
             if self.accent:
                 hue, sat, _ = colorsys.rgb_to_hsv(*[c / 255.0 for c in self.accent[:3]])
-                self._palettes = [palette_from((hue, sat))] * self.count
+                self._palettes = [palette_from((hue, sat))] * n
             else:
-                signatures = [signature(self.picture(i).pick(2 / 3.0).image) for i in range(self.count)]
+                signatures = [signature(self.picture(i).pick(2 / 3.0).image) for i in range(n)]
                 initial = [palette_from(value) for value in signatures]
                 hues = [p.hue for p in initial]
                 choices = (255., 15., 165., 300., 55.)
@@ -191,32 +192,33 @@ class PosterCover(Cover):
                 # Give neutral images a deliberate color that also avoids both source neighbors.
                 for i, value in enumerate(signatures):
                     if value is None:
-                        neighbors = [hues[(i - 1) % self.count], hues[(i + 1) % self.count]] if self.count > 1 else []
-                        hues[i] = max(choices, key=lambda h: min([distance(h, n) for n in neighbors] or [180]))
-                for i in range(1, self.count):
+                        neighbors = [hues[(i - 1) % n], hues[(i + 1) % n]] if n > 1 else []
+                        hues[i] = max(choices, key=lambda h: min([distance(h, n_) for n_ in neighbors] or [180]))
+                for i in range(1, n):
                     previous = hues[i - 1]
                     if distance(hues[i], previous) < 55:
                         direction = 1 if (hues[i] - previous + 180) % 360 - 180 >= 0 else -1
                         hues[i] = (previous + direction * 55) % 360
                 # The closing edge is part of the cycle. Choose the nearest allowed hue
                 # for the final image, keeping its already corrected previous edge intact.
-                if self.count >= 3 and distance(hues[-1], hues[0]) < 55:
+                if n >= 3 and distance(hues[-1], hues[0]) < 55:
                     candidates = [(h + offset) % 360 for h in (hues[-2], hues[0]) for offset in (-55., 55.)]
                     allowed = [h for h in candidates if distance(h, hues[-2]) >= 55 - 1e-8
                                and distance(h, hues[0]) >= 55 - 1e-8]
                     hues[-1] = min(allowed, key=lambda h: distance(h, hues[-1]))
                 self._palettes = [palette_at(h, max(0.6, p.vivid) if value is None else p.vivid)
                                   for h, p, value in zip(hues, initial, signatures)]
-        return self._palettes[index % self.count]
+        return self._palettes[index % len(self._palettes)]
 
-    def beat(self, phase, hold=0.6, seconds=None):
+    def beat(self, phase, hold=0.6, seconds=None, count=None):
         """(当前拍, 转场进度 0~1)，进度没有缓动，各款按需要自己加。"""
+        n = self.count if count is None else max(1, int(count))
         if seconds is not None:
             # 以默认十二秒循环定节奏，增加素材数量时仍留足一次转场的时间。
-            hold = clamp(1 - seconds * self.count / 12, 0.1, 0.9)
-        position = (phase % 1.0) * self.count
+            hold = clamp(1 - seconds * n / 12, 0.1, 0.9)
+        position = (phase % 1.0) * n
         local = position - int(position)
-        return int(position) % self.count, ((local - hold) / (1.0 - hold) if local > hold else 0.0)
+        return int(position) % n, ((local - hold) / (1.0 - hold) if local > hold else 0.0)
 
     def aspect(self, index):
         """海报的宽高比；横图会被裁成 2:3，按 2:3 算。"""
@@ -779,17 +781,145 @@ def grain_over(canvas, field, color, amount):
 class MoonGate(PosterCover):
     """
     深色墙上开一扇顶天的大拱龛，完整的海报装在卡纸里，像美术馆的壁龛。
-    龛口右侧是直接刻在墙上的片名：一道色标、一条细线、一块压得很低的标题。
-    换片时旧画顺着龛口滑上去，下一幅从下面推上来；龛口、卡纸和墙上的字都不动，墙的颜色跟着换。
+    龛口右侧是直接刻在墙上的片名，右下与右中侧墙面以真实石膏浅浮雕工艺雕出一扇破边「苏州园林海棠花窗」，
+    与左侧月洞拱龛共享同一道左上展厅射光与墙面灰塑肌理，宛若整面园林粉墙一体雕成。
+    换片时旧画顺着龛口滑上去，下一幅从下面推上来；龛口、卡纸、墙上的字与花窗浮雕都不动，墙的颜色跟着换。
     """
 
     MATTE = 13.0     # 卡纸宽度，1080p 像素
     POSTER_H = 0.885
     POSTER_W = 0.43
     ARCH = 0.44      # 拱顶半径占龛口宽度的比例
+    BEATS = 5        # 单圈最多切换 5 幅（12s 循环下 2.4s/幅：1.35s 静赏停留 + 1.05s 流畅上滑，居中黄金节奏）
+
+    def _build_suzhou_window_relief(self, text_left, title_end_x, title_y0, title_y1):
+        """
+        构建右下 + 右中侧破边「苏州园林海棠花窗」3D 石膏浅浮雕物理光照遮罩集：
+        返回 (recess, relief, lit_arr, shade_arr, cast_shadow, contact_shadow)，一次性计算供全部壁面复用。
+        """
+        W, H, s = self.W, self.H, self.s
+        ss = 3 if H < 600 else 2
+        x_off = max(0, int(W * 0.42))
+        bw, bh = W - x_off, H
+        sw, sh = bw * ss, bh * ss
+
+        # 花窗圆心落在右下/右中留白黄金区，并根据主副标题实际右边界自适应让位（右翼与下缘自然破边出画）：
+        # 短/标准标题（电影/韩剧/国产剧）与字距充裕不碰边；超宽 5 字标题（如欧美纪录片）顺势微沉右下角永不叠字！
+        cx_w = max(W * 0.916, min(W * 0.968, title_end_x + W * 0.205))
+        wide_push = min(H * 0.105, max(0.0, (title_end_x - W * 0.775) * 0.95))
+        cy_w = H * 0.756 + wide_push
+        R_w = H * 0.306
+        cx = (cx_w - x_off) * ss
+        cy = cy_w * ss
+        R = R_w * ss
+
+        bar = max(4, int(round(13.0 * s * ss)))
+        thin = max(3, int(round(7.4 * s * ss)))
+        fine = max(2, int(round(5.6 * s * ss)))
+
+        h_im = Image.new("L", (sw, sh), 0)
+        d = ImageDraw.Draw(h_im)
+
+        # 1. 外侧双层圆窗套框（外主雕框 + 内沉阶副环）
+        d.ellipse((cx - R, cy - R, cx + R, cy + R), outline=248, width=bar)
+        R2 = R * 0.865
+        d.ellipse((cx - R2, cy - R2, cx + R2, cy + R2), outline=202, width=thin)
+
+        # 2. 窗心经典「四瓣海棠花窗」浮雕棂格 + 冰裂斜撑 + 正中团花圆脐
+        lat = Image.new("L", (sw, sh), 0)
+        ld = ImageDraw.Draw(lat)
+        # 十字与斜向纤细棂条（先画底层再叠加四瓣海棠，形成真木石叠压层次）
+        ld.line([(cx - R2, cy), (cx + R2, cy)], fill=178, width=fine)
+        ld.line([(cx, cy - R2), (cx, cy + R2)], fill=178, width=fine)
+        ld.line([(cx - R2, cy - R2), (cx + R2, cy + R2)], fill=162, width=max(2, int(round(fine * 0.88))))
+        ld.line([(cx - R2, cy + R2), (cx + R2, cy - R2)], fill=162, width=max(2, int(round(fine * 0.88))))
+
+        # 四瓣海棠弧瓣（苏州园林最具辨识度的经典花窗母题）
+        lr = R2 * 0.54
+        lobe_r = lr * 0.625
+        for dx, dy in ((0.0, -lr * 0.57), (0.0, lr * 0.57), (-lr * 0.57, 0.0), (lr * 0.57, 0.0)):
+            ld.ellipse((cx + dx - lobe_r, cy + dy - lobe_r, cx + dx + lobe_r, cy + dy + lobe_r), outline=232, width=thin)
+
+        # 中央精雕海棠花心圆脐
+        boss_r = R2 * 0.138
+        ld.ellipse((cx - boss_r, cy - boss_r, cx + boss_r, cy + boss_r), fill=236)
+        inner_boss = boss_r * 0.52
+        ld.ellipse((cx - inner_boss, cy - inner_boss, cx + inner_boss, cy + inner_boss), outline=150, width=max(2, int(round(2.5 * s * ss))))
+
+        # 将内部棂格严丝合缝裁在 R2 窗洞内
+        circ_m = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(circ_m).ellipse((cx - R2, cy - R2, cx + R2, cy + R2), fill=255)
+        lat = ImageChops.multiply(lat, circ_m)
+        h_im = ImageChops.lighter(h_im, lat)
+
+        # 内窗沉雕底影遮罩（花窗内部微微凹陷，呼应左侧月洞壁龛的实体进深）
+        recess_hi = circ_m.filter(ImageFilter.GaussianBlur(max(1.0, 2.2 * s * ss)))
+
+        # 生成顺滑抗锯齿石膏倒角高度场（兼顾 1080p 锐利棱线与 400×225 柔顺无锯齿）
+        h_raw = np.asarray(h_im, dtype=np.float32) / 255.0
+        sil_hi = Image.fromarray(np.clip((h_raw > 0.07).astype(np.float32) * 255.0, 0, 255).astype(np.uint8), "L")
+        sil_soft = np.asarray(sil_hi.filter(ImageFilter.GaussianBlur(max(0.85, 1.15 * s * ss))), dtype=np.float32) / 255.0
+
+        b1 = np.asarray(h_im.filter(ImageFilter.GaussianBlur(max(1.1, 2.5 * s * ss))), dtype=np.float32) / 255.0
+        b2 = np.asarray(h_im.filter(ImageFilter.GaussianBlur(max(2.0, 5.6 * s * ss))), dtype=np.float32) / 255.0
+        relief_hi = np.clip((0.64 * b1 + 0.36 * b2) * sil_soft, 0.0, 1.0)
+
+        # 下采样回画布尺寸
+        relief_im = Image.fromarray(np.clip(relief_hi * 255.0, 0, 255).astype(np.uint8), "L").resize((bw, bh), Image.Resampling.LANCZOS)
+        sil_im = Image.fromarray(np.clip(sil_soft * 255.0, 0, 255).astype(np.uint8), "L").resize((bw, bh), Image.Resampling.LANCZOS)
+        rec_im = recess_hi.resize((bw, bh), Image.Resampling.LANCZOS)
+
+        relief = np.zeros((H, W), dtype=np.float32)
+        sil = np.zeros((H, W), dtype=np.float32)
+        recess = np.zeros((H, W), dtype=np.float32)
+        relief[:, x_off:] = np.asarray(relief_im, dtype=np.float32) / 255.0
+        sil[:, x_off:] = np.asarray(sil_im, dtype=np.float32) / 255.0
+        recess[:, x_off:] = np.asarray(rec_im, dtype=np.float32) / 255.0
+
+        # 标题安全避让衰减（确保长英文副标题如 CHINESE DRAMAS / DOCUMENTARIES 右侧永不拥挤撞字）
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        pad_x = max(18.0, 40.0 * s)
+        pad_y = max(12.0, 28.0 * s)
+        in_ty = np.clip(
+            np.minimum((yy - (title_y0 - pad_y)) / max(1.0, pad_y),
+                       ((title_y1 + pad_y) - yy) / max(1.0, pad_y)),
+            0.0, 1.0,
+        )
+        left_t = np.clip(((title_end_x + pad_x) - xx) / max(1.0, 46.0 * s), 0.0, 1.0)
+        title_guard = 1.0 - 0.95 * (in_ty * left_t)
+        atten = title_guard.astype(np.float32)
+
+        relief *= atten
+        sil *= atten
+        recess = recess * np.clip(1.0 - sil * 0.85, 0.0, 1.0) * atten
+
+        # 2D 法线光照：与左侧拱龛完全一致的左上展厅射光 L = (-0.72, -0.69)
+        gx = (np.roll(relief, -1, axis=1) - np.roll(relief, 1, axis=1)) * 0.5
+        gy = (np.roll(relief, -1, axis=0) - np.roll(relief, 1, axis=0)) * 0.5
+        gx[:, 0] = gx[:, -1] = 0.0
+        gy[0, :] = gy[-1, :] = 0.0
+        gain = 11.2 * max(0.38, min(1.35, (H / 540.0) ** 0.55))
+        slope = np.tanh(-(gx * 0.72 + gy * 0.69) * gain)
+        lit_arr = np.clip(slope, 0.0, 1.0)
+        shade_arr = np.clip(-slope, 0.0, 1.0)
+
+        # 双层实体投射阴影：远景柔影 + 紧贴墙面咬合深影
+        sil_u8 = Image.fromarray(np.clip(sil * 255.0, 0, 255).astype(np.uint8), "L")
+        cast_blur = sil_u8.filter(ImageFilter.GaussianBlur(max(1.8, 7.0 * s)))
+        cast_shift = Image.new("L", self.size, 0)
+        cast_shift.paste(cast_blur, (max(1, int(round(4.0 * s))), max(1, int(round(5.6 * s)))))
+        cast_shadow = (np.asarray(cast_shift, dtype=np.float32) / 255.0) * np.clip(1.0 - sil * 0.92, 0.0, 1.0)
+
+        contact_blur = sil_u8.filter(ImageFilter.GaussianBlur(max(0.8, 2.0 * s)))
+        contact_shift = Image.new("L", self.size, 0)
+        contact_shift.paste(contact_blur, (max(1, int(round(1.6 * s))), max(1, int(round(2.2 * s)))))
+        contact_shadow = (np.asarray(contact_shift, dtype=np.float32) / 255.0) * np.clip(1.0 - sil * 0.85, 0.0, 1.0)
+
+        return recess, relief, lit_arr, shade_arr, cast_shadow, contact_shadow
 
     def prepare(self):
         W, H, s = self.W, self.H, self.s
+        self.beat_count = max(1, min(self.BEATS, self.count))
         self.walls, self.sheets, self.lips, self.blocks = [], [], [], []
         x_axis, y_axis = axes(self.size)
         field = wall_tooth(self.size)
@@ -824,13 +954,33 @@ class MoonGate(PosterCover):
         text_left = self.opening[0] + self.opening[2] + W * 0.078
         text_right = W - W * 0.055
 
-        for index in range(self.count):
+        # 预测量固定标题区域，构筑右下 + 右中侧「苏州园林海棠花窗」真实石膏浅浮雕
+        probe_block, probe_margin, probe_ink_h = self.title_block(
+            text_right - text_left, sub_style="text",
+            main_fill=(255, 255, 255), sub_fill=(220, 220, 220),
+        )
+        probe_top = H * 0.5 - probe_ink_h / 2.0 - 6 * s
+        probe_bb = probe_block.getchannel("A").getbbox()
+        title_end_x = (text_left - probe_margin + probe_bb[2]) if probe_bb else (text_left + (text_right - text_left) * 0.45)
+        w_recess, w_relief, w_lit, w_shade, w_cast, w_contact = self._build_suzhou_window_relief(
+            text_left, title_end_x, probe_top, probe_top + probe_ink_h,
+        )
+
+        for index in range(self.beat_count):
             p = self.palette(index)
             wall = Image.new("RGBA", self.size, p.tone(0.245, 0.072) + (255,))
             wall.alpha_composite(rgba_from_alpha(p.tone(0.76, 0.045), light * 0.26))
             wall.alpha_composite(rgba_from_alpha((0, 0, 0), floor * 0.38))
-            wall.alpha_composite(grain_over(wall, field, (255, 255, 255), 0.028))
-            wall.alpha_composite(grain_over(wall, -field, (0, 0, 0), 0.030))
+            # 先叠加海棠花窗沉雕凹底 + 物理法线石膏浮雕光影（再叠整墙灰塑颗粒，浑然一体！）
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.050, 0.022), w_recess * 0.16))
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.035, 0.020), w_cast * 0.42))
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.030, 0.015), w_contact * 0.50))
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.355, 0.068), w_relief * 0.30))
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.045, 0.020), w_shade * 0.64))
+            wall.alpha_composite(rgba_from_alpha(p.tone(0.950, 0.014), w_lit * 0.42))
+            # 整墙 + 花窗浮雕共享细腻石膏肌理
+            wall.alpha_composite(grain_over(wall, field, (255, 255, 255), 0.030))
+            wall.alpha_composite(grain_over(wall, -field, (0, 0, 0), 0.032))
             # 右侧墙面收边：一道很淡的竖向接缝，墙才不是一块色板
             ImageDraw.Draw(wall).line([(W * 0.9845, 0), (W * 0.9845, H)],
                                       fill=p.tone(0.08, 0.02) + (46,), width=max(1, int(round(2 * s))))
@@ -894,8 +1044,15 @@ class MoonGate(PosterCover):
         return clipped
 
     def frame(self, phase):
-        current, progress = self.beat(phase, seconds=1.75)
-        following = (current + 1) % self.count
+        if self.beat_count <= 1:
+            canvas = self.walls[0].convert("RGBA")
+            canvas.alpha_composite(self._clip(self.sheets[0]))
+            canvas.alpha_composite(self.lips[0])
+            canvas.alpha_composite(self.blocks[0])
+            return canvas
+        # 5 拍 × 2.4s = 12s：1.35s 静赏 + 1.05s 流畅上滑推入（居于旧版 2.0s 急促与 3.0s 偏慢的正中黄金节奏）
+        current, progress = self.beat(phase, seconds=1.05, count=self.beat_count)
+        following = (current + 1) % self.beat_count
         blend = ease_in_out(progress)
         canvas = self.walls[current]
         if blend > 0:

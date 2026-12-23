@@ -24,6 +24,14 @@ from app.sdk.logging import logger
 from app.plugins.mediacovergenerator.style.catalog import style_info
 from app.plugins.mediacovergenerator.style.faces import DETECT_SIZE
 from app.plugins.mediacovergenerator.style.framing import load_pictures
+from app.plugins.mediacovergenerator.style.quality import (
+    GALLERY_ACTIVE_ASPECT,
+    SURROUND_CARD_ASPECT,
+    TRAILER_WINDOW_ASPECT,
+    find_best_rect_crop,
+    find_best_slant_window,
+    load_saved_crop_box,
+)
 from app.plugins.mediacovergenerator.style.typography import TitleLayout, load_font
 from app.plugins.mediacovergenerator.utils.color_helper import ColorHelper
 
@@ -462,11 +470,30 @@ class Gallery(Cover):
         s = self.s
         self.active_w = int(self.W * 0.34)
         self.rest_w = (self.W - self.active_w) / float(self.STRIPS - 1)
-        # 将综合排名第 1 的王牌素材（picture(0)）直接落位在首帧展开槽位 START，确保静态封面与首帧最惊艳
-        panels = [
-            self.framed((index - self.START) % self.STRIPS, (self.active_w, self.H), clean=True)
-            for index in range(self.STRIPS)
-        ]
+        # 01 序幕：使用与选图 1:1 共享的严格竖条裁剪引擎（留足左右边距、避开底部暗幕、收窄条锁脸）
+        active_aspect = self.active_w / float(max(1, self.H))
+        panels = []
+        for index in range(self.STRIPS):
+            pic = self.picture((index - self.START) % self.STRIPS)
+            # 01 序幕为 0.604 竖条，原生优先消费 2:3 竖版官方海报（满格无留白），无海报时平滑回落横图
+            src = pic.pick(active_aspect, clean=False)
+            fit = find_best_rect_crop(
+                src.image,
+                key=src.key,
+                target_aspect=active_aspect,
+                safe_x=0.06,
+                safe_top=0.03,
+                scrim_y=0.60,
+                allow_zoom=True,
+            )
+            sw, sh = src.image.size
+            bx0, by0, bx1, by1 = fit.box
+            crop_im = src.image.convert("RGB").resize(
+                (self.active_w, self.H),
+                Image.Resampling.LANCZOS,
+                box=(bx0 * sw, by0 * sh, bx1 * sw, by1 * sh),
+            )
+            panels.append((crop_im, fit.focus_x, fit.focus_y))
         self.bright = [ImageEnhance.Contrast(panel[0]).enhance(1.05) for panel in panels]
         # 收窄时露出的那一条对准人物，不是固定取中间
         self.focus = [panel[1] * self.active_w for panel in panels]
@@ -806,35 +833,66 @@ class NotFound(Cover):
         current = int(position) % self.beat_count
         following = (current + 1) % self.beat_count
         local = position - int(position)
+
+        # 停留期：保持 3.0.0 干净扫描线，末尾给 1 次柔和可控的弱信号预警微抖后短暂回稳
         if local < self.HOLD:
+            if self.HOLD - 0.042 <= local < self.HOLD - 0.020:
+                pre_rng = np.random.default_rng(current * 70001 + 17)
+                return self._glitch(self.fills[current], 0.38, pre_rng)
             return self._hold(("digits", current), self.fills[current], phase)
 
-        rng = np.random.default_rng(current * 100000 + int(local * 90000))
-        roll = rng.random()
+        # 严格保留 2.9.6 原版清亮黑白雪花 + 3.0.0 故障卡顿设计，同时把「大图 <-> 黑底 404 雪花 <-> 完整大图」
+        # 的每次切屏节拍放慢至约 0.18~0.24s（3~4 帧），彻底消除转瞬即逝的 1 帧突兀黑屏闪断！
         if local < self.HOLD + self.OUT:
-            # 404 开始闪烁，原版高级雪花和白字持续时间更充分，夹杂着大图越来越稳，最后落稳到大图上
             amount = (local - self.HOLD) / self.OUT
-            if amount < 0.42:
-                fill = self.fills[current] if roll < 0.28 else (self.white if roll < 0.50 else self._snow(rng))
-                return self._glitch(fill, 0.55 + amount * 0.9, rng, dim=0.45 if roll > 0.92 else 1.0)
-            if amount < 0.76:
-                if roll < 0.40:
-                    return self._glitch_screen(self.full[current], 0.9, rng)
-                return self._glitch(self._snow(rng) if roll < 0.86 else self.white, 0.9, rng)
-            return self._glitch_screen(self.full[current], 0.05 + (1.0 - amount) / 0.24 * 0.65, rng)
+            if 0.14 <= amount < 0.25:
+                seed = current * 100000 + 21000
+            elif 0.52 <= amount < 0.63:
+                seed = current * 100000 + 58000
+            else:
+                seed = current * 100000 + int(local * 90000)
+            rng = np.random.default_rng(seed)
+            roll = rng.random()
+
+            # 阶段 1（~0.37s）：404 内部先起撕裂、白闪与 2.9.6 清亮黑白雪花
+            if amount < 0.34:
+                fill = self.fills[current] if roll < 0.26 else (self.white if roll < 0.48 else self._snow(rng))
+                return self._glitch(fill, 0.55 + amount * 1.0, rng, dim=0.55 if roll > 0.92 else 1.0)
+            # 阶段 2（~0.19s / 3 帧）：第一次清晰切出撕裂完整大图，停留足够久让眼睛看清不突兀
+            if amount < 0.52:
+                return self._glitch_screen(self.full[current], 0.85, rng)
+            # 阶段 3（~0.21s / 3~4 帧）：从容落回黑底 404 高级雪花卡顿一次（告别 1 帧瞬间闪黑！）
+            if amount < 0.71:
+                fill = self._snow(rng) if roll < 0.82 else self.white
+                return self._glitch(fill, 0.86, rng)
+            # 阶段 4（~0.31s / 5 帧）：再次切回完整大图并平滑收稳（不再有最后一瞬闪黑回弹）
+            settle = (amount - 0.71) / 0.29
+            return self._glitch_screen(self.full[current], 0.04 + (1.0 - settle) * 0.72, rng)
+
         if local < self.HOLD + self.OUT + self.FULL:
-            # 纯净静止的完整大图，没有 404、没有文字、没有往前推缩放
+            # 纯净静止的完整横版大图，退出前 2 帧轻度撕裂预告信号再次不稳
+            if local >= self.HOLD + self.OUT + self.FULL - 0.028:
+                out_rng = np.random.default_rng(current * 88003 + 31)
+                return self._glitch_screen(self.full[current], 0.32, out_rng)
             if ("full", current) not in self._still:
                 self._still[("full", current)] = Image.fromarray(self.full[current].astype(np.uint8))
             return self._still[("full", current)]
 
-        # 再闪烁一次，以更充分的雪花过渡回到下一张图的 404
+        # 完整大图 -> 下一幅 404：大图撕裂（~0.21s）-> 充分 2.9.6 清亮雪花（~0.25s）-> 下一幅 404 稳稳落定（~0.18s）
         amount = (local - self.HOLD - self.OUT - self.FULL) / max(1e-4, 1.0 - self.HOLD - self.OUT - self.FULL)
-        if amount < 0.36:
-            return self._glitch_screen(self.full[current], 0.5 + amount, rng)
-        if amount < 0.74:
-            return self._glitch(self._snow(rng) if roll < 0.60 else self.fills[following], 0.85, rng)
-        return self._glitch(self.fills[following], (1.0 - amount) / 0.26 * 0.45 + 0.02, rng)
+        if 0.42 <= amount < 0.56:
+            seed = current * 200000 + 48000
+        else:
+            seed = current * 100000 + int(local * 90000)
+        rng = np.random.default_rng(seed)
+        roll = rng.random()
+        if amount < 0.34:
+            return self._glitch_screen(self.full[current], 0.48 + amount * 1.1, rng)
+        if amount < 0.72:
+            fill = self._snow(rng) if roll < 0.76 else self.white
+            return self._glitch(fill, 0.86, rng)
+        settle_back = (amount - 0.72) / 0.28
+        return self._glitch(self.fills[following], (1.0 - settle_back) * 0.48 + 0.02, rng)
 
 
 # ---------------------------------------------------------------- 风格 4：预告
@@ -879,8 +937,25 @@ class Trailer(Cover):
         window_size = (int(right - left + skew) + 1, bottom - top)
         self.bar_at = (int(bar_left - skew), top)
         bar_size = (int(bar_right - bar_left + skew) + 1, bottom - top)
-        # 斜框和细条都会切开海报上的片名，优先用背景图
-        self.windows = [ImageEnhance.Contrast(self.fit(index, window_size, clean=True)).enhance(1.05) for index in range(self.count)]
+        # 04 预告：优先复用选图/AI 裁图把关锁定的最佳裁剪框，否则调用自由多尺度斜窗精准求解
+        win_aspect = window_size[0] / float(max(1, window_size[1]))
+        self.windows = []
+        for index in range(self.count):
+            pic = self.picture(index)
+            src = pic.pick(win_aspect, clean=True)
+            sw, sh = src.image.size
+            saved_box = load_saved_crop_box(src.key, 4, src_size=(sw, sh), target_aspect=win_aspect)
+            if saved_box is not None:
+                bx0, by0, bx1, by1 = saved_box
+            else:
+                fit = find_best_slant_window(src.image, key=src.key, window_aspect=win_aspect)
+                bx0, by0, bx1, by1 = fit.box
+            win_im = src.image.convert("RGB").resize(
+                window_size,
+                Image.Resampling.LANCZOS,
+                box=(bx0 * sw, by0 * sh, bx1 * sw, by1 * sh),
+            )
+            self.windows.append(ImageEnhance.Contrast(win_im).enhance(1.05))
         self.bars = [self.fit(index, bar_size, clean=True) for index in range(self.count)]
         self.grounds = [self.backdrop(index, 0.36) for index in range(self.count)]
 
@@ -1060,10 +1135,30 @@ class Surround(Cover):
         radius = int(26 * s)
         mask = rounded_mask(self.card_size, radius)
         card_border = border_layer(self.card_size, radius, (255, 255, 255, 42), 2 * s)
+        # 05 环幕：使用与选图 1:1 共享的严格弧卡裁剪引擎（左右留足 7% 边距、严格避开底部居中标题暗幕）
+        card_aspect = self.card_size[0] / float(max(1, self.card_size[1]))
         self.cards = []
         for index in range(self.count):
-            # 片名会和底部的大标题撞在一起，优先用背景图
-            card = ImageEnhance.Contrast(self.fit(index, self.card_size, clean=True)).enhance(1.05).convert("RGBA")
+            pic = self.picture(index)
+            # 05 环幕为 0.848 近方竖卡，原生优先消费 2:3 竖版官方海报（满格无留白），无海报时平滑回落横图
+            src = pic.pick(card_aspect, clean=False)
+            fit = find_best_rect_crop(
+                src.image,
+                key=src.key,
+                target_aspect=card_aspect,
+                safe_x=0.07,
+                safe_top=0.04,
+                scrim_y=0.58,
+                allow_zoom=True,
+            )
+            sw, sh = src.image.size
+            bx0, by0, bx1, by1 = fit.box
+            cropped = src.image.convert("RGB").resize(
+                self.card_size,
+                Image.Resampling.LANCZOS,
+                box=(bx0 * sw, by0 * sh, bx1 * sw, by1 * sh),
+            )
+            card = ImageEnhance.Contrast(cropped).enhance(1.05).convert("RGBA")
             card.alpha_composite(card_border)
             card.putalpha(mask)
             self.cards.append(card)
@@ -1309,37 +1404,47 @@ class Detail(Cover):
 
 
 class Fan(Cover):
-    """海报沿大圆弧排成扇形，标题居中在上方。整把扇子转动一格，停下时带一点回弹。"""
+    """海报沿舒展大圆弧排成连续微叠扇形，标题居中在上方并留有舒适呼吸间隔，整把扇子以从容舒缓的节奏平滑流转。"""
 
-    STEP = math.radians(17.0)
+    STEP = math.radians(10.8)
+    BEATS = 4
+
+    @staticmethod
+    def _quint_ease(value):
+        t = max(0.0, min(1.0, float(value)))
+        return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 
     def prepare(self):
         W, H, s = self.W, self.H, self.s
-        self.grounds = [self.backdrop(index, 0.3) for index in range(self.count)]
-        _x_axis, y_axis = axes(self.size)
-        self.shade = rgba_from_alpha(self.base_color(), np.clip((0.86 - y_axis * 0.5) * self.scrim_strength(), 0, 1))
+        # 控制循环节拍上限为 4 拍（12s 循环下每拍 3.0s，较 6 拍 2.0s 显著放慢切图速度且首尾无缝闭合）
+        self.beat_count = max(1, min(self.BEATS, self.count))
+        self.grounds = [self.backdrop(index, 0.32) for index in range(self.beat_count)]
+        x_axis, y_axis = axes(self.size)
+        self.shade = rgba_from_alpha(self.base_color(), np.clip((0.82 - y_axis * 0.46) * self.scrim_strength(), 0, 1))
 
-        # 正中那张完整地落在画面里，两边的才滑出画面
-        self.poster_h = int(H * 0.65)
+        # 适度缩小海报（0.68H）并压低中心（0.678H -> 顶边 0.338H），与顶部主副标题拉开约 9.5% 的干爽呼吸间隔；
+        # 圆弧步距与海报宽精准咬合（orbit=2.45H, STEP=10.8° -> 间距 0.459H ≈ 宽 0.462H），5 张海报连成自然微叠扇面无黑缝
+        self.poster_h = int(H * 0.68)
         self.poster_w = int(self.poster_h * 0.68)
-        self.orbit = H * 1.42
-        self.pivot = (W / 2.0, H * 0.65 + self.orbit)
+        self.orbit = H * 2.45
+        self.pivot = (W / 2.0, H * 0.678 + self.orbit)
         scale = 2
         size = (self.poster_w * scale, self.poster_h * scale)
         radius = int(30 * s * scale)
         mask = rounded_mask(size, radius, supersample=2)
-        border = border_layer(size, radius, (255, 255, 255, 60), 3 * s * scale)
+        border = border_layer(size, radius, (255, 255, 255, 64), 3 * s * scale)
         self.posters = []
-        for index in range(self.count):
+        for index in range(self.beat_count):
             poster = ImageEnhance.Contrast(self.fit(index, size)).enhance(1.05).convert("RGBA")
             poster.alpha_composite(border)
             poster.putalpha(mask)
             self.posters.append(poster)
 
-        self.overlay = Image.new("RGBA", self.size, (0, 0, 0, 0))
-        block, margin, _ink_h = self.title_block(W * 0.8, sub_style="text", align="center", sub_fill=self.accent,
-                                                 shadow=self.text_shadow(150))
-        composite_at(self.overlay, block, W * 0.1 - margin, H * 0.05 - margin + self.spec.offset_y * s)
+        top_glow = np.exp(-(((x_axis - 0.50) / 0.40) ** 2 + ((y_axis - 0.06) / 0.25) ** 2)) * 0.72 * self.scrim_strength()
+        self.overlay = rgba_from_alpha((6, 7, 10), np.clip(top_glow, 0, 1))
+        block, margin, _ink_h = self.title_block(W * 0.78, sub_style="text", align="center", sub_fill=self.accent,
+                                                 shadow=self.text_shadow(160))
+        composite_at(self.overlay, block, W * 0.11 - margin, H * 0.044 - margin + self.spec.offset_y * s)
         self._cached = None
 
     def _draw(self, canvas, poster, position):
@@ -1347,21 +1452,21 @@ class Fan(Cover):
         center_x = self.pivot[0] + math.sin(angle) * self.orbit
         center_y = self.pivot[1] - math.cos(angle) * self.orbit
         distance = abs(position)
-        shade = 1.03 if distance < 0.18 else (1.0 - min(0.52, distance * 0.2))
+        shade = 1.03 if distance < 0.20 else (1.0 - min(0.48, distance * 0.18))
         layer = ImageEnhance.Brightness(poster).enhance(shade) if abs(shade - 1.0) > 1e-3 else poster
         turned = layer.rotate(-math.degrees(angle), resample=Image.Resampling.BILINEAR, expand=True)
         final = turned.resize((max(1, turned.width // 2), max(1, turned.height // 2)), Image.Resampling.BOX)
         x_pos, y_pos = center_x - final.width / 2.0, center_y - final.height / 2.0
         glow = final.getchannel("A").filter(ImageFilter.GaussianBlur(max(1.0, 14 * self.s)))
         shadow = Image.new("RGBA", final.size, (0, 0, 0, 0))
-        shadow.putalpha(glow.point(lambda value: int(value * 0.5)))
+        shadow.putalpha(glow.point(lambda value: int(value * 0.50)))
         composite_at(canvas, shadow, x_pos, y_pos + 8 * self.s)
         composite_at(canvas, final, x_pos, y_pos)
 
     def frame(self, phase):
-        current, following, progress = beats(phase, self.count, hold=0.62, curve=ease_back)
-        breath = breathe(phase, cycles=2, amount=0.026)
-        # 缓存键包含背景呼吸比例，避免停留期底图冻住或首尾不连贯
+        # 3.0s/拍：1.44s 从容停留 + 1.56s C2 五次缓动超慢丝滑滑动（较旧版 0.76s 急切放慢一倍以上）
+        current, following, progress = beats(phase, self.beat_count, hold=0.48, curve=self._quint_ease)
+        breath = breathe(phase, cycles=2, amount=0.022)
         key = (current, round(progress, 4), round(breath, 3))
         if self._cached and self._cached[0] == key:
             return self._cached[1]
@@ -1369,12 +1474,12 @@ class Fan(Cover):
         ground = self.grounds[current] if blend <= 0 else Image.blend(self.grounds[current], self.grounds[following], blend)
         canvas = slid(ground, breath).convert("RGBA")
         canvas.alpha_composite(self.shade)
-        slots = sorted(range(-4, 6), key=lambda slot: -abs(slot - progress))
+        slots = sorted(range(-3, 5), key=lambda slot: -abs(slot - progress))
         for slot in slots:
             position = slot - progress
-            if abs(position) > 4.6:
+            if abs(position) > 3.8:
                 continue
-            self._draw(canvas, self.posters[(current + slot) % self.count], position)
+            self._draw(canvas, self.posters[(current + slot) % self.beat_count], position)
         canvas.alpha_composite(self.overlay)
         self._cached = (key, canvas)
         return canvas

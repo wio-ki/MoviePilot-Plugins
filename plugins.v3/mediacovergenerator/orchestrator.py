@@ -18,6 +18,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from PIL import Image, ImageOps
+
 from app.schemas.types import NotificationType
 from app.sdk.logging import logger
 from app.sdk.media import MediaInfo
@@ -40,8 +42,10 @@ from app.plugins.mediacovergenerator.constants import (
 )
 from app.plugins.mediacovergenerator.host_compat import build_rich_notification
 from app.plugins.mediacovergenerator.models import LivePreviewRequest
+from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT
 from app.plugins.mediacovergenerator.services.media_source import (
+    CONCURRENT_WORKERS,
     LIVE_TV_TYPE,
     MIXED_COLLECTION_TYPES,
     MIXED_FALLBACK_ITEM_TYPES,
@@ -50,6 +54,7 @@ from app.plugins.mediacovergenerator.services.media_source import (
     STALE_EPISODE_BATCHES,
     UNSUPPORTED_COLLECTION_TYPES,
     CandidateSelector,
+    build_content_key,
     clear_numbered_images,
     collection_type_label,
     fetch_items_by_ids,
@@ -64,7 +69,16 @@ from app.plugins.mediacovergenerator.services.media_source import (
 )
 from app.plugins.mediacovergenerator.style.catalog import STYLE_CATALOG, apply_overrides, style_info
 from app.plugins.mediacovergenerator.style.covers import create_cover, render_single_frame
-from app.plugins.mediacovergenerator.style.framing import IMAGE_EXTENSIONS
+from app.plugins.mediacovergenerator.style.framing import ALT_SUFFIX, IMAGE_EXTENSIONS
+from app.plugins.mediacovergenerator.style.quality import (
+    CROP_DETAIL_STYLES,
+    QUALITY_ALGO_VERSION,
+    assess_base,
+    attach_crop_fits,
+    rank,
+    save_crop_boxes,
+    score_for_style,
+)
 from app.plugins.mediacovergenerator.utils.image_manager import ResolutionConfig
 from app.plugins.mediacovergenerator.utils.performance_helper import memory_efficient_operation
 
@@ -74,6 +88,21 @@ class CoverOrchestrator:
 
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
+        self._ai_curator: Optional[AIAestheticCurator] = None
+
+    def _get_ai_curator(self) -> Optional[AIAestheticCurator]:
+        if not bool(getattr(self.plugin, "_ai_aesthetic", False)):
+            return None
+        if self._ai_curator is None:
+            storage = getattr(self.plugin, "_storage", None)
+            data_path = getattr(storage, "data_path", None)
+            if data_path is None and hasattr(self.plugin, "get_data_path"):
+                try:
+                    data_path = self.plugin.get_data_path()
+                except Exception:
+                    data_path = None
+            self._ai_curator = AIAestheticCurator(data_path=data_path)
+        return self._ai_curator
 
     # ------------------------------------------------------------------
     # 后台任务启动与状态快照
@@ -443,6 +472,9 @@ class CoverOrchestrator:
         latest_saved_path: Optional[Path] = None
         detail_entries: List[Tuple[str, str]] = []
         failed_details: List[str] = []
+        # 批量更新多库时记录本批次已用条目，避免共享片源库（如电影/4K/合集）在首帧撞图，单库更新保持空表
+        self._batch_lead_counts: Optional[Dict[str, int]] = {} if not library_key else None
+        self._batch_any_counts: Optional[Dict[str, int]] = {} if not library_key else None
 
         try:
             targets = []
@@ -538,6 +570,8 @@ class CoverOrchestrator:
                     logger.debug(f"执行缓存容量配额清理失败：{error}")
             p._monitor_sort = ""
             p._run_style = None
+            self._batch_lead_counts = None
+            self._batch_any_counts = None
             p._current_updating_items.clear()
             p._event.clear()
             p._task = {"running": False}
@@ -798,8 +832,539 @@ class CoverOrchestrator:
         return None if library_key else fallback
 
     # ------------------------------------------------------------------
-    # 16 款本地风格预览（首屏优先 + 受控并发）
+    # 16 款本地风格预览（单次拉池 + 逐款毫秒重排 + 并集去重下载 + 受控并发）
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _link_or_copy(src: Path, dst: Path) -> None:
+        """优先用硬链接共享 inode（零拷贝且命中 faces.py LRU 缓存），跨分区时自动退回 copy2。"""
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.unlink(missing_ok=True)
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    def _stage_preview_custom_styles(
+        self,
+        custom_images: List[str],
+        ordered_indices: List[int],
+        stage_root: Path,
+    ) -> Dict[int, Path]:
+        """对本地自定义素材库仅解码一次基础特征，再按 16 款专属算法各自挑出最适配排序。"""
+        p = self.plugin
+        sample_paths = [Path(fp) for fp in custom_images[:36] if Path(fp).is_file()]
+        if not sample_paths:
+            return {}
+
+        base_map: Dict[Path, Any] = {}
+        crop_map: Dict[Path, Any] = {}
+        need_crop_detail = any(i in CROP_DETAIL_STYLES for i in ordered_indices)
+        ai_curator = self._get_ai_curator()
+        custom_ai_entries: List[Tuple[str, bytes]] = []
+        custom_ai_keys: Dict[Path, str] = {}
+
+        for fp in sample_paths:
+            if p._event.is_set():
+                break
+            try:
+                with Image.open(fp) as opened:
+                    rgb = ImageOps.exif_transpose(opened).convert("RGB")
+                    base = assess_base(rgb, key=str(fp))
+                    base_map[fp] = base
+                    if need_crop_detail and base is not None:
+                        crop_map[fp] = attach_crop_fits(base, rgb, key=str(fp))
+                    if (
+                        ai_curator is not None
+                        and base is not None
+                        and not base.poster
+                        and base.base_score >= -0.85
+                    ):
+                        ck = ai_curator.file_cache_key(fp)
+                        custom_ai_keys[fp] = ck
+                        if ai_curator.get_cached(ck) is None:
+                            custom_ai_entries.append((ck, fp.read_bytes()))
+            except Exception as err:
+                logger.debug(f"预览自定义素材评估失败 {fp.name}：{err}")
+                base_map[fp] = None
+
+        custom_ai_scores: Dict[str, Dict[str, Any]] = {}
+        if ai_curator is not None and custom_ai_keys:
+            for ck in custom_ai_keys.values():
+                hit = ai_curator.get_cached(ck)
+                if hit is not None:
+                    custom_ai_scores[ck] = hit
+            if custom_ai_entries and ai_curator.is_available() and not p._event.is_set():
+                custom_ai_scores.update(
+                    ai_curator.curate_batch(custom_ai_entries, library_name="自定义素材", stop_event=p._event)
+                )
+
+        style_dirs: Dict[int, Path] = {}
+        wide_lead_counts: Dict[str, int] = {}
+        wide_any_counts: Dict[str, int] = {}
+        poster_lead_counts: Dict[str, int] = {}
+        poster_any_counts: Dict[str, int] = {}
+        for idx in ordered_indices:
+            if p._event.is_set():
+                break
+            info = style_info(idx)
+            req = max(info.slots, int(p._animation_image_count))
+            scored = []
+            for fp in sample_paths:
+                src_base = crop_map.get(fp) if idx in CROP_DETAIL_STYLES else base_map.get(fp)
+                if src_base is not None:
+                    ai_meta = custom_ai_scores.get(custom_ai_keys.get(fp, "")) if not src_base.poster else None
+                    res = score_for_style(
+                        src_base,
+                        idx,
+                        ai_score=float(ai_meta["score"]) if ai_meta else None,
+                        ai_note=str(ai_meta.get("note") or "") if ai_meta else "",
+                    )
+                else:
+                    res = None
+                scored.append((fp, res))
+            l_counts = poster_lead_counts if info.poster else wide_lead_counts
+            a_counts = poster_any_counts if info.poster else wide_any_counts
+            chosen, _ = rank(
+                scored,
+                req,
+                keep_order=False,
+                minimum=info.slots,
+                style_index=idx,
+                prior_lead_counts=l_counts,
+                prior_any_counts=a_counts,
+                key_fn=lambda fp_item: str(fp_item),
+            )
+            chosen_paths = [fp for fp, _ in chosen]
+            if not chosen_paths:
+                continue
+            lead_k = str(chosen_paths[0])
+            l_counts[lead_k] = l_counts.get(lead_k, 0) + 1
+            for fp_u in chosen_paths:
+                ku = str(fp_u)
+                a_counts[ku] = a_counts.get(ku, 0) + 1
+            s_dir = stage_root / f"s_{idx}"
+            s_dir.mkdir(parents=True, exist_ok=True)
+            for slot_no, src_fp in enumerate(chosen_paths, start=1):
+                self._link_or_copy(src_fp, s_dir / f"{slot_no}.jpg")
+            style_dirs[idx] = s_dir
+        return style_dirs
+
+    def _collect_preview_pool(
+        self,
+        service: Any,
+        library: Dict[str, Any],
+        override: Dict[str, Any],
+        pinned_ids: List[str],
+        excluded_ids: set,
+    ) -> Tuple[Optional[CandidateSelector], List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+        """单次从媒体服务器拉取最多 44 个去重候选条目，供 16 款风格在同一公平池上各自重排。"""
+        p = self.plugin
+        effective_sort = override["sort_by"] or p._sort_by or "Random"
+        selector = CandidateSelector(
+            service=service,
+            library=library,
+            style_index=p._current_index(),
+            preview_mode=True,
+            use_primary=p._use_primary,
+            sort_by=effective_sort,
+            monitor_sort=p._monitor_sort,
+            stop_event=p._event,
+            assessment_cache=p._assessment_cache,
+            ai_curator=self._get_ai_curator(),
+        )
+        library_type = str(library.get("CollectionType") or "").strip().lower()
+        library_id = get_server_adapter(service).library_id(library)
+
+        if library_type in UNSUPPORTED_COLLECTION_TYPES:
+            p._failure_reason = (
+                f"暂不支持媒体库类型「{collection_type_label(library_type)}」，可使用自定义素材目录"
+            )
+            return None, [], [], False
+
+        if library_type == LIVE_TV_TYPE:
+            adapter = get_server_adapter(service)
+            valid_items: List[Dict[str, Any]] = []
+            common = "api_key=[APIKEY]&UserId=[USER]&EnableImages=true&Limit=100"
+            for url in (
+                f"{adapter.api_root()}LiveTv/Programs?{common}&IsAiring=true",
+                f"{adapter.api_root()}LiveTv/Channels?{common}",
+            ):
+                if p._event.is_set():
+                    return None, [], [], False
+                try:
+                    res = service.instance.get_data(url=url)
+                    batch = res.json().get("Items", []) if res else []
+                except Exception:
+                    batch = []
+                random.shuffle(batch)
+                valid_items.extend(selector.filter_valid_items(batch))
+                if len(valid_items) >= 24:
+                    break
+            if not valid_items:
+                p._failure_reason = "没有找到节目或频道图片，可以使用自定义图片目录"
+                return None, [], [], False
+            return selector, valid_items[:24], [], True
+
+        ex_set = set(excluded_ids or ())
+        clean_pins = [iid for iid in (pinned_ids or ()) if iid and iid not in ex_set]
+        pinned_raw = fetch_items_by_ids(service, clean_pins) if clean_pins else []
+
+        # 预览 16 款统一拉取最多 60 个去重候选（即使排序为 DateCreated 也在最新 60 部里按各款美学独立择优，
+        # 彻底杜绝 16 款预览退化为全都复用最新那 3~5 张图！）
+        keep_order = False
+        pool_size = 60
+        items: List[Dict[str, Any]] = []
+        raw_fetched = 0
+
+        if library_type in ("boxsets", "playlists"):
+            include_types = "BoxSet,Movie" if library_type == "boxsets" else "Playlist,Movie,Series,Episode,Audio,Video,Photo"
+            groups = selector.get_items_batch(library_id, include_types=include_types)
+            raw_fetched = len(groups)
+            items = selector.filter_valid_items(groups)
+            if len(items) < pool_size:
+                for grp in groups:
+                    if len(items) >= pool_size or p._event.is_set():
+                        break
+                    children = selector.get_items_batch(grp["Id"], include_types=include_types)
+                    raw_fetched += len(children)
+                    items.extend(selector.filter_valid_items(children))
+            keep_order = False
+        else:
+            include_types = resolve_library_item_types(library_type, sort_by=effective_sort)
+            scans_episodes = include_types == "Movie,Episode" or (
+                bool(p._monitor_sort) and include_types == "Movie,Series"
+            )
+            offset = 0
+            stale = 0
+            for _ in range(20):
+                if p._event.is_set():
+                    return None, [], [], False
+                batch = selector.get_items_batch(library_id, offset=offset, limit=50, include_types=include_types)
+                if not batch:
+                    break
+                raw_fetched += len(batch)
+                valid = selector.filter_valid_items(batch)
+                items.extend(valid)
+                if len(items) >= pool_size:
+                    break
+                stale = 0 if valid else stale + 1
+                if scans_episodes and stale >= STALE_EPISODE_BATCHES:
+                    break
+                offset += 50
+
+            if len(items) < pool_size and scans_episodes:
+                offset = 0
+                for _ in range(20):
+                    if p._event.is_set():
+                        return None, [], [], False
+                    batch = selector.get_items_batch(
+                        library_id, offset=offset, limit=50, include_types="Movie,Series", exact_types=True
+                    )
+                    if not batch:
+                        break
+                    raw_fetched += len(batch)
+                    items.extend(selector.filter_valid_items(batch))
+                    if len(items) >= pool_size:
+                        break
+                    offset += 50
+
+            if not items and library_type in MIXED_COLLECTION_TYPES:
+                offset = 0
+                for _ in range(20):
+                    if p._event.is_set():
+                        return None, [], [], False
+                    batch = selector.get_items_batch(
+                        library_id,
+                        offset=offset,
+                        limit=50,
+                        include_types=MIXED_FALLBACK_ITEM_TYPES,
+                        exact_types=True,
+                    )
+                    if not batch:
+                        break
+                    raw_fetched += len(batch)
+                    items.extend(selector.filter_valid_items(batch))
+                    if len(items) >= pool_size:
+                        break
+                    offset += 50
+
+        valid_before_exclude = len(items)
+        if ex_set:
+            items = [item for item in items if not self._is_excluded_item(item, ex_set)]
+
+        pinned_id_set = {str(item.get("Id") or "") for item in pinned_raw}
+        if pinned_id_set:
+            items = [
+                item for item in items
+                if str(item.get("Id") or "") not in pinned_id_set
+                and str(item.get("SeriesId") or "") not in pinned_id_set
+            ]
+
+        if not items and not pinned_raw:
+            p._failure_reason = self._diagnose_empty_library(
+                selector,
+                library_id,
+                library_type,
+                raw_fetched=raw_fetched,
+                valid_before_exclude=valid_before_exclude,
+                has_excluded=bool(ex_set),
+            )
+            return None, [], [], False
+
+        if effective_sort == "Random" and not p._monitor_sort:
+            items.sort(key=lambda item: 0 if all(image_sets(item)) else 1)
+
+        return selector, items[:pool_size], pinned_raw, keep_order
+
+    def _stage_preview_server_styles(
+        self,
+        service: Any,
+        library: Dict[str, Any],
+        override: Dict[str, Any],
+        pinned_ids: List[str],
+        excluded_ids: set,
+        ordered_indices: List[int],
+        stage_root: Path,
+        task: Dict[str, Any],
+    ) -> Dict[int, Path]:
+        """
+        单次拉取候选池 -> 跨 16 款共享基础特征缓存逐款重排 -> 并集去重下载原图 ->
+        通过硬链接装配 16 个互不干扰的独立素材目录，供并发渲染安全消费。
+        """
+        p = self.plugin
+        name = library["Name"]
+        selector, pool_items, pinned_raw, keep_order = self._collect_preview_pool(
+            service, library, override, pinned_ids, excluded_ids
+        )
+        if selector is None:
+            return {}
+
+        task["current"] = f"为 16 款风格精选素材：{name}"
+        p._publish_event("task_state")
+
+        library_type = str(library.get("CollectionType") or "").strip().lower()
+        selected_urls_by_style: Dict[int, List[Tuple[List[str], Optional[Tuple[float, float, float, float]]]]] = {}
+
+        # 统一先做一次多模态 AI 横图审美把关（整库 8 款横图风格 100% 共享，永久按图缓存）
+        if library_type != LIVE_TV_TYPE and pool_items and not p._event.is_set():
+            ai_cur = self._get_ai_curator()
+            if ai_cur is not None and ai_cur.is_available():
+                task["current"] = f"AI 审美精选横版大片：{name}"
+                p._publish_event("task_state")
+                selector.curate_wide_pool(pool_items, max_uncached=32)
+                task["current"] = f"为 16 款风格精选素材：{name}"
+                p._publish_event("task_state")
+
+        # 选图阶段先评估 12 款非细节裁图风格（填充基础缓存），再统一评估 01/04/05/16 四款精准裁图风格；
+        # 横图风格（8 款）与竖版海报风格（8 款）各自维护独立跨款去重账本，互不误伤！
+        selection_order = [i for i in ordered_indices if i not in CROP_DETAIL_STYLES] + [
+            i for i in ordered_indices if i in CROP_DETAIL_STYLES
+        ]
+        wide_lead_counts: Dict[str, int] = {}
+        wide_any_counts: Dict[str, int] = {}
+        poster_lead_counts: Dict[str, int] = {}
+        poster_any_counts: Dict[str, int] = {}
+
+        for idx in selection_order:
+            if p._event.is_set():
+                break
+            info = style_info(idx)
+            req_count = max(info.slots, int(p._animation_image_count))
+
+            if library_type == LIVE_TV_TYPE:
+                if pool_items:
+                    shift = (idx * 2) % len(pool_items)
+                    rotated = pool_items[shift:] + pool_items[:shift]
+                    chosen_items = [dict(it) for it in rotated[:req_count]]
+                else:
+                    chosen_items = []
+            else:
+                pinned_copies: List[Dict[str, Any]] = []
+                for raw_pin in pinned_raw:
+                    if p._event.is_set():
+                        break
+                    pin_copy = dict(raw_pin)
+                    if not selector.material_urls(pin_copy, style_index=idx):
+                        continue
+                    try:
+                        selector._assess_item(pin_copy, info.poster, idx)
+                    except Exception:
+                        pass
+                    pinned_copies.append(pin_copy)
+
+                remaining = max(0, req_count - len(pinned_copies))
+                extra_min = max(0, info.slots - len(pinned_copies))
+                extra_pool = [dict(it) for it in pool_items]
+                # 01/05（竖版海报裁图）与 04/16（横版剧照裁图）先按各自已缓存基础分 + AI 审美初筛 Top 28
+                if idx in CROP_DETAIL_STYLES and not keep_order and len(extra_pool) > 28:
+                    def _cached_base_rank(it: Dict[str, Any], wants_p: bool = info.poster) -> float:
+                        t_list, w_list = image_sets(it)
+                        cands = t_list[:2] if wants_p else w_list[:3]
+                        if not cands:
+                            return -9.0
+                        svc_name = getattr(selector.service, "name", "")
+                        best_b = -5.0
+                        for cand in cands:
+                            bk = f"{svc_name}:{cand[0]}:{cand[1]}:{cand[2]}:base:{QUALITY_ALGO_VERSION}"
+                            hit = selector._local_base_cache.get(bk)
+                            ai_meta = None if wants_p else selector._ai_scores.get(selector._candidate_ai_key(cand))
+                            if hit is not None:
+                                adj = (
+                                    hit.base_score
+                                    - (0.75 if hit.studio_white_frac > 0.18 else 0.0)
+                                    - (0.95 if hit.garish_flat_bg_frac > 0.16 else 0.0)
+                                    - (1.50 if getattr(hit, "code_screen", False) else 0.0)
+                                )
+                                if not wants_p:
+                                    adj -= (1.15 if getattr(hit, "drab_murky_frac", 0.0) > 0.36 else 0.0)
+                                    adj -= (0.75 if hit.bokeh_ratio < 0.85 else 0.0)
+                                    if ai_meta is not None:
+                                        ai_s = float(ai_meta.get("score") or 6.0)
+                                        adj += (ai_s - 6.0) * 0.85
+                                if adj > best_b:
+                                    best_b = adj
+                        return best_b
+                    extra_pool.sort(key=_cached_base_rank, reverse=True)
+                    extra_pool = extra_pool[:28]
+
+                l_counts = poster_lead_counts if info.poster else wide_lead_counts
+                a_counts = poster_any_counts if info.poster else wide_any_counts
+                extra_chosen = (
+                    selector.choose_items(
+                        extra_pool,
+                        remaining,
+                        keep_order,
+                        style_index=idx,
+                        minimum=extra_min,
+                        prior_lead_counts=l_counts,
+                        prior_any_counts=a_counts,
+                    )
+                    if (remaining > 0 and extra_pool)
+                    else []
+                )
+                chosen_items = (pinned_copies + extra_chosen)[:req_count]
+                if extra_chosen:
+                    lead_k = build_content_key(extra_chosen[0])
+                    if lead_k:
+                        l_counts[lead_k] = l_counts.get(lead_k, 0) + 1
+                    for it_u in extra_chosen:
+                        ku = build_content_key(it_u)
+                        if ku:
+                            a_counts[ku] = a_counts.get(ku, 0) + 1
+
+            box_field = f"_mcg_crop_box_{idx}"
+            entries_for_style = []
+            for it in chosen_items:
+                u_list = selector.material_urls(it, style_index=idx)
+                if u_list:
+                    entries_for_style.append((u_list, it.get(box_field) if idx in (4, 16) else None))
+            if entries_for_style:
+                selected_urls_by_style[idx] = entries_for_style
+
+        # 选图阶段结束后立即释放临时缩略图字节缓存，为并发 WebP 编码腾出容器内存
+        selector._thumb_bytes_cache.clear()
+        selector._local_base_cache.clear()
+
+        if not selected_urls_by_style or p._event.is_set():
+            return {}
+
+        # 收集 16 款所有首选图与备选比例图的 URL 并集，每张 1920px 原图全过程仅下载一次
+        pool_dir = stage_root / "_pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        unique_urls: List[str] = []
+        seen_urls: set = set()
+        for idx in ordered_indices:
+            for urls, _crop_box in selected_urls_by_style.get(idx, ()):
+                for url in urls[:2]:
+                    if url not in seen_urls:
+                        seen_urls.add(url)
+                        unique_urls.append(url)
+
+        task["current"] = f"下载精选素材（{len(unique_urls)} 张去重原图）：{name}"
+        p._publish_event("task_state")
+
+        def _url_cache_path(url: str) -> Path:
+            digest = hashlib.md5(url.encode("utf-8")).hexdigest()[:16]
+            return pool_dir / f"{digest}.jpg"
+
+        downloaded: Dict[str, Path] = {}
+        dl_lock = threading.Lock()
+
+        def _fetch_one(url: str) -> Tuple[str, Optional[Path]]:
+            if p._event.is_set():
+                return url, None
+            dst = _url_cache_path(url)
+            ok = selector.download_url_to_path(url, dst, retries=2, delay=1)
+            return url, (dst if ok else None)
+
+        if len(unique_urls) <= 2:
+            for url in unique_urls:
+                _, path = _fetch_one(url)
+                if path is not None:
+                    downloaded[url] = path
+        else:
+            workers = min(CONCURRENT_WORKERS, len(unique_urls))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mcg-prev-dl") as dl_pool:
+                futs = [dl_pool.submit(_fetch_one, url) for url in unique_urls]
+                for fut in as_completed(futs):
+                    if p._event.is_set():
+                        break
+                    try:
+                        url, path = fut.result()
+                        if path is not None:
+                            with dl_lock:
+                                downloaded[url] = path
+                    except Exception as err:
+                        logger.debug(f"预览并集素材下载异常：{err}")
+
+        def _resolve_url(url: str) -> Optional[Path]:
+            hit = downloaded.get(url)
+            if hit is not None and hit.is_file():
+                return hit
+            dst = _url_cache_path(url)
+            if selector.download_url_to_path(url, dst, retries=1, delay=1):
+                downloaded[url] = dst
+                return dst
+            return None
+
+        style_dirs: Dict[int, Path] = {}
+        for idx in ordered_indices:
+            if p._event.is_set():
+                break
+            entries_list = selected_urls_by_style.get(idx)
+            if not entries_list:
+                continue
+            s_dir = stage_root / f"s_{idx}"
+            s_dir.mkdir(parents=True, exist_ok=True)
+            slot_no = 0
+            crop_boxes_for_dir: Dict[int, Tuple[float, float, float, float]] = {}
+            for urls, crop_box in entries_list:
+                primary_path = None
+                primary_pos = -1
+                for pos, url in enumerate(urls):
+                    cand_path = downloaded.get(url) if pos < 2 else _resolve_url(url)
+                    if cand_path is not None and cand_path.is_file():
+                        primary_path = cand_path
+                        primary_pos = pos
+                        break
+                if primary_path is None:
+                    continue
+                slot_no += 1
+                self._link_or_copy(primary_path, s_dir / f"{slot_no}.jpg")
+                if crop_box is not None and idx in (4, 16):
+                    crop_boxes_for_dir[slot_no] = crop_box
+                for alt_url in urls[primary_pos + 1 :]:
+                    alt_path = downloaded.get(alt_url)
+                    if alt_path is not None and alt_path.is_file():
+                        self._link_or_copy(alt_path, s_dir / f"{slot_no}{ALT_SUFFIX}.jpg")
+                        break
+            if slot_no > 0:
+                if crop_boxes_for_dir and idx in (4, 16):
+                    save_crop_boxes(s_dir, idx, crop_boxes_for_dir)
+                style_dirs[idx] = s_dir
+
+        return style_dirs
 
     def _run_preview(self, library_key: str, task: Dict[str, Any]) -> None:
         p = self.plugin
@@ -809,6 +1374,7 @@ class CoverOrchestrator:
                 p._publish_event("task_state")
             return
         folder = None
+        stage_root = None
         message = ""
         try:
             found = self.find_library(library_key)
@@ -818,48 +1384,90 @@ class CoverOrchestrator:
             service, library = found
             name = library["Name"]
             p._preview_mode = True
+            p._failure_reason = ""
             try:
                 self.prepare_user_fonts()
             except Exception as error:
                 logger.warning(f"预览：准备字体失败: {error}")
 
-            # 1. 先单次拉取/准备素材，避免并发阶段重复下载
+            adapter = get_server_adapter(service)
+            lib_id = adapter.library_id(library)
+            lib_key = f"{service.name}-{lib_id}"
+            override = p._get_library_override(lib_key)
+            collection_type = str(library.get("CollectionType") or "")
+            zh_title, en_title, config_bg_color = self.get_title_from_config(name, collection_type)
+            effective_bg_color = override["bg_color"] or config_bg_color
+            title = (zh_title, en_title)
+            pinned_ids = [
+                str(entry.get("id") or "").strip()
+                for entry in (override.get("pinned_items") or [])
+                if isinstance(entry, dict) and entry.get("id")
+            ]
+            excluded_ids = {
+                str(entry.get("id") or "").strip()
+                for entry in (override.get("excluded_items") or [])
+                if isinstance(entry, dict) and entry.get("id")
+            }
+
             p._preview_stocked = False
-            p._run_style = "animated_1"
             task["current"] = f"准备预览素材：{name}"
             p._publish_event("task_state")
 
             batch = secrets.token_urlsafe(12).replace("-", "").replace("_", "")[:16]
             folder = p._storage.preview_root() / batch
             folder.mkdir(parents=True, exist_ok=True)
+            stage_root = folder / "_stage"
+            stage_root.mkdir(parents=True, exist_ok=True)
             done: List[int] = []
 
-            # 优先生成当前选中风格与首屏前 4 款，再并发补齐其余风格
+            # 优先生成当前选中风格与首屏前 4 款，再 2 线程并发补齐其余风格
             _, current_idx = p._get_cover_style_parts()
             ordered_indices = list(dict.fromkeys([current_idx, 1, 2, 3, 4, *range(1, STYLE_COUNT + 1)]))
 
-            # 第一款先串行执行以完成素材落盘与字体预热
+            custom_images = self._check_custom_image(name, override["custom_dir"])
+            if custom_images:
+                style_dirs = self._stage_preview_custom_styles(custom_images, ordered_indices, stage_root)
+            else:
+                style_dirs = self._stage_preview_server_styles(
+                    service, library, override, pinned_ids, excluded_ids, ordered_indices, stage_root, task
+                )
+
+            # 若该库尚无本地工作目录缓存，顺手把当前选中风格的精选素材同步过去以支持实时单帧调参
+            work_dir = self._library_work_dir(name)
+            cur_stage = style_dirs.get(current_idx) or next(iter(style_dirs.values()), None)
+            if cur_stage is not None and (
+                not work_dir.is_dir()
+                or not any(f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS for f in work_dir.iterdir())
+            ):
+                work_dir.mkdir(parents=True, exist_ok=True)
+                for src_img in cur_stage.iterdir():
+                    if src_img.is_file():
+                        shutil.copy2(src_img, work_dir / src_img.name)
+
+            # 第一款先串行渲染以完成字体与解码预热，其余 15 款各自读取独立目录 2 线程并发渲染
             first_index = ordered_indices[0]
-            if not p._event.is_set():
+            if first_index in style_dirs and not p._event.is_set():
                 task["current"] = f"预览 {name}：{style_info(first_index).name}"
                 p._publish_event("task_state")
-                p._run_style = f"animated_{first_index}"
-                first_img = self._build_library_image(service, library)
-                if first_img and p._storage.store_preview(folder, first_index, first_img):
-                    done.append(first_index)
+                try:
+                    first_img = self.generate_cover(
+                        service.name,
+                        name,
+                        title,
+                        effective_bg_color,
+                        bool(override["bg_color"]),
+                        style_override=f"animated_{first_index}",
+                        material_dir=style_dirs[first_index],
+                    )
+                    if first_img and p._storage.store_preview(folder, first_index, first_img):
+                        done.append(first_index)
+                except Exception as err:
+                    logger.error(f"预览：{style_info(first_index).name} 生成失败: {err}", exc_info=True)
                 task["done"] = 1
                 p._publish_event("task_state")
 
-            # 其余风格素材已就绪，使用 2 线程受控并发加速生成
-            remaining = ordered_indices[1:]
-            if p._preview_stocked and remaining and not p._event.is_set():
-                adapter = get_server_adapter(service)
-                lib_id = adapter.library_id(library)
-                lib_key = f"{service.name}-{lib_id}"
-                override = p._get_library_override(lib_key)
-                zh_title, en_title, config_bg_color = self.get_title_from_config(name)
-                effective_bg_color = override["bg_color"] or config_bg_color
-                title = (zh_title, en_title)
+            remaining = [idx for idx in ordered_indices[1:] if idx in style_dirs]
+            if remaining and not p._event.is_set():
                 done_lock = threading.Lock()
 
                 def render_one(style_idx: int) -> Tuple[int, bool]:
@@ -873,6 +1481,7 @@ class CoverOrchestrator:
                             effective_bg_color,
                             bool(override["bg_color"]),
                             style_override=f"animated_{style_idx}",
+                            material_dir=style_dirs[style_idx],
                         )
                         if img_data and p._storage.store_preview(folder, style_idx, img_data):
                             return style_idx, True
@@ -919,6 +1528,8 @@ class CoverOrchestrator:
             if folder:
                 shutil.rmtree(folder, ignore_errors=True)
         finally:
+            if stage_root is not None:
+                shutil.rmtree(stage_root, ignore_errors=True)
             p._preview_mode = False
             p._preview_stocked = False
             p._run_style = None
@@ -1190,7 +1801,7 @@ class CoverOrchestrator:
         if not fetched:
             return []
         info = style_info(selector.style_index)
-        s_idx = None if selector.preview_mode else info.index
+        s_idx = info.index
         ready: List[Dict[str, Any]] = []
         for item in fetched:
             if selector.stop_event.is_set():
@@ -1232,6 +1843,7 @@ class CoverOrchestrator:
             monitor_sort=p._monitor_sort,
             stop_event=p._event,
             assessment_cache=p._assessment_cache,
+            ai_curator=self._get_ai_curator(),
         )
         library_type = str(library.get("CollectionType") or "").strip().lower()
         library_id = get_server_adapter(service).library_id(library)
@@ -1262,9 +1874,9 @@ class CoverOrchestrator:
 
         include_types = resolve_library_item_types(library_type, sort_by=effective_sort)
         keep_order = effective_sort == "DateCreated" or bool(p._monitor_sort)
-        is_gaze = (not p._preview_mode) and (p._current_index() == 16)
-        pool_cap = 44 if (is_gaze and not keep_order) else SELECTION_POOL_MAX
-        pool_factor = 2 if keep_order else (5 if is_gaze else SELECTION_POOL_FACTOR)
+        is_crop_detail = p._current_index() in CROP_DETAIL_STYLES
+        pool_cap = 44 if (is_crop_detail and not keep_order) else SELECTION_POOL_MAX
+        pool_factor = (4 if is_crop_detail else 3) if keep_order else (5 if is_crop_detail else SELECTION_POOL_FACTOR)
         pool_size = min(pool_cap, required_items * pool_factor)
         scans_episodes = include_types == "Movie,Episode" or (
             bool(p._monitor_sort) and include_types == "Movie,Series"
@@ -1354,7 +1966,27 @@ class CoverOrchestrator:
             items.sort(key=lambda item: 0 if all(image_sets(item)) else 1)
 
         remaining = max(0, required_items - len(pinned_ready))
-        extra_chosen = selector.choose_items(items[:pool_size], remaining, keep_order) if (remaining > 0 and items) else []
+        batch_leads = getattr(self, "_batch_lead_counts", None)
+        batch_anys = getattr(self, "_batch_any_counts", None)
+        extra_chosen = (
+            selector.choose_items(
+                items[:pool_size],
+                remaining,
+                keep_order,
+                prior_lead_counts=batch_leads,
+                prior_any_counts=batch_anys,
+            )
+            if (remaining > 0 and items)
+            else []
+        )
+        if extra_chosen and batch_leads is not None and batch_anys is not None:
+            lk = build_content_key(extra_chosen[0])
+            if lk:
+                batch_leads[lk] = batch_leads.get(lk, 0) + 1
+            for it_u in extra_chosen:
+                ku = build_content_key(it_u)
+                if ku:
+                    batch_anys[ku] = batch_anys.get(ku, 0) + 1
         chosen = (pinned_ready + extra_chosen)[:required_items]
         return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg_color)
 
@@ -1465,7 +2097,27 @@ class CoverOrchestrator:
             )
             return False
         remaining = max(0, required - len(pinned_ready))
-        extra = selector.choose_items(valid_items[:pool_size], remaining, False) if (remaining > 0 and valid_items) else []
+        batch_leads = getattr(self, "_batch_lead_counts", None)
+        batch_anys = getattr(self, "_batch_any_counts", None)
+        extra = (
+            selector.choose_items(
+                valid_items[:pool_size],
+                remaining,
+                False,
+                prior_lead_counts=batch_leads,
+                prior_any_counts=batch_anys,
+            )
+            if (remaining > 0 and valid_items)
+            else []
+        )
+        if extra and batch_leads is not None and batch_anys is not None:
+            lk = build_content_key(extra[0])
+            if lk:
+                batch_leads[lk] = batch_leads.get(lk, 0) + 1
+            for it_u in extra:
+                ku = build_content_key(it_u)
+                if ku:
+                    batch_anys[ku] = batch_anys.get(ku, 0) + 1
         chosen = (pinned_ready + extra)[:required]
         return self._finish_grid_image(selector, service, library, title, chosen, bg_color, force_bg)
 
@@ -1494,6 +2146,7 @@ class CoverOrchestrator:
         force_bg_color: bool = False,
         *,
         style_override: Optional[str] = None,
+        material_dir: Optional[Path] = None,
     ):
         p = self.plugin
         if not p.health_check():
@@ -1538,7 +2191,7 @@ class CoverOrchestrator:
             display_path = p._fonts.resolve_font("展示", info.display, "", "style")
             display_font = str(display_path) if display_path else None
 
-        library_dir = self._library_work_dir(library_name)
+        library_dir = Path(material_dir) if material_dir is not None else self._library_work_dir(library_name)
         if not library_dir.is_dir() or not any(
             entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS for entry in library_dir.iterdir()
         ):

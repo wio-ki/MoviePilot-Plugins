@@ -109,8 +109,22 @@ describe('Kada modularized constants, cross-device storage, and SVG assets', () 
   })
 })
 
-describe('MoviePilot V3 host CSS cascade shield', () => {
+describe('MoviePilot V3 host CSS cascade shield & permanent color immunity', () => {
   const pluginRoot = resolve(import.meta.dirname, '../..')
+
+  function collectSourceFiles(dir: string): string[] {
+    const out: string[] = []
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = resolve(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (entry.name === '__tests__' || entry.name === 'node_modules') continue
+        out.push(...collectSourceFiles(full))
+      } else if (/\.(vue|ts|js|css)$/.test(entry.name)) {
+        out.push(full)
+      }
+    }
+    return out
+  }
 
   it('keeps button color variants on compound selectors in workshop.css', () => {
     const rawCss = readFileSync(resolve(pluginRoot, 'src/styles/workshop.css'), 'utf8')
@@ -122,24 +136,67 @@ describe('MoviePilot V3 host CSS cascade shield', () => {
     expect(rawCss).not.toMatch(/(^|[\n}])\s*\.mcg-action-btn--(ink|solid|danger|line|active)\s*\{/m)
   })
 
-  it('applies :not(#mcg-host-shield) to built workshop CSS without boosting universal selectors', () => {
+  it('severs all host color variable dependencies so MP updates can never shift plugin UI colors', () => {
+    const files = collectSourceFiles(resolve(pluginRoot, 'src'))
+    const forbiddenHostColorReads = [
+      /var\(\s*--mp-accent\b/,
+      /var\(\s*--mp-text-primary\b/,
+      /var\(\s*--mp-text-secondary\b/,
+      /var\(\s*--mp-divider\b/,
+      /var\(\s*--mp-surface-border\b/,
+      /var\(\s*--mp-surface-glass\b/,
+      /var\(\s*--mp-chip-fill\b/,
+      /var\(\s*--mp-surface-elevated\b/,
+      /var\(\s*--v-theme-on-surface\b/,
+      /var\(\s*--v-theme-surface\b/,
+    ]
+    for (const file of files) {
+      const raw = readFileSync(file, 'utf8')
+      // 剔除注释后再检查真实代码，防止历史说明注释误报，同时 100% 拦截任何真实回流引用
+      const content = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
+      for (const pattern of forbiddenHostColorReads) {
+        expect(content, `${file} must not read volatile host color var ${pattern}`).not.toMatch(pattern)
+      }
+      if (file.endsWith('.vue')) {
+        // 禁止在 Vuetify 控件上直写裸 color="primary"，防止被宿主紫色主题劫持
+        expect(content, `${file} must not hardcode Vuetify color="primary"`).not.toMatch(/\bcolor="primary"/)
+      }
+    }
+    // 全部顶层容器与弹窗必须挂载 mcg-theme-scope（或 dialogContentClass），保证变量防火墙生效
+    const workshopPage = readFileSync(resolve(pluginRoot, 'src/components/WorkshopPage.vue'), 'utf8')
+    const workshopConfig = readFileSync(resolve(pluginRoot, 'src/components/WorkshopConfig.vue'), 'utf8')
+    const dashboard = readFileSync(resolve(pluginRoot, 'src/components/Dashboard.vue'), 'utf8')
+    expect(workshopPage).toContain('class="mcg-shell mcg-theme-scope"')
+    expect(workshopPage).toContain(':content-class="host.dialogContentClass.value"')
+    expect(workshopConfig).toContain('class="mcg-shell mcg-theme-scope mcg-form"')
+    expect(dashboard).toContain('class="mcg-dash mcg-theme-scope"')
+  })
+
+  it('applies (2, 0, 0) cascade shield and full subtree variable firewall to built workshop CSS', () => {
     const assetsDir = resolve(pluginRoot, 'dist/assets')
     if (!existsSync(assetsDir)) return
     const workshopCssName = readdirSync(assetsDir).find(name => /^workshop-.*\.css$/.test(name))
     expect(workshopCssName).toBeTruthy()
     const builtCss = readFileSync(resolve(assetsDir, workshopCssName!), 'utf8')
 
-    // 关键按钮与交互控件必须携带 (1, 0, 0) 宿主护盾，确保压过 MP style-*.css 的 [type=button]{color:inherit}
-    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--ink{background:#1f2a30;border-color:#1f2a30;color:#faf9f6}')
-    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--solid{background:var(--mcg-mint);color:var(--mcg-mint-ink)}')
-    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield).mcg-action-btn--danger{')
-    expect(builtCss).toContain('.mcg-nav-tab:not(#mcg-host-shield){')
-    expect(builtCss).toContain('.mcg-target:not(#mcg-host-shield).mcg-target--on{')
-    expect(builtCss).toContain('.mcg-select-menu:not(#mcg-host-shield) *')
-    expect(builtCss).toContain('.mcg-select-list:not(#mcg-host-shield) *')
-    expect(builtCss).toContain('.mcg-fail-summary:not(#mcg-host-shield){')
-    expect(builtCss).toContain('.mcg-lib-note--error:not(#mcg-host-shield){')
-    // 不得提升通配规则 `.mcg-shell *` 的权重，且不得泄漏宿主 .v- / .mdi- 选择器
+    // 关键按钮与交互控件必须携带 (2, 0, 0) 双重宿主护盾，稳压现在及未来任意类/属性乃至单 ID 宿主 reset
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield):not(#mcg-host-shield-2).mcg-action-btn--ink{background:#1f2a30;border-color:#1f2a30;color:#faf9f6}')
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield):not(#mcg-host-shield-2).mcg-action-btn--solid{background:var(--mcg-mint);color:var(--mcg-mint-ink)}')
+    expect(builtCss).toContain('.mcg-action-btn:not(#mcg-host-shield):not(#mcg-host-shield-2).mcg-action-btn--danger{')
+    expect(builtCss).toContain('.mcg-nav-tab:not(#mcg-host-shield):not(#mcg-host-shield-2){')
+    expect(builtCss).toContain('.mcg-target:not(#mcg-host-shield):not(#mcg-host-shield-2).mcg-target--on{')
+    // 全子树变量防火墙必须覆盖所有后代元素并携带 (2, 0, 0) 护盾，压过每个子项上的 .v-theme--plain / .v-theme--glass
+    expect(builtCss).toContain('.mcg-theme-scope:not(#mcg-host-shield):not(#mcg-host-shield-2) *')
+    expect(builtCss).toMatch(/--v-theme-primary:\s*42,\s*143,\s*107/)
+    expect(builtCss).toMatch(/--v-theme-primary:\s*111,\s*224,\s*176/)
+    expect(builtCss).not.toMatch(/var\(\s*--mp-accent\b/)
+    expect(builtCss).not.toMatch(/var\(\s*--v-theme-on-surface\b/)
+    expect(builtCss).toContain('.mcg-select-menu:not(#mcg-host-shield):not(#mcg-host-shield-2) *')
+    expect(builtCss).toContain('.mcg-select-list:not(#mcg-host-shield):not(#mcg-host-shield-2) *')
+    expect(builtCss).toContain('.mcg-fail-summary:not(#mcg-host-shield):not(#mcg-host-shield-2){')
+    expect(builtCss).toContain('.mcg-lib-note--error:not(#mcg-host-shield):not(#mcg-host-shield-2){')
+    // 不得提升通配布局规则 `.mcg-shell *` 的权重，且不得泄漏宿主 .v- / .mdi- 选择器
+    expect(builtCss).not.toContain('.mcg-shell:not(#mcg-host-shield):not(#mcg-host-shield-2) *')
     expect(builtCss).not.toContain('.mcg-shell:not(#mcg-host-shield) *')
     expect(builtCss).not.toMatch(/(^|[}\s])\.v-/)
     expect(builtCss).not.toMatch(/(^|[}\s])\.mdi-/)

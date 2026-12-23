@@ -94,7 +94,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="mcg-dash" @click="host.openPluginPage()">
+  <div class="mcg-dash mcg-theme-scope" :class="{ 'mcg-dark': host.isDark.value }" @click="host.openPluginPage()">
     <img
       v-if="previewSrc"
       class="mcg-dash-art"

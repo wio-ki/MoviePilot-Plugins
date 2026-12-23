@@ -52,6 +52,8 @@ let stopSettingsWarmup = null
 const attemptedWarmup = new Set()
 const settingsOpen = ref(false)
 const settingsSaving = ref(false)
+const settingsSavedInSession = ref(false)
+const settingsTrackUpdate = ref(false)
 const settingsComponent = shallowRef(null)
 const settingsLoadError = ref('')
 const settingsRef = ref(null)
@@ -586,15 +588,19 @@ async function exitWebWorkshop() {
 
 async function closeSettings({ saved = false, trackUpdate = false } = {}) {
   if (!settingsOpen.value || disposed || (settingsSaving.value && !saved)) return
+  const didSave = Boolean(saved || settingsSavedInSession.value)
+  const shouldTrack = Boolean(trackUpdate || settingsTrackUpdate.value)
+  settingsSavedInSession.value = false
+  settingsTrackUpdate.value = false
   settingsOpen.value = false
   initialSettingsRequest?.abort()
   initialSettingsRequest = null
   initialSettingsMeta.value = null
   const scroll = savedScroll
   savedScroll = null
-  if (saved || !state.value) {
+  if (didSave || !state.value) {
     void loadState({ silent: Boolean(state.value) }).then(() => {
-      if (trackUpdate && !disposed && !settingsOpen.value && running.value) {
+      if (shouldTrack && !disposed && !settingsOpen.value && running.value) {
         startPolling()
       }
     })
@@ -618,13 +624,13 @@ async function saveSettings(config) {
   try {
     unwrapEnvelope(await host.saveConfig(config))
     if (disposed) return
-    if (willTriggerUpdate) {
-      host.haptic('medium')
-      host.notify('success', '已保存设置，正在后台启动封面更新')
-    } else {
-      host.notify('success', '已保存设置')
-    }
-    void closeSettings({ saved: true, trackUpdate: willTriggerUpdate })
+    settingsSavedInSession.value = true
+    if (willTriggerUpdate) settingsTrackUpdate.value = true
+    const msg = willTriggerUpdate ? '已保存设置，正在后台启动封面更新' : '已保存设置'
+    if (willTriggerUpdate) host.haptic('medium')
+    host.notify('success', msg)
+    // 保存后留在设置页，不再自动关闭设置页面；由用户手动点击返回/详情页退出
+    settingsRef.value?.markSaved?.(config, msg)
   } catch (error) {
     if (!disposed) settingsError.value = error?.message || '保存设置失败，请重试'
   } finally {
@@ -1164,7 +1170,11 @@ onBeforeUnmount(() => {
       @close="closeSettings()"
       @switch="closeSettings()"
     />
-    <div v-else class="mcg-shell">
+    <div
+      v-else
+      class="mcg-shell mcg-theme-scope"
+      :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }"
+    >
       <div v-if="settingsLoadError" role="alert" class="mcg-banner mcg-banner--error">
         <span>设置组件加载失败，请重试。</span>
         <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadSettingsComponent">重试</button>
@@ -1178,7 +1188,7 @@ onBeforeUnmount(() => {
   </template>
   <div
     id="mcg-page"
-    class="mcg-shell"
+    class="mcg-shell mcg-theme-scope"
     :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value, 'mcg-view-inactive': settingsOpen }"
     :inert="settingsOpen || undefined"
     :aria-hidden="settingsOpen || undefined"
@@ -1289,7 +1299,7 @@ onBeforeUnmount(() => {
         <div class="mcg-onboard-pillars">
           <div class="mcg-onboard-pillar mcg-onboard-pillar--sky">
             <div class="mcg-onboard-pillar-title">
-              <VIcon icon="mdi-flash-outline" size="16" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
+              <VIcon icon="mdi-flash-outline" size="16" :color="host.accentColor" aria-hidden="true" />
               <span>手动一键懒人出图</span>
             </div>
             <div class="mcg-onboard-pillar-desc">
@@ -1298,7 +1308,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="mcg-onboard-pillar mcg-onboard-pillar--celadon">
             <div class="mcg-onboard-pillar-title">
-              <VIcon icon="mdi-sparkles" size="16" color="var(--mp-accent, #2FA97C)" aria-hidden="true" />
+              <VIcon icon="mdi-sparkles" size="16" :color="host.accentColor" aria-hidden="true" />
               <span>AI 自定义懒人定制化出图</span>
             </div>
             <div class="mcg-onboard-pillar-desc">
@@ -1724,6 +1734,7 @@ onBeforeUnmount(() => {
     <VDialog
       :model-value="Boolean(lightboxItem)"
       max-width="760"
+      :content-class="host.dialogContentClass.value"
       @update:model-value="val => { if (!val) lightboxItem = null }"
     >
       <VCard v-if="lightboxItem">
@@ -1755,7 +1766,7 @@ onBeforeUnmount(() => {
         </VCardText>
         <VCardActions v-if="!lightboxItem.readonly" class="flex-wrap ga-2 px-4 pb-4">
           <VBtn
-            color="error"
+            :color="host.badColor"
             variant="text"
             prepend-icon="mdi-delete-outline"
             :disabled="Boolean(busyAction) || applyingCover"
@@ -1785,7 +1796,7 @@ onBeforeUnmount(() => {
             {{ host.isHarmony.value ? '存相册转发' : '分享' }}
           </VBtn>
           <VBtn
-            color="primary"
+            :color="host.accentColor"
             variant="flat"
             :prepend-icon="host.isAppRuntime.value ? 'mdi-content-save-outline' : 'mdi-download-outline'"
             :loading="savingMedia"
@@ -1801,6 +1812,7 @@ onBeforeUnmount(() => {
     <VDialog
       :model-value="fallbackConfirm.open"
       max-width="440"
+      :content-class="host.dialogContentClass.value"
       @update:model-value="val => { if (!val) resolveFallbackConfirm(false) }"
     >
       <VCard>
@@ -1810,7 +1822,7 @@ onBeforeUnmount(() => {
           <VSpacer />
           <VBtn variant="text" @click="resolveFallbackConfirm(false)">{{ fallbackConfirm.cancelText }}</VBtn>
           <VBtn
-            :color="fallbackConfirm.destructive ? 'error' : 'primary'"
+            :color="fallbackConfirm.destructive ? host.badColor : host.accentColor"
             variant="flat"
             @click="resolveFallbackConfirm(true)"
           >

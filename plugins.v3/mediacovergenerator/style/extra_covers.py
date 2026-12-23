@@ -20,7 +20,7 @@ from app.plugins.mediacovergenerator.style.poster_covers import (
     PosterCover, clamp, drop_shadow, gradient_fill, grain_over, palette_at,
     settled_hue, streak, wall_tooth,
 )
-from app.plugins.mediacovergenerator.style.quality import EYE_BOX_FRAC, find_best_eye_window
+from app.plugins.mediacovergenerator.style.quality import EYE_BOX_FRAC, find_best_eye_window, load_saved_crop_box
 from app.plugins.mediacovergenerator.style.typography import is_cjk_text, load_font
 
 
@@ -1136,8 +1136,11 @@ class GazeVeins(Cover):
     - 转场：巨眼缓缓闭合成脉动猩红血缝，血脉心跳波向外蔓延并切换下一部作品，随后骤然弹开睁眼！
     """
 
+    BEATS = 5  # 单圈最多 5 幅（12s 循环下 2.4s/幅：1.30s 凝视停留 + 1.10s 闭眼脉动睁眼，居中黄金节奏）
+
     def prepare(self):
         W, H, s = self.W, self.H, self.s
+        self.beat_count = max(1, min(self.BEATS, self.count))
         self.cx = W * 0.50
         self.cy = H * 0.385
         self.eye_rx = W * 0.415
@@ -1165,21 +1168,26 @@ class GazeVeins(Cover):
         eye_aspect = eye_w / float(eye_h)
 
         self.frames_arr = []
-        for i in range(self.count):
+        for i in range(self.beat_count):
             pic = self.picture(i)
             src = pic.pick(eye_aspect, clean=True)
-            best_fit = find_best_eye_window(src.image, key=src.key, eye_aspect=eye_aspect)
-            if len(pic.sources) > 1 and (not best_fit.has_face or best_fit.head_clipped or best_fit.head_vis < 0.85):
-                for alt_src in pic.sources:
-                    if alt_src is src:
-                        continue
-                    alt_fit = find_best_eye_window(alt_src.image, key=alt_src.key, eye_aspect=eye_aspect)
-                    if alt_fit.has_face and (not alt_fit.head_clipped) and alt_fit.head_vis > best_fit.head_vis + 0.12:
-                        src, best_fit = alt_src, alt_fit
-                        break
-
             sw, sh = src.image.size
-            bx0, by0, bx1, by1 = best_fit.box
+            saved_box = load_saved_crop_box(src.key, 16, src_size=(sw, sh), target_aspect=eye_aspect)
+            if saved_box is not None:
+                bx0, by0, bx1, by1 = saved_box
+            else:
+                best_fit = find_best_eye_window(src.image, key=src.key, eye_aspect=eye_aspect)
+                if len(pic.sources) > 1 and (not best_fit.has_face or best_fit.head_clipped or best_fit.head_vis < 0.85):
+                    for alt_src in pic.sources:
+                        if alt_src is src:
+                            continue
+                        alt_fit = find_best_eye_window(alt_src.image, key=alt_src.key, eye_aspect=eye_aspect)
+                        if alt_fit.has_face and (not alt_fit.head_clipped) and alt_fit.head_vis > best_fit.head_vis + 0.12:
+                            src, best_fit = alt_src, alt_fit
+                            sw, sh = src.image.size
+                            break
+                bx0, by0, bx1, by1 = best_fit.box
+
             crop_box = (bx0 * sw, by0 * sh, bx1 * sw, by1 * sh)
             eye_crop = src.image.convert("RGB").resize((eye_w, eye_h), Image.Resampling.LANCZOS, box=crop_box)
             eye_crop = ImageEnhance.Contrast(eye_crop).enhance(1.10)
@@ -1314,22 +1322,23 @@ class GazeVeins(Cover):
         return canvas
 
     def frame(self, phase):
-        if self.count <= 1:
+        if self.beat_count <= 1:
             return self._rest_cache.setdefault(0, self._compose(self.frames_arr[0], 1.0, 0.0, 0.0)).copy()
-        current, following, progress = beats(phase, self.count, hold=0.56, curve=lambda v: v)
+        # 2.4s/拍（默认 5 拍 / 12s）：1.30s 凝视停留 + 0.42s 闭眼 + 0.20s 血缝脉动 + 0.48s 睁眼聚焦
+        current, following, progress = beats(phase, self.beat_count, hold=0.54, curve=lambda v: v)
         if progress <= 0.0:
             cached = self._rest_cache.get(current)
             if cached is None:
                 cached = self._compose(self.frames_arr[current], 1.0, 0.0, 0.0)
                 self._rest_cache[current] = cached
             return cached.copy()
-        if progress < 0.36:
-            p = ease_in_out(progress / 0.36)
+        if progress < 0.38:
+            p = ease_in_out(progress / 0.38)
             return self._compose(self.frames_arr[current], _lerp(1.0, 0.008, p), p * 0.60, progress)
-        if progress < 0.54:
-            p = (progress - 0.36) / 0.18
+        if progress < 0.56:
+            p = (progress - 0.38) / 0.18
             return self._compose(self.frames_arr[following], 0.008, 0.60 + 0.40 * math.sin(p * math.pi), progress)
-        p = ease_out((progress - 0.54) / 0.46)
+        p = ease_out((progress - 0.56) / 0.44)
         op = clamp(_lerp(0.008, 1.0, p) + 0.044 * math.sin(p * math.pi) * (1.0 - p * 0.5), 0.008, 1.05)
         # 睁眼瞬间叠加极细微的瞳孔聚焦微缩（1.045 -> 1.000），凝视冲击力更强
         pic_arr = self.frames_arr[following]

@@ -1023,13 +1023,39 @@ ${thirdActionHtml}
   function surroundings() {
     let light = !host.matchMedia('(prefers-color-scheme: dark)').matches
     if (!nativeStage) {
-      for (let el = doc.querySelector('.v-application') || doc.body, i = 0; el && i < 4; el = el.parentElement, i++) {
-        const m = (host.getComputedStyle(el).backgroundColor || '').match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
-        if (m && (m[4] === undefined || +m[4] > 0.5)) {
-          light = (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 > 0.55
-          break
+      const rootEl = doc.documentElement
+      const appEl = doc.querySelector('.v-application')
+      let resolved = null
+      for (const attr of ['data-glass-color-scheme', 'data-color-scheme', 'data-theme']) {
+        const val = String(rootEl?.getAttribute(attr) || doc.body?.getAttribute(attr) || '').toLowerCase()
+        if (val === 'light') { resolved = true; break }
+        if (val === 'dark') { resolved = false; break }
+      }
+      if (resolved === null && appEl) {
+        if (appEl.classList.contains('v-theme--light')) resolved = true
+        else if (appEl.classList.contains('v-theme--dark')) resolved = false
+      }
+      if (resolved === null) {
+        const cs = host.getComputedStyle(appEl || doc.body || rootEl)
+        const scheme = String(cs.colorScheme || '').trim().toLowerCase()
+        if (scheme === 'light' || scheme.startsWith('light ')) resolved = true
+        else if (scheme === 'dark' || scheme.startsWith('dark ')) resolved = false
+      }
+      if (resolved === null) {
+        for (let el = appEl || doc.body, i = 0; el && i < 4; el = el.parentElement, i++) {
+          const m = (host.getComputedStyle(el).backgroundColor || '').match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
+          if (m && (m[4] === undefined || +m[4] > 0.5)) {
+            resolved = (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 > 0.55
+            break
+          }
         }
       }
+      if (resolved === null) {
+        const onSurf = String(host.getComputedStyle(appEl || doc.body || rootEl).getPropertyValue('--v-theme-on-surface') || '').trim()
+        const m = onSurf.match(/^([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)$/)
+        if (m) resolved = (0.2126 * m[1] + 0.7152 * m[2] + 0.0722 * m[3]) / 255 < 0.45
+      }
+      if (resolved !== null) light = resolved
     }
     if (agentState?.theme) light = agentState.theme === 'light'
     flag('on-light', light)

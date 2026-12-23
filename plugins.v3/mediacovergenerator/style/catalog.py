@@ -54,7 +54,7 @@ class StyleInfo:
 
 STYLE_CATALOG = [
     StyleInfo(
-        1, "序幕", "满屏竖幅画廊，一幅展开，标题和标签落在展开的画面里", "画幅舒展换位，标题淡出再升起", 6, False, MINT,
+        1, "序幕", "满屏竖幅画廊，一幅展开，标题和标签落在展开的画面里", "画幅舒展换位，标题淡出再升起", 6, True, MINT,
         TypeSpec("glowbold", "interbold", "intersemi", 192, 60,
                  main_tracking=0.01, main_tracking_latin=-0.02, spacing=34),
     ),
@@ -75,7 +75,7 @@ STYLE_CATALOG = [
                  main_tracking=0.01, main_tracking_latin=-0.02, spacing=38),
     ),
     StyleInfo(
-        5, "环幕", "站在弧形巨幕中间，两侧画面朝你包过来，标题居中", "整圈弧幕平稳转动", 6, False, MINT,
+        5, "环幕", "站在弧形巨幕中间，两侧画面朝你包过来，标题居中", "整圈弧幕平稳转动", 6, True, MINT,
         TypeSpec("glowheavy", "interblack", "intersemi", 214, 60,
                  main_tracking=0.02, main_tracking_latin=-0.025, spacing=30),
     ),

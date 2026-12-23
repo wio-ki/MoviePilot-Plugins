@@ -67,26 +67,26 @@ export default defineConfig({
           },
         },
         /**
-         * MoviePilot V3 宿主样式顺序护盾（一劳永逸修复 Web 端插件样式被宿主 reset 覆盖的问题）
+         * MoviePilot V3 宿主样式顺序护盾（一劳永逸防止 MP 主程序更新覆盖插件 UI 颜色）
          *
          * 根因说明：
          * MoviePilot V3 Web 宿主（usePluginStyleLease / mp-host-styles-start）会通过 MutationObserver
          * 强行把所有插件的 <link rel="stylesheet"> 挪到宿主主样式表 style-*.css **之前**，以防插件污染宿主。
-         * 宿主 style-*.css 靠后加载，其中包含 Vuetify 全局 reset：
-         *   `button, [type=button], [type=reset], [type=submit], [role=button] { cursor: pointer; color: inherit; }`
-         * 属性选择器 `[type=button]` 特异度为 (0, 1, 0)。插件内任何单类名规则（如 `.mcg-action-btn--ink`、
-         * `.mcg-action-btn--solid`、`.mcg-action-btn--danger`、`.mcg-target--on` 等）特异度同样是 (0, 1, 0)，
-         * 在排到宿主样式之前后就会输给 `[type=button] { color: inherit }`，导致浅色模式下深底保存按钮退化成黑底黑字、
-         * 深色模式下薄荷绿按钮变成亮底白字等问题。
+         * 宿主 style-*.css 与 `<style id="vuetify-theme-stylesheet">` 靠后加载，包含：
+         * 1. Vuetify 全局 reset：`[type=button], [role=button] { color: inherit; cursor: pointer; }`；
+         * 2. Vuetify 主题重声明：`.v-theme--plain` / `.v-theme--glass` 在每个子控件上重声明 `--v-theme-primary`（紫色）；
+         * 3. 未来 MP 更新可能新增的 `#app ...` / `html[data-theme=...] ...` 高权重宿主规则。
          *
-         * 防御策略：
-         * 在构建期为 workshop.css 中每条 `.mcg-*` 规则的首个类名注入标准 CSS3 伪类 `:not(#mcg-host-shield)`
-         * （不触碰 `@keyframes` 与 `.mcg-shell *` 通配规则），统一附加 (1, 0, 0) 特异度且完全不使用 `!important`：
-         * 1. 稳定压过宿主现在及未来任意类/属性组合 reset（如 `html[data-theme=plain] [type=button]` 等）；
-         * 2. 100% 保持插件内部各规则之间的相对权重与覆盖顺序（基础类 < 修饰类 < :hover/:disabled < .mcg-dark）；
-         * 3. 不影响 Vuetify `!important` 工具类（如 mb-0 / mt-5 / px-4）与宿主 plain/native-chrome `!important` 规则；
-         * 4. 兼容 teleport 到 `.mcg-shell` 之外的弹窗/下拉（如 Lightbox、VSelect #no-data、Dashboard 卡片）；
-         * 5. 未来新增任何 `.mcg-*` 按钮或控件样式时自动生效，杜绝再次踩坑。
+         * 防御策略（五层免疫之一 · 构建期 (2, 0, 0) 特异度护盾）：
+         * 在构建期为插件 `/src/` 下全部 CSS 中每条 `.mcg-*` 规则的首个类名注入双重标准 CSS3 伪类
+         * `:not(#mcg-host-shield):not(#mcg-host-shield-2)`（不触碰 `@keyframes` 与 `.mcg-shell *` 通配规则），
+         * 统一附加 (2, 0, 0) 特异度且完全不使用 `!important`：
+         * 1. 稳定压过宿主现在及未来任意类/属性组合乃至单 ID 规则（如 `#app [type=button]`、`html[data-theme=glass] .v-theme--plain`）；
+         * 2. 100% 保持插件内部各规则之间的相对权重与覆盖顺序（基础类 < 修饰类 < :hover/:disabled < .mcg-dark < .mcg-select-menu）；
+         * 3. 不影响 Vuetify `!important` 工具类（如 mb-0 / mt-5 / px-4）与宿主布局壳层规则；
+         * 4. 兼容 teleport 到 `.mcg-shell` 之外的弹窗/下拉（`.mcg-dialog`、`.mcg-select-menu`、`.mcg-dash`）；
+         * 5. 配合 workshop.css 内的 `.mcg-theme-scope, .mcg-theme-scope *` 宿主变量防火墙与零 `--mp-*` 色值依赖，
+         *    彻底做到「无论 MoviePilot 主程序未来如何更新主题色或重置样式，插件 UI 配色纹丝不动」。
          *
          * 警告：切勿移除此插件或将其替换为 `:where(...)`（`:where` 会把特异度降为 0）。
          */
@@ -94,7 +94,7 @@ export default defineConfig({
           postcssPlugin: 'mcg-host-cascade-shield',
           Root(root) {
             const sourcePath = root.source?.input?.file?.replaceAll('\\', '/') || ''
-            if (!sourcePath.endsWith('/src/styles/workshop.css')) return
+            if (!sourcePath.includes('/src/') || sourcePath.includes('/node_modules/')) return
 
             const splitTopLevelSelectors = selectorList => {
               const parts = []
@@ -123,10 +123,11 @@ export default defineConfig({
 
               rule.selector = splitTopLevelSelectors(rule.selector)
                 .map(sel => {
-                  // 不提升通配选择器 `.mcg-shell *` 的权重，避免意外干扰宿主 Vuetify 内部元素
+                  // 不提升通配布局规则 `.mcg-shell *` 的权重，避免意外干扰宿主 Vuetify 内部元素；
+                  // `.mcg-theme-scope *` 与 `.mcg-select-menu *` 仅覆写 CSS 自定义属性，需要携带护盾以压过 `.v-theme--plain`
                   if (/^\.mcg-shell\s+\*/.test(sel)) return sel
                   if (sel.includes(':not(#mcg-host-shield)')) return sel
-                  return sel.replace(/(\.mcg-[a-zA-Z0-9_-]+)/, '$1:not(#mcg-host-shield)')
+                  return sel.replace(/(\.mcg-[a-zA-Z0-9_-]+)/, '$1:not(#mcg-host-shield):not(#mcg-host-shield-2)')
                 })
                 .join(', ')
             })

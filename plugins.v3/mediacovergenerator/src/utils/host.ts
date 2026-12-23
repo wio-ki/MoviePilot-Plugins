@@ -14,6 +14,36 @@ const MAX_NATIVE_BASE64_BYTES = 15 * 1024 * 1024
 const MAX_UPLOAD_FONT_BYTES = 25 * 1024 * 1024
 const WIDGET_KEY = 'overview'
 
+// 插件自持锁定色值通道（严禁回流读取宿主 --mp-accent，避免 MoviePilot 更新或 App 系统色劫持插件配色）
+export const MCG_ACCENT_COLOR = 'var(--mcg-accent, #2A8F6B)'
+export const MCG_SWITCH_COLOR = 'var(--mcg-switch, #5E6D55)'
+export const MCG_BAD_COLOR = 'var(--mcg-bad, #D9604A)'
+
+function parseRgbTriplet(raw: string | null | undefined): [number, number, number] | null {
+  const s = String(raw || '').trim()
+  if (!s) return null
+  const rgbFunc = s.match(/^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
+  if (rgbFunc) {
+    if (rgbFunc[4] !== undefined && Number(rgbFunc[4]) <= 0.5) return null
+    return [Number(rgbFunc[1]), Number(rgbFunc[2]), Number(rgbFunc[3])]
+  }
+  const bare = s.match(/^([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)$/)
+  if (bare) return [Number(bare[1]), Number(bare[2]), Number(bare[3])]
+  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    const h = hex[1]
+    if (h.length === 3) {
+      return [parseInt(h[0] + h[0], 16), parseInt(h[1] + h[1], 16), parseInt(h[2] + h[2], 16)]
+    }
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)]
+  }
+  return null
+}
+
+function relativeLuma(rgb: [number, number, number]): number {
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255
+}
+
 function detectAppRuntime(native: PluginNativeHostServices | null | undefined): boolean {
   if (native?.device) return true
   if (typeof window === 'undefined') return false
@@ -140,24 +170,29 @@ export function usePluginHost(props: PluginHostProps) {
   const deviceCapabilities = ref<Set<string>>(new Set())
   const isAndroid = computed(() => platform.value === 'android')
   const isHarmony = computed(() => platform.value === 'harmonyos')
-  const accentColor = 'var(--mp-accent, #2FA97C)'
+  const accentColor = MCG_ACCENT_COLOR
+  const badColor = MCG_BAD_COLOR
 
   // V3 Environment 订阅（主题、语言、网络状态与权限快照）
   const envSnapshot = ref<PluginEnvironmentSnapshot | null>(null)
   const isDark = ref(false)
   // Web 与 App 双端统一 VSelect 下拉菜单视觉主题（浅色偏黑深墨绿 + 淡灰底，深色素白 + 柔和灰底）
-  // 保留 v-select__content 类名以免覆盖 Vuetify 自身下拉定位与滚动样式
+  // 保留 v-select__content 类名以免覆盖 Vuetify 自身下拉定位与滚动样式，并附带 mcg-theme-scope 隔离全部后代变量
   const selectMenuProps = computed(() => ({
     contentClass: isDark.value
-      ? 'v-select__content mcg-select-menu mcg-select-menu--dark'
-      : 'v-select__content mcg-select-menu',
+      ? 'v-select__content mcg-theme-scope mcg-dark mcg-select-menu mcg-select-menu--dark'
+      : 'v-select__content mcg-theme-scope mcg-select-menu',
   }))
   const selectListProps = computed(() => ({
     class: isDark.value ? 'mcg-select-list mcg-select-list--dark' : 'mcg-select-list',
     // 强制下拉列表走 primary 主题通道并由 .mcg-select-list * 统一覆写 --v-theme-primary，
-    // 避免 VSelect 的 :color="var(--mp-accent, ...)" 透传到 VListItem 在 App 端被宿主蓝色 --mp-accent 劫持
+    // 彻底杜绝 Web 宿主紫色或 App 端蓝色劫持下拉选中色
     color: 'primary',
   }))
+  // 供 VDialog（如原图 Lightbox、内置确认框）在 teleport 到 .v-overlay-container 时继续保持主题变量防火墙
+  const dialogContentClass = computed(() => (
+    isDark.value ? 'mcg-dialog mcg-theme-scope mcg-dark' : 'mcg-dialog mcg-theme-scope'
+  ))
   const locale = computed(() => envSnapshot.value?.locale || (typeof navigator !== 'undefined' ? navigator.language : 'zh-CN'))
   const isOnline = computed(() => (envSnapshot.value ? Boolean(envSnapshot.value.online) : (typeof navigator === 'undefined' ? true : navigator.onLine !== false)))
   const isAdmin = computed(() => {
@@ -180,24 +215,41 @@ export function usePluginHost(props: PluginHostProps) {
   let keepAwakeActive = false
 
   function detectThemeDark(): boolean {
+    // 1. 优先信任 MoviePilot V3 官方 Environment SDK 契约
     const snapTheme = envSnapshot.value?.theme
     if (snapTheme === 'dark') return true
     if (snapTheme === 'light') return false
+
     if (typeof document !== 'undefined') {
-      // MP V3.3+ 使用 v-theme--plain / v-theme--glass，亮暗由 html[data-glass-color-scheme] 决定
-      const scheme = document.documentElement.getAttribute('data-glass-color-scheme')
-      if (scheme === 'dark') return true
-      if (scheme === 'light') return false
+      const rootEl = document.documentElement
       const appEl = document.querySelector('.v-application')
+      // 2. 兼容 MP V3.3+ glass/plain 及各类宿主属性标识
+      for (const attr of ['data-glass-color-scheme', 'data-color-scheme', 'data-theme']) {
+        const val = String(rootEl.getAttribute(attr) || document.body?.getAttribute(attr) || '').toLowerCase()
+        if (val === 'dark') return true
+        if (val === 'light') return false
+      }
       if (appEl?.classList.contains('v-theme--dark')) return true
       if (appEl?.classList.contains('v-theme--light')) return false
-      if (document.documentElement.classList.contains('dark')) return true
+      if (rootEl.classList.contains('dark')) return true
+
       if (typeof window !== 'undefined') {
-        const bg = window.getComputedStyle(appEl || document.body).backgroundColor || ''
-        const m = bg.match(/^rgba?\(([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?/)
-        if (m && (m[4] === undefined || Number(m[4]) > 0.5)) {
-          return (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255 < 0.52
-        }
+        const probeEl = appEl || document.body || rootEl
+        const csProbe = window.getComputedStyle(probeEl)
+        const csRoot = window.getComputedStyle(rootEl)
+        // 3. 标准 CSS color-scheme 探测（不依赖宿主未来是否更改自定义类名/属性名）
+        const scheme = String(csProbe.colorScheme || csRoot.colorScheme || '').trim().toLowerCase()
+        if (scheme === 'dark' || scheme.startsWith('dark ')) return true
+        if (scheme === 'light' || scheme.startsWith('light ')) return false
+
+        // 4. 物理亮度兜底：先测实底背景，透明玻璃态下改测宿主前景文字亮度（深底配亮字 -> 亮字即深色模式）
+        const bgRgb = parseRgbTriplet(csProbe.backgroundColor) || parseRgbTriplet(window.getComputedStyle(document.body || rootEl).backgroundColor)
+        if (bgRgb) return relativeLuma(bgRgb) < 0.52
+
+        const onSurfaceRgb = parseRgbTriplet(csProbe.getPropertyValue('--v-theme-on-surface'))
+          || parseRgbTriplet(csProbe.getPropertyValue('--mp-fg'))
+          || parseRgbTriplet(csProbe.color)
+        if (onSurfaceRgb) return relativeLuma(onSurfaceRgb) > 0.55
       }
     }
     return typeof window !== 'undefined' ? Boolean(window.matchMedia?.('(prefers-color-scheme: dark)')?.matches) : false
@@ -218,18 +270,33 @@ export function usePluginHost(props: PluginHostProps) {
   isDark.value = detectThemeDark()
   if (typeof window !== 'undefined') {
     const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
-    const syncTheme = () => { isDark.value = detectThemeDark() }
+    let themeSyncFrame = 0
+    const syncTheme = () => {
+      if (themeSyncFrame) return
+      themeSyncFrame = window.requestAnimationFrame(() => {
+        themeSyncFrame = 0
+        isDark.value = detectThemeDark()
+      })
+    }
+    cleanups.push(() => {
+      if (themeSyncFrame) {
+        window.cancelAnimationFrame(themeSyncFrame)
+        themeSyncFrame = 0
+      }
+    })
     mq?.addEventListener?.('change', syncTheme)
     cleanups.push(() => mq?.removeEventListener?.('change', syncTheme))
     if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
-      const appEl = document.querySelector('.v-application')
-      const moDoc = new MutationObserver(syncTheme)
-      moDoc.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'data-glass-color-scheme'] })
-      cleanups.push(() => moDoc.disconnect())
-      if (appEl && appEl !== document.documentElement) {
-        const moApp = new MutationObserver(syncTheme)
-        moApp.observe(appEl, { attributes: true, attributeFilter: ['class', 'data-theme'] })
-        cleanups.push(() => moApp.disconnect())
+      const watchAttrs = ['class', 'style', 'data-theme', 'data-color-scheme', 'data-glass-color-scheme']
+      const targets = Array.from(new Set([
+        document.documentElement,
+        document.body,
+        document.querySelector('.v-application'),
+      ].filter((el): el is Element => Boolean(el))))
+      for (const el of targets) {
+        const mo = new MutationObserver(syncTheme)
+        mo.observe(el, { attributes: true, attributeFilter: watchAttrs })
+        cleanups.push(() => mo.disconnect())
       }
     }
   }
@@ -1206,8 +1273,10 @@ export function usePluginHost(props: PluginHostProps) {
     isHarmony,
     isDark,
     accentColor,
+    badColor,
     selectMenuProps,
     selectListProps,
+    dialogContentClass,
     pluginId,
     sourcePluginId,
     sourceSlug,

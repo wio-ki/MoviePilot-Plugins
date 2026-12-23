@@ -26,13 +26,20 @@ from app.plugins.mediacovergenerator.style.catalog import STYLE_CATALOG, style_i
 from app.plugins.mediacovergenerator.style.framing import ALT_SUFFIX
 from app.plugins.mediacovergenerator.style.quality import (
     ACCEPT_SCORE,
+    CROP_BOX_SIDECAR,
+    CROP_DETAIL_STYLES,
     GOOD_WIDE_SCORE,
     GOOD_WIDE_SCORE_ANIME,
     POSTER_ASPECT,
     POSTER_BONUS,
     QUALITY_ALGO_VERSION,
     assess,
+    assess_base,
+    attach_crop_fits,
+    generate_crop_proposals,
     rank,
+    save_crop_boxes,
+    score_for_style,
 )
 
 LIVE_TV_TYPE = "livetv"
@@ -271,6 +278,7 @@ BUILTIN_LIBRARY_PROFILES: Dict[str, Tuple[str, str]] = {
     "动画": ("ANIMATION", "#E57A9E"),
     "番剧": ("ANIME SERIES", "#E57A9E"),
     "新番": ("SEASONAL ANIME", "#EC6B9A"),
+    "日番": ("JAPANESE ANIME", "#E57A9E"),
     "日漫": ("JAPANESE ANIME", "#E57A9E"),
     "国漫": ("DONGHUA", "#E08B55"),
     "里番": ("ANIME VAULT", "#9B6B9E"),
@@ -306,7 +314,7 @@ BUILTIN_LIBRARY_KEYWORD_RULES: List[Tuple[Tuple[str, ...], str, str]] = [
     (("短剧", "微短剧", "爽剧"), "SHORT DRAMAS", "#F59E0B"),
     (("动画电影", "剧场版"), "ANIMATED FILMS", "#E57A9E"),
     (("国漫", "国产动画", "国产动漫"), "DONGHUA", "#E08B55"),
-    (("动漫", "动画", "番剧", "新番", "日漫", "二次元", "anime", "cartoon"), "ANIME", "#E57A9E"),
+    (("动漫", "动画", "番剧", "新番", "日番", "日漫", "二次元", "anime", "cartoon"), "ANIME", "#E57A9E"),
     (("纪录", "记录", "自然", "bbc", "探索", "doc"), "DOCUMENTARIES", "#6FA8DC"),
     (("综艺", "真人秀", "脱口秀", "晚会", "variety"), "VARIETY SHOWS", "#F28C52"),
     (("儿童", "少儿", "亲子", "幼教", "早教", "kids"), "KIDS & FAMILY", "#66B3BA"),
@@ -516,7 +524,7 @@ def image_sets(item: Dict[str, Any]) -> Tuple[List[Tuple[Any, str, Any]], List[T
     own_primary = (item.get("Id"), "Primary", image_tags.get("Primary"))
     series_primary = (item.get("SeriesId"), "Primary", item.get("SeriesPrimaryImageTag"))
     wide = [
-        *[(item.get("Id"), f"Backdrop/{idx}", tag) for idx, tag in enumerate(own_backdrops[:4])],
+        *[(item.get("Id"), f"Backdrop/{idx}", tag) for idx, tag in enumerate(own_backdrops[:5])],
         *[(item.get("ParentBackdropItemId"), f"Backdrop/{idx}", tag) for idx, tag in enumerate(parent_tags[:2])],
         (item.get("Id"), "Thumb", image_tags.get("Thumb")),
         (item.get("ParentThumbItemId"), "Thumb", item.get("ParentThumbImageTag")),
@@ -548,6 +556,24 @@ def image_sets(item: Dict[str, Any]) -> Tuple[List[Tuple[Any, str, Any]], List[T
         return [candidate for candidate in candidates if candidate[0] and candidate[2]]
 
     return usable(tall), usable(wide)
+
+
+def _is_thumb_candidate(candidate: Tuple[Any, str, Any]) -> bool:
+    """判断候选是否为 Emby/Jellyfin 横版 Thumb（通常含片名 Logo 文字）。"""
+    return bool(candidate) and str(candidate[1]).lower().startswith("thumb")
+
+
+def _backdrop_rank(candidate: Tuple[Any, str, Any]) -> Optional[int]:
+    """提取 Backdrop 序号（0 为 TMDB 票选最高的官方剧宣主图；非 Backdrop 返回 None）。"""
+    if not candidate:
+        return None
+    kind = str(candidate[1] or "")
+    if not kind.lower().startswith("backdrop"):
+        return None
+    _head, sep, tail = kind.partition("/")
+    if sep and tail.isdigit():
+        return int(tail)
+    return 0
 
 
 def image_path(candidate: Tuple[Any, str, Any], sized: bool = False) -> str:
@@ -592,11 +618,11 @@ def build_image_key(image_url: str) -> Optional[str]:
 
 
 def clear_numbered_images(directory: Path) -> None:
-    """清理上一轮编号素材文件（N.jpg / N.alt.jpg）。"""
+    """清理上一轮编号素材文件（N.jpg / N.alt.jpg）及旁挂裁剪框文件。"""
     if not directory.is_dir():
         return
     for entry in directory.iterdir():
-        if entry.is_file() and NUMBERED_IMAGE_PATTERN.match(entry.name):
+        if entry.is_file() and (NUMBERED_IMAGE_PATTERN.match(entry.name) or entry.name == CROP_BOX_SIDECAR):
             entry.unlink(missing_ok=True)
 
 
@@ -639,6 +665,7 @@ class CandidateSelector:
         monitor_sort: str,
         stop_event: threading.Event,
         assessment_cache: Any = None,
+        ai_curator: Any = None,
     ) -> None:
         self.service = service
         self.library = library
@@ -649,20 +676,36 @@ class CandidateSelector:
         self.monitor_sort = monitor_sort or ""
         self.stop_event = stop_event
         self.assessment_cache = assessment_cache
+        self.ai_curator = ai_curator
         self.seen_keys: set[str] = set()
         self.anime_library = bool(ANIME_LIBRARY.search(str(library.get("Name") or "")))
         self.last_error: str = ""
         self._sizes_lock = threading.Lock()
         self._image_sizes: Dict[Any, Dict[Tuple[str, int], Tuple[int, int]]] = {}
+        self._assess_lock = threading.Lock()
+        self._local_base_cache: Dict[str, Any] = {}
+        self._thumb_bytes_cache: Dict[Tuple[Any, str, Any], bytes] = {}
+        self._ai_scores: Dict[str, Dict[str, Any]] = {}
+        self._ai_curated: bool = False
+        self._ai_has_elite: bool = False
+        self._crop_ai_curated: set[int] = set()
+        self._crop_ai_scores: Dict[Tuple[int, str], Dict[str, Any]] = {}
+        self._crop_boxes: Dict[Tuple[int, str], Tuple[float, float, float, float]] = {}
+        self._crop_ai_has_elite: Dict[int, bool] = {}
 
-    def prefer_primary(self) -> bool:
+    def _candidate_ai_key(self, candidate: Tuple[Any, str, Any]) -> str:
+        svc_name = getattr(self.service, "name", "")
+        return f"{svc_name}:{candidate[0]}:{candidate[1]}:{candidate[2]}"
+
+    def prefer_primary(self, style_index: Optional[int] = None) -> bool:
         if self.use_primary in (None, "", "auto"):
-            return style_info(self.style_index).poster
+            idx = self.style_index if style_index is None else int(style_index)
+            return style_info(idx).poster
         return bool(self.use_primary)
 
-    def image_candidates(self, item: Dict[str, Any]) -> List[Tuple[Any, str, Any]]:
+    def image_candidates(self, item: Dict[str, Any], style_index: Optional[int] = None) -> List[Tuple[Any, str, Any]]:
         tall, wide = image_sets(item)
-        return [*tall, *wide] if self.prefer_primary() else [*wide, *tall]
+        return [*tall, *wide] if self.prefer_primary(style_index) else [*wide, *tall]
 
     def get_item_id(self, item: Dict[str, Any]) -> Any:
         candidates = self.image_candidates(item)
@@ -672,15 +715,18 @@ class CandidateSelector:
         candidates = self.image_candidates(item)
         return image_path(candidates[0]) if candidates else None
 
-    def material_urls(self, item: Dict[str, Any]) -> List[str]:
+    def material_urls(self, item: Dict[str, Any], style_index: Optional[int] = None) -> List[str]:
         tall, wide = image_sets(item)
+        best_tall = item.get("_mcg_tall")
+        if best_tall and tall:
+            tall = [best_tall] + [cand for cand in tall if cand != best_tall]
         best_wide = item.get("_mcg_wide")
         if best_wide and wide:
             wide = [best_wide] + [cand for cand in wide if cand != best_wide]
         if item.get("_mcg_use") == "tall" and tall:
             wide = []
         if self.use_primary in (None, "", "auto"):
-            first, second = (tall, wide) if self.prefer_primary() else (wide, tall)
+            first, second = (tall, wide) if self.prefer_primary(style_index) else (wide, tall)
             ordered = [*first[:1], *second[:1], *first[1:], *second[1:]]
         elif self.use_primary:
             ordered = tall or wide
@@ -795,116 +841,565 @@ class CandidateSelector:
         kind, _sep, idx = img_kind.partition("/")
         return cached.get((kind, int(idx) if idx.isdigit() else 0))
 
-    def _assess_candidate(self, candidate: Tuple[Any, str, Any], style_index: Optional[int]):
+    def _fetch_preview_bytes(self, candidate: Tuple[Any, str, Any]) -> Optional[bytes]:
+        with self._assess_lock:
+            cached = self._thumb_bytes_cache.get(candidate)
+        if cached is not None:
+            return cached
+        url = (
+            f"{api_root(self.service)}Items/{candidate[0]}/Images/{candidate[1]}"
+            f"?tag={candidate[2]}&api_key=[APIKEY]&maxWidth={SELECTION_PREVIEW_SIZE}&maxHeight={SELECTION_PREVIEW_SIZE}"
+        )
+        response = self.service.instance.get_data(url=url)
+        if response is not None and response.status_code == 200 and response.content:
+            raw = response.content
+            with self._assess_lock:
+                if len(self._thumb_bytes_cache) < 260:
+                    self._thumb_bytes_cache[candidate] = raw
+            return raw
+        return None
+
+    def _load_base_assessment(self, candidate: Tuple[Any, str, Any], need_crop_detail: bool = False):
+        """
+        加载或计算与风格无关的基础特征评估（跨 12 款整图风格共享缓存），
+        01/04/05/16 四款严格裁图风格共享同一份 384px 含侧脸精准几何缓存（crop384）。
+        """
         if not candidate or self.stop_event.is_set():
             return None
-        cache_key = (
-            f"{getattr(self.service, 'name', '')}:{candidate[0]}:{candidate[1]}:{candidate[2]}"
-            f":{style_index}:{QUALITY_ALGO_VERSION}"
-        )
+        svc_name = getattr(self.service, "name", "")
+        base_key = f"{svc_name}:{candidate[0]}:{candidate[1]}:{candidate[2]}:base:{QUALITY_ALGO_VERSION}"
+        crop_key = f"{svc_name}:{candidate[0]}:{candidate[1]}:{candidate[2]}:crop384:{QUALITY_ALGO_VERSION}"
+        target_key = crop_key if need_crop_detail else base_key
+
+        with self._assess_lock:
+            local_hit = self._local_base_cache.get(target_key)
+        if local_hit is not None:
+            return local_hit
+
         if self.assessment_cache is not None:
-            cached = self.assessment_cache.get(cache_key)
+            cached = self.assessment_cache.get(target_key)
             if cached is not None:
+                with self._assess_lock:
+                    self._local_base_cache[target_key] = cached
                 return cached
+
         url = (
             f"{api_root(self.service)}Items/{candidate[0]}/Images/{candidate[1]}"
             f"?tag={candidate[2]}&api_key=[APIKEY]&maxWidth={SELECTION_PREVIEW_SIZE}&maxHeight={SELECTION_PREVIEW_SIZE}"
         )
         try:
-            response = self.service.instance.get_data(url=url)
-            if response is not None and response.status_code == 200 and response.content:
-                native = self._native_size(candidate)
-                with Image.open(BytesIO(response.content)) as opened:
-                    result = assess(
-                        ImageOps.exif_transpose(opened).convert("RGB"),
+            raw = self._fetch_preview_bytes(candidate)
+            if not raw:
+                return None
+            native = self._native_size(candidate)
+            with Image.open(BytesIO(raw)) as opened:
+                rgb = ImageOps.exif_transpose(opened).convert("RGB")
+                with self._assess_lock:
+                    base_res = self._local_base_cache.get(base_key)
+                if base_res is None and self.assessment_cache is not None:
+                    base_res = self.assessment_cache.get(base_key)
+                if base_res is None:
+                    base_res = assess_base(
+                        rgb,
                         key=url,
                         requested=SELECTION_PREVIEW_SIZE,
                         native=native,
-                        style_index=style_index,
                     )
-                    if result is not None and self.assessment_cache is not None:
-                        self.assessment_cache.set(cache_key, result, ttl=86400)
-                    return result
+                    if base_res is not None:
+                        with self._assess_lock:
+                            self._local_base_cache[base_key] = base_res
+                        if self.assessment_cache is not None:
+                            self.assessment_cache.set(base_key, base_res, ttl=86400)
+                if base_res is None:
+                    return None
+                if not need_crop_detail or base_res.base_score < -0.9:
+                    return base_res
+                crop_res = attach_crop_fits(base_res, rgb, key=url)
+                if crop_res is not None:
+                    with self._assess_lock:
+                        self._local_base_cache[crop_key] = crop_res
+                    if self.assessment_cache is not None:
+                        self.assessment_cache.set(crop_key, crop_res, ttl=86400)
+                return crop_res
         except Exception as error:
             logger.debug(f"选图评分失败，按合格处理：{error}")
         return None
+
+    def curate_wide_pool(self, items: List[Dict[str, Any]], *, max_uncached: int = 32) -> int:
+        """
+        在横版选图前，先并发初筛候选池中的无字 Backdrop，再把通过基础质检的候选拼成 Contact Sheet
+        交由 MoviePilot V3 多模态 AI 美术总监打分（按图永久缓存，后续 0 耗时 0 消耗）。
+        """
+        if self._ai_curated:
+            return len(self._ai_scores)
+        self._ai_curated = True
+        if not items or self.ai_curator is None or self.stop_event.is_set():
+            return 0
+        if not self.ai_curator.is_available():
+            return 0
+
+        per_item_limit = 2 if len(items) <= 16 else 1
+
+        def _precheck_item(item: Dict[str, Any]) -> List[Tuple[float, Tuple[Any, str, Any]]]:
+            if self.stop_event.is_set():
+                return []
+            _tall, wide = image_sets(item)
+            backdrops = [c for c in wide if not _is_thumb_candidate(c)]
+            if not backdrops:
+                return []
+            picked: List[Tuple[float, Tuple[Any, str, Any]]] = []
+            # 优先评估 Backdrop/0；小库或 Backdrop/0 本地欠佳时顺延探测 Backdrop/1..2
+            probe_lim = 3 if len(items) <= 16 else 2
+            for cand in backdrops[:probe_lim]:
+                if self.stop_event.is_set():
+                    break
+                base = self._load_base_assessment(cand, need_crop_detail=False)
+                if base is None or base.poster:
+                    continue
+                if base.base_score < -0.85 or getattr(base, "code_screen", False) or base.garish_flat_bg_frac > 0.18:
+                    continue
+                b_rank = _backdrop_rank(cand)
+                rank_score = float(base.base_score) + (0.28 if b_rank == 0 else (-0.12 if (b_rank or 0) >= 2 else 0.0))
+                picked.append((rank_score, cand))
+                if len(picked) >= per_item_limit and b_rank == 0 and base.base_score >= 0.25:
+                    break
+            picked.sort(key=lambda x: -x[0])
+            return picked[:per_item_limit]
+
+        pool_cands: List[Tuple[float, Tuple[Any, str, Any]]] = []
+        if len(items) <= 2:
+            for it in items:
+                pool_cands.extend(_precheck_item(it))
+        else:
+            workers = min(CONCURRENT_WORKERS, len(items))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mcg-ai-pre") as pool:
+                futs = [pool.submit(_precheck_item, it) for it in items]
+                for fut in futs:
+                    if self.stop_event.is_set():
+                        fut.cancel()
+                        continue
+                    try:
+                        pool_cands.extend(fut.result())
+                    except Exception:
+                        pass
+
+        if not pool_cands or self.stop_event.is_set():
+            return 0
+
+        pool_cands.sort(key=lambda x: -x[0])
+        batch_entries: List[Tuple[str, bytes]] = []
+        seen_ai_keys: set[str] = set()
+        for _rscore, cand in pool_cands:
+            ai_key = self._candidate_ai_key(cand)
+            if ai_key in seen_ai_keys:
+                continue
+            seen_ai_keys.add(ai_key)
+            cached_hit = self.ai_curator.get_cached(ai_key)
+            if cached_hit is not None:
+                self._ai_scores[ai_key] = cached_hit
+                continue
+            raw = self._fetch_preview_bytes(cand)
+            if raw:
+                batch_entries.append((ai_key, raw))
+            if len(batch_entries) >= max_uncached:
+                break
+
+        if batch_entries and not self.stop_event.is_set():
+            curated = self.ai_curator.curate_batch(
+                batch_entries,
+                library_name=str(self.library.get("Name") or ""),
+                stop_event=self.stop_event,
+                max_uncached=max_uncached,
+            )
+            if curated:
+                self._ai_scores.update(curated)
+
+        elite_count = sum(1 for meta in self._ai_scores.values() if float(meta.get("score") or 0.0) >= 7.0)
+        self._ai_has_elite = elite_count >= 6
+        return len(self._ai_scores)
+
+    def curate_crop_pool(self, items: List[Dict[str, Any]], style_index: int, *, max_uncached: int = 16) -> int:
+        """
+        04 预告 / 16 窥视专属 AI 裁图成品把关：
+        1. 从已通过基础/原图 AI 筛选的前排横图候选中提取主裁剪框，并对构图不确定或多主体图追加第 2 套差异化裁剪方案；
+        2. 将真实遮罩裁切后的成品拼成 1 张 Contact Sheet 交由视觉 AI 逐一评审（按图+框永久缓存）；
+        3. 自动为每张候选锁定得分最高的最佳裁剪框（同步写入 `_crop_boxes` 与渲染端 1:1 对齐），裁出来不好看的直接淘汰！
+        """
+        s_idx = int(style_index)
+        if s_idx not in (4, 16) or s_idx in self._crop_ai_curated:
+            return 0
+        self._crop_ai_curated.add(s_idx)
+        if not items or self.ai_curator is None or self.stop_event.is_set():
+            return 0
+        if not self.ai_curator.is_available():
+            return 0
+
+        # 挑选本地+原图 AI 排名前 12 的干净横图候选进入裁图成品实审
+        scored_cands: List[Tuple[float, Tuple[Any, str, Any], Any]] = []
+        seen_ai: set[str] = set()
+        for it in items:
+            if self.stop_event.is_set():
+                break
+            _tall, wide = image_sets(it)
+            backdrops = [c for c in wide if not _is_thumb_candidate(c)]
+            if not backdrops:
+                continue
+            best_c = None
+            best_rank = -1e9
+            best_crop_res = None
+            for cand in backdrops[:2]:
+                ai_key = self._candidate_ai_key(cand)
+                ai_meta = self._ai_scores.get(ai_key)
+                if ai_meta is None:
+                    ai_meta = self.ai_curator.get_cached(ai_key)
+                    if ai_meta is not None:
+                        self._ai_scores[ai_key] = ai_meta
+                if ai_meta is not None and float(ai_meta.get("score") or 0.0) <= 5.0:
+                    continue
+                crop_res = self._load_base_assessment(cand, need_crop_detail=True)
+                if crop_res is None or crop_res.poster or crop_res.base_score < -0.85:
+                    continue
+                if getattr(crop_res, "code_screen", False) or crop_res.garish_flat_bg_frac > 0.18:
+                    continue
+                fit = crop_res.slant_fit if s_idx == 4 else crop_res.eye_fit
+                if fit is None:
+                    continue
+                # 本地防切头硬红线优先：已明显削头/眼角切脸的图直接拦截，不送审也不允许 AI 洗白
+                if (
+                    getattr(fit, "top_skin_cut", 0.0) >= 0.24
+                    or getattr(fit, "side_skin_cut", 0.0) >= 0.26
+                    or (fit.head_clipped and fit.face_count <= 2)
+                ):
+                    continue
+                loc = score_for_style(
+                    crop_res,
+                    s_idx,
+                    backdrop_rank=_backdrop_rank(cand),
+                    ai_score=float(ai_meta["score"]) if ai_meta else None,
+                    ai_note=str(ai_meta.get("note") or "") if ai_meta else "",
+                ).score
+                if loc > best_rank:
+                    best_rank = loc
+                    best_c = cand
+                    best_crop_res = crop_res
+            if best_c is not None and best_crop_res is not None:
+                ak = self._candidate_ai_key(best_c)
+                if ak not in seen_ai:
+                    seen_ai.add(ak)
+                    scored_cands.append((best_rank, best_c, best_crop_res))
+
+        if not scored_cands or self.stop_event.is_set():
+            return 0
+        scored_cands.sort(key=lambda x: -x[0])
+        top_cands = scored_cands[:11]
+
+        # 为每张前排候选构建 1 套主裁剪框；对前 5 张多人物/无脸/构图有备选空间的图额外生成 1 套差异化裁切方案（总计 <=16 格）
+        proposal_entries: List[Tuple[str, bytes, Tuple[float, float, float, float]]] = []
+        cand_proposals: Dict[str, List[Tuple[str, Tuple[float, float, float, float], int]]] = {}
+        extra_budget = max(0, min(5, max_uncached - len(top_cands)))
+
+        for _rscore, cand, crop_res in top_cands:
+            if self.stop_event.is_set():
+                break
+            raw = self._fetch_preview_bytes(cand)
+            if not raw:
+                continue
+            fit = crop_res.slant_fit if s_idx == 4 else crop_res.eye_fit
+            if fit is None:
+                continue
+            ai_key = self._candidate_ai_key(cand)
+            boxes: List[Tuple[float, float, float, float]] = [fit.box]
+            want_alt = extra_budget > 0 and (
+                (not fit.has_face) or fit.face_count >= 2 or fit.head_clipped or fit.body_bleed or fit.zoom <= 1.15
+            )
+            if want_alt:
+                try:
+                    with Image.open(BytesIO(raw)) as opened:
+                        rgb = ImageOps.exif_transpose(opened).convert("RGB")
+                        props = generate_crop_proposals(
+                            rgb,
+                            s_idx,
+                            fit.box,
+                            has_face=fit.has_face,
+                            face_count=fit.face_count,
+                            used_zoom=fit.zoom,
+                        )
+                        if len(props) > 1:
+                            boxes = props[:2]
+                            extra_budget -= 1
+                except Exception:
+                    pass
+            plist: List[Tuple[str, Tuple[float, float, float, float], int]] = []
+            for p_idx, box in enumerate(boxes):
+                ckey = self.ai_curator.crop_cache_key(ai_key, s_idx, box)
+                plist.append((ckey, box, p_idx))
+                proposal_entries.append((ckey, raw, box))
+            cand_proposals[ai_key] = plist
+
+        if not proposal_entries or self.stop_event.is_set():
+            return 0
+
+        crop_results = self.ai_curator.curate_crop_batch(
+            proposal_entries,
+            style_index=s_idx,
+            library_name=str(self.library.get("Name") or ""),
+            stop_event=self.stop_event,
+            max_uncached=max_uncached,
+        )
+        if not crop_results:
+            return 0
+
+        elite_cnt = 0
+        for ai_key, plist in cand_proposals.items():
+            best_meta = None
+            best_box = None
+            best_val = -1e9
+            for ckey, box, p_idx in plist:
+                meta = crop_results.get(ckey)
+                if meta is None:
+                    continue
+                # 主方案自带 0.08 微小平局偏好；若备选裁切方案观感更好，自动胜出并锁定！
+                val = float(meta["score"]) + (0.08 if p_idx == 0 else 0.0)
+                if val > best_val:
+                    best_val = val
+                    best_meta = meta
+                    best_box = box
+            if best_meta is not None and best_box is not None:
+                self._crop_ai_scores[(s_idx, ai_key)] = best_meta
+                self._crop_boxes[(s_idx, ai_key)] = best_box
+                if float(best_meta.get("score") or 0.0) >= 6.5:
+                    elite_cnt += 1
+
+        self._crop_ai_has_elite[s_idx] = elite_cnt >= 4
+        return len(self._crop_ai_scores)
+
+    def _assess_candidate(self, candidate: Tuple[Any, str, Any], style_index: Optional[int]):
+        if not candidate or self.stop_event.is_set():
+            return None
+        is_thumb = _is_thumb_candidate(candidate)
+        need_crop = (style_index in CROP_DETAIL_STYLES) and (not is_thumb)
+        base = self._load_base_assessment(candidate, need_crop_detail=need_crop)
+        if base is None:
+            return None
+        b_rank = _backdrop_rank(candidate)
+        ai_score: Optional[float] = None
+        ai_note = ""
+        crop_ai_score: Optional[float] = None
+        crop_ai_note = ""
+        ai_unverified_penalty = 0.0
+        if (not base.poster) and (not is_thumb):
+            ai_key = self._candidate_ai_key(candidate)
+            meta = self._ai_scores.get(ai_key)
+            if meta is None and self.ai_curator is not None:
+                meta = self.ai_curator.get_cached(ai_key)
+                if meta is not None:
+                    self._ai_scores[ai_key] = meta
+            if meta is not None:
+                ai_score = float(meta["score"])
+                ai_note = str(meta.get("note") or "")
+            elif self._ai_has_elite:
+                ai_unverified_penalty = 0.55
+
+            if style_index in (4, 16):
+                cmeta = self._crop_ai_scores.get((int(style_index), ai_key))
+                if cmeta is not None:
+                    crop_ai_score = float(cmeta["score"])
+                    crop_ai_note = str(cmeta.get("note") or "")
+                elif self._crop_ai_has_elite.get(int(style_index)):
+                    ai_unverified_penalty = max(ai_unverified_penalty, 0.85)
+        return score_for_style(
+            base,
+            style_index,
+            is_thumb=is_thumb,
+            backdrop_rank=b_rank,
+            ai_score=ai_score,
+            ai_note=ai_note,
+            crop_ai_score=crop_ai_score,
+            crop_ai_note=crop_ai_note,
+            ai_unverified_penalty=ai_unverified_penalty,
+        )
+
+    def _probe_candidates(
+        self,
+        candidates: List[Tuple[Any, str, Any]],
+        style_index: Optional[int],
+        *,
+        max_probe: int,
+        early_stop_fn=None,
+        switch_margin: float = 0.06,
+    ):
+        """
+        带损坏自动顺延、Backdrop/0 官方主图保护、早停与防抖切换阈值的候选探测。
+        避免全量无上限请求 Emby，同时保证首张损坏时不会跳过后续可用候选。
+        """
+        best_cand = None
+        best_res = None
+        for cand in candidates[:max_probe]:
+            if self.stop_event.is_set():
+                break
+            res = self._assess_candidate(cand, style_index)
+            if res is None:
+                continue
+            eff_margin = switch_margin
+            if (
+                best_cand is not None
+                and best_res is not None
+                and _backdrop_rank(best_cand) == 0
+                and (_backdrop_rank(cand) or 0) > 0
+                and (best_res.ai_score is None or best_res.ai_score >= 6.5)
+            ):
+                # 保护 TMDB 票选第一的官方剧宣 Backdrop/0，非明显更优的副图不得轻易反超
+                eff_margin = max(switch_margin, 0.25)
+            if best_res is None or res.score > best_res.score + eff_margin:
+                best_cand, best_res = cand, res
+                if early_stop_fn is not None and early_stop_fn(best_res):
+                    break
+        return best_cand, best_res
 
     def _assess_item(self, item: Dict[str, Any], wants_poster: bool, style_index: Optional[int]):
         if self.stop_event.is_set():
             return None
         item.pop("_mcg_use", None)
         item.pop("_mcg_wide", None)
+        item.pop("_mcg_tall", None)
         tall, wide = image_sets(item)
         if not tall and not wide:
             return None
+
+        backdrops = [cand for cand in wide if not _is_thumb_candidate(cand)]
+        thumbs = [cand for cand in wide if _is_thumb_candidate(cand)]
+
         if self.use_primary not in (None, "", "auto"):
             chosen_list = (tall or wide) if self.use_primary else (wide or tall)
-            return self._assess_candidate(chosen_list[0], style_index)
-        if wants_poster and not self.preview_mode:
-            poster_res = self._assess_candidate((tall or wide)[0], style_index)
-            # 09 百叶与 10 对开除了前景完整海报外，还会调用同一条目的横版背景图作为百叶/右侧色块光影纹理；
-            # 若条目同时具备优质干净横图，顺带挑出最佳横图作 .alt.jpg 并给予轻微协同加分。
-            if poster_res is not None and style_index in (9, 10) and tall and wide:
-                best_bg = wide[0]
-                best_bg_score = -99.0
-                for alt_bg in wide[:2]:
-                    if self.stop_event.is_set():
-                        break
-                    bg_res = self._assess_candidate(alt_bg, None)
-                    if bg_res is not None and bg_res.score > best_bg_score:
-                        best_bg_score = bg_res.score
-                        best_bg = alt_bg
-                if best_bg != wide[0]:
+            win_cand, win_res = self._probe_candidates(chosen_list, style_index, max_probe=3, switch_margin=0.06)
+            if win_cand is not None:
+                if tall and win_cand in tall and win_cand != tall[0]:
+                    item["_mcg_tall"] = win_cand
+                elif wide and win_cand in wide and win_cand != wide[0]:
+                    item["_mcg_wide"] = win_cand
+            return win_res
+
+        if wants_poster:
+            if tall:
+                poster_cand, poster_res = self._probe_candidates(tall, style_index, max_probe=3, switch_margin=0.04)
+                if poster_cand is not None and poster_cand != tall[0]:
+                    item["_mcg_tall"] = poster_cand
+            else:
+                poster_cand, poster_res = self._probe_candidates(
+                    backdrops,
+                    style_index,
+                    max_probe=3,
+                    early_stop_fn=lambda r: r.score >= 0.85,
+                    switch_margin=0.06,
+                )
+                if (poster_res is None or poster_res.score < GOOD_WIDE_SCORE) and thumbs:
+                    t_cand, t_res = self._probe_candidates(thumbs, style_index, max_probe=2, switch_margin=0.06)
+                    if t_res is not None and (poster_res is None or t_res.score > poster_res.score + 0.08):
+                        poster_cand, poster_res = t_cand, t_res
+                if poster_cand is not None and wide and poster_cand != wide[0]:
+                    item["_mcg_wide"] = poster_cand
+
+            # 09 百叶、10 对开、14 叠影都会调用同条目横版背景图作为底纹纹理；
+            # 优先从无字 Backdrop 中挑出最佳横图作 .alt.jpg 并给予轻微协同加分。
+            if poster_res is not None and style_index in (9, 10, 14) and tall and wide:
+                bg_pool = backdrops if backdrops else thumbs[:1]
+                best_bg, bg_res = self._probe_candidates(
+                    bg_pool,
+                    None,
+                    max_probe=3,
+                    early_stop_fn=lambda r: r.score >= 0.75,
+                    switch_margin=0.06,
+                )
+                if best_bg is not None and best_bg != wide[0]:
                     item["_mcg_wide"] = best_bg
-                if best_bg_score >= 0.0:
-                    bonus = 0.16 if style_index == 9 else 0.14
-                    return dc_replace(poster_res, score=poster_res.score + bonus)
+                if bg_res is not None and bg_res.score >= 0.0 and not _is_thumb_candidate(best_bg):
+                    bonus = 0.16 if style_index == 9 else (0.14 if style_index == 10 else 0.12)
+                    return dc_replace(
+                        poster_res,
+                        score=poster_res.score + bonus,
+                        reasons=list(poster_res.reasons),
+                    )
             return poster_res
 
         good_wide = GOOD_WIDE_SCORE_ANIME if self._is_animation(item) else GOOD_WIDE_SCORE
-        best_wide_cand = wide[0] if wide else None
-        wide_result = self._assess_candidate(wide[0], style_index) if wide else None
         if style_index == 16:
-            ef0 = wide_result.eye_fit if wide_result is not None else None
-            already_great = bool(
-                ef0 is not None
-                and ef0.has_face
-                and (not ef0.head_clipped)
-                and ef0.head_vis >= 0.90
-                and wide_result.score >= 1.80
-            )
+            def _wide_great(res) -> bool:
+                ef = res.eye_fit
+                return bool(
+                    ef is not None
+                    and ef.has_face
+                    and (not ef.head_clipped)
+                    and (not ef.body_bleed)
+                    and ef.head_vis >= 0.90
+                    and res.score >= 1.85
+                )
+            max_probe = 4
+        elif style_index in (1, 4, 5):
+            def _wide_great(res) -> bool:
+                fit = res.slit_fit if style_index == 1 else (res.slant_fit if style_index == 4 else res.surround_fit)
+                return bool(
+                    fit is not None
+                    and fit.has_face
+                    and (not fit.head_clipped)
+                    and (not fit.body_bleed)
+                    and fit.head_vis >= 0.90
+                    and fit.scrim_overlap < 0.15
+                    and res.score >= 1.65
+                )
             max_probe = 4
         else:
-            already_great = bool(wide_result is not None and wide_result.score >= good_wide + 0.65)
-            max_probe = 3
+            # 提高 16:9 宽图早停门槛（仅当遇到真正电影级高分剧照时才早停），积极扫描 Backdrop/0..3 择优
+            def _wide_great(res) -> bool:
+                return bool(
+                    (not res.code_screen)
+                    and (not res.split_seam)
+                    and res.garish_flat_bg_frac <= 0.14
+                    and res.score >= good_wide + 1.85
+                )
+            max_probe = 4
 
-        if len(wide) > 1 and wide_result is not None and not already_great:
-            for alt_cand in wide[1:max_probe]:
-                if self.stop_event.is_set():
-                    break
-                alt_res = self._assess_candidate(alt_cand, style_index)
-                if alt_res is not None and alt_res.score > wide_result.score + 0.08:
-                    wide_result = alt_res
-                    best_wide_cand = alt_cand
-                    if (
-                        style_index == 16
-                        and alt_res.eye_fit
-                        and alt_res.eye_fit.has_face
-                        and (not alt_res.eye_fit.head_clipped)
-                        and alt_res.eye_fit.head_vis >= 0.90
-                        and alt_res.score >= 1.90
-                    ):
-                        break
+        # 优先在无字 Backdrop 中择优，避免带大片名文字的 Thumb 挤掉干净剧照
+        best_wide_cand, wide_result = self._probe_candidates(
+            backdrops,
+            style_index,
+            max_probe=max_probe,
+            early_stop_fn=_wide_great,
+            switch_margin=0.06,
+        )
+        # 仅当无优质 Backdrop（空、损坏或分数未达标）时，才探测 Thumb（且已带 is_thumb 降权）
+        if (wide_result is None or wide_result.score < good_wide) and thumbs:
+            thumb_cand, thumb_res = self._probe_candidates(
+                thumbs,
+                style_index,
+                max_probe=2,
+                early_stop_fn=_wide_great,
+                switch_margin=0.06,
+            )
+            if thumb_res is not None and (wide_result is None or thumb_res.score > wide_result.score + 0.08):
+                best_wide_cand, wide_result = thumb_cand, thumb_res
+
         if best_wide_cand and wide and best_wide_cand != wide[0]:
             item["_mcg_wide"] = best_wide_cand
+        if best_wide_cand and style_index in (4, 16):
+            ai_k = self._candidate_ai_key(best_wide_cand)
+            win_box = self._crop_boxes.get((int(style_index), ai_k))
+            if win_box is None and wide_result is not None:
+                fit_obj = wide_result.slant_fit if int(style_index) == 4 else wide_result.eye_fit
+                if fit_obj is not None:
+                    win_box = fit_obj.box
+            if win_box is not None:
+                item[f"_mcg_crop_box_{int(style_index)}"] = win_box
 
-        if wide and (wide_result is None or wide_result.score >= good_wide):
+        if wide_result is not None and wide_result.score >= good_wide:
             return wide_result
         if not tall:
             return wide_result
-        tall_result = self._assess_candidate(tall[0], style_index)
+
+        best_tall_cand, tall_result = self._probe_candidates(tall, style_index, max_probe=3, switch_margin=0.04)
         if tall_result is None:
             return wide_result
+        if best_tall_cand is not None and best_tall_cand != tall[0]:
+            item["_mcg_tall"] = best_tall_cand
 
         def poster_only(score, reasons):
             if wide:
@@ -924,11 +1419,28 @@ class CandidateSelector:
             return dc_replace(wide_result, score=min(wide_result.score, -0.3), reasons=wide_note + poster_reasons)
         return poster_only(tall_result.score - POSTER_BONUS - 0.3, poster_reasons + wide_note)
 
-    def choose_items(self, items: List[Dict[str, Any]], required: int, keep_order: bool) -> List[Dict[str, Any]]:
-        """有界并发评估全部候选条目的画质与构图协同分，并通过 MMR 防撞色重排择优。"""
-        info = style_info(self.style_index)
-        s_idx = None if self.preview_mode else info.index
-        minimum = max(entry.slots for entry in STYLE_CATALOG) if self.preview_mode else info.slots
+    def choose_items(
+        self,
+        items: List[Dict[str, Any]],
+        required: int,
+        keep_order: bool,
+        *,
+        style_index: Optional[int] = None,
+        minimum: Optional[int] = None,
+        prior_lead_counts: Optional[Dict[str, int]] = None,
+        prior_any_counts: Optional[Dict[str, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """有界并发评估全部候选条目的画质与构图协同分，并通过 MMR + 跨款去重排布择优。"""
+        s_idx = int(style_index if style_index is not None else self.style_index)
+        info = style_info(s_idx)
+        eff_min = info.slots if minimum is None else int(minimum)
+
+        # 横版封面风格在进入打分前，先触发一次批量多模态 AI 审美把关（单库仅跑一次，永久按图缓存）
+        if (not info.poster) and (not self._ai_curated) and self.ai_curator is not None and len(items) > 1:
+            self.curate_wide_pool(items)
+        # 04 预告 / 16 窥视进一步触发【AI 裁图成品实审】，挑选最佳裁剪位置并淘汰裁坏的候选图
+        if s_idx in (4, 16) and (s_idx not in self._crop_ai_curated) and self.ai_curator is not None and len(items) > 1:
+            self.curate_crop_pool(items, s_idx)
 
         if len(items) <= 2:
             assessed = [
@@ -957,7 +1469,16 @@ class CandidateSelector:
         if len(assessed) <= 1:
             return [item for item, _ in assessed] or items
 
-        chosen, skipped = rank(assessed, required, keep_order=keep_order, minimum=minimum, style_index=s_idx)
+        chosen, skipped = rank(
+            assessed,
+            required,
+            keep_order=keep_order,
+            minimum=eff_min,
+            style_index=s_idx,
+            prior_lead_counts=prior_lead_counts,
+            prior_any_counts=prior_any_counts,
+            key_fn=build_content_key,
+        )
         swapped = sum(1 for item, _ in chosen if item.get("_mcg_use") == "tall")
         alt_bd = sum(1 for item, _ in chosen if item.get("_mcg_wide"))
         notes = []
@@ -981,6 +1502,46 @@ class CandidateSelector:
                 f"从 {len(assessed)} 个候选里选了 {len(chosen)} 个{note}"
             )
         return [item for item, _ in chosen]
+
+    def download_url_to_path(
+        self,
+        imageurl: str,
+        filepath: Path,
+        *,
+        retries: int = 2,
+        delay: int = 1,
+    ) -> bool:
+        """下载单张素材并经 PIL verify 校验后原子落盘到指定路径（供预览并集去重下载复用）。"""
+        try:
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            if filepath.is_file() and filepath.stat().st_size > 0:
+                return True
+            temp_path = filepath.parent / f"{filepath.name}.{threading.get_ident()}.part"
+            for attempt in range(1, retries + 1):
+                if self.stop_event.is_set():
+                    return False
+                if "[HOST]" in imageurl:
+                    if not self.service:
+                        return False
+                    response = self.service.instance.get_data(url=imageurl)
+                else:
+                    response = RequestUtils().get_res(url=imageurl)
+                if response is not None and response.status_code == 200 and response.content:
+                    temp_path.write_bytes(response.content)
+                    try:
+                        with Image.open(temp_path) as image:
+                            image.verify()
+                        temp_path.replace(filepath)
+                        return True
+                    except Exception as error:
+                        logger.warning(f"下载到的图片无法解析：{error}")
+                        temp_path.unlink(missing_ok=True)
+                if attempt < retries:
+                    time.sleep(delay)
+            return False
+        except Exception as err:
+            logger.debug(f"下载素材异常：{err}")
+            return False
 
     def download_image(
         self,
@@ -1073,8 +1634,10 @@ class CandidateSelector:
 
         # 若中间槽位失败，重新连续编号，确保下游 load_pictures 读取顺畅
         succeeded = [res for res in raw_results if res is not None]
+        slot_remap: Dict[int, int] = {}
         if len(succeeded) < len(prepared):
             for new_num, (old_num, _item_id) in enumerate(succeeded, start=1):
+                slot_remap[old_num] = new_num
                 if new_num == old_num:
                     continue
                 for suffix in ("", ALT_SUFFIX):
@@ -1082,6 +1645,21 @@ class CandidateSelector:
                     dst = work_dir / f"{new_num}{suffix}.jpg"
                     if src.is_file():
                         src.replace(dst)
+        else:
+            for old_num, _item_id in succeeded:
+                slot_remap[old_num] = old_num
+
+        # 若 04 预告 / 16 窥视锁定了精选裁剪框，随素材一起落盘 .mcg_crops.json 与渲染 1:1 对齐
+        if self.style_index in (4, 16):
+            boxes_by_slot: Dict[int, Tuple[float, float, float, float]] = {}
+            box_field = f"_mcg_crop_box_{int(self.style_index)}"
+            for pos, (_orig_i, item, _urls) in enumerate(prepared, start=1):
+                final_slot = slot_remap.get(pos)
+                if final_slot is not None and item.get(box_field):
+                    boxes_by_slot[final_slot] = item[box_field]
+            if boxes_by_slot:
+                save_crop_boxes(work_dir, int(self.style_index), boxes_by_slot)
+
         used_ids = [item_id for _slot, item_id in succeeded if item_id]
         return len(succeeded), used_ids
 

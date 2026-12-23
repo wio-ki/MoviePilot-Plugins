@@ -452,6 +452,7 @@ class FormMetaData(BaseModel):
     source_plugin_slug: Optional[str] = None
     server_items: Optional[List[OptionItem]] = None
     server_hint: Optional[str] = None
+    ai_vision_available: Optional[bool] = None
     style_count: Optional[int] = None
     style_options: Optional[List[IntOptionItem]] = None
     saved_config: Optional[Dict[str, Any]] = None

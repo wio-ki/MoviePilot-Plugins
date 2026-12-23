@@ -194,6 +194,10 @@ class CoverUpdateConfigInput(BaseModel):
     explanation: str = Field(..., description="说明为何修改插件配置")
     # 基础设置
     enabled: Optional[bool] = Field(default=None, description="是否启用动态封面工坊插件")
+    ai_aesthetic: Optional[bool] = Field(
+        default=None,
+        description="是否开启 AI 视觉审美选图辅助（默认关闭，优先本地视觉算法；开启后仅在宿主接入视觉 AI 时生效，二次命中缓存不消耗 token）",
+    )
     transfer_monitor: Optional[bool] = Field(default=None, description="入库后是否自动延迟更新对应媒体库封面")
     notify: Optional[bool] = Field(default=None, description="封面更新完成后是否发送通知")
     cron: Optional[str] = Field(default=None, description="5 段定时更新 Cron 表达式（如 '0 3 * * *'），传空字符串清除定时")
@@ -505,7 +509,7 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
         name: str = _scoped_name("mcg_update_config", plugin_id)
         description: str = (
             "Update any settings of MediaCoverGenerator (动态封面工坊) across all 6 config tabs: basic "
-            "(enabled, transfer_monitor, notify, cron, rotate_style, rotate_styles, library_rotate_styles, delay, selected_servers, "
+            "(enabled, ai_aesthetic, transfer_monitor, notify, cron, rotate_style, rotate_styles, library_rotate_styles, delay, selected_servers, "
             "include_libraries, sort_by, zspace_scheduled_local), style appearance (resolution, use_primary, "
             "blur_size, color_ratio, bg_color_mode, custom_bg_color), titles (title_config, set_library_title, "
             "fill_title_template), typography (typography_preset, zh/en font presets/custom, title_scale, sizes, "

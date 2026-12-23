@@ -80,13 +80,16 @@ FONT_FILES = {
 
 def install_stubs():
     """让样式模块脱离 MoviePilot 运行。"""
-    for name in ("app", "app.plugins"):
+    for name in ("app", "app.plugins", "app.sdk"):
         module = types.ModuleType(name)
         module.__path__ = []
         sys.modules[name] = module
     log_module = types.ModuleType("app.log")
     log_module.logger = logging.getLogger("preview")
     sys.modules["app.log"] = log_module
+    sdk_log = types.ModuleType("app.sdk.logging")
+    sdk_log.logger = log_module.logger
+    sys.modules["app.sdk.logging"] = sdk_log
     package = types.ModuleType("app.plugins.mediacovergenerator")
     package.__path__ = [str(PLUGIN_DIRS[0])]
     sys.modules["app.plugins.mediacovergenerator"] = package
