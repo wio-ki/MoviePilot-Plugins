@@ -18,8 +18,11 @@ const NULLABLE_NUMERIC_KEYS = [
   'en_letter_spacing',
 ]
 
+const ALLOWED_FONT_RE = /\.(ttf|otf|woff2?|ttc)$/i
+
 const typeImgFallback = reactive({})
 const uploadingSlot = ref('')
+const browsingSlot = ref('')
 const livePreviewUrl = ref('')
 const livePreviewMeta = ref('')
 const livePreviewLoading = ref(false)
@@ -126,6 +129,32 @@ async function uploadFont(slot) {
     uploadingSlot.value = ''
   }
 }
+
+async function browseFont(slot) {
+  if (browsingSlot.value) return
+  browsingSlot.value = slot
+  try {
+    const currentValue = String(slot === 'en' ? props.draft.en_font_custom || '' : props.draft.zh_font_custom || '').trim()
+    const picked = await props.host.selectHostFile({
+      title: slot === 'en' ? '选择副标题字体文件' : '选择主标题字体文件',
+      scope: 'font',
+      initialPath: props.meta?.font_dir || undefined,
+      selectedPath: currentValue,
+    })
+    if (!picked) return
+    if (!ALLOWED_FONT_RE.test(picked)) {
+      props.host.notify('warning', '请选择字体文件（.ttf / .otf / .woff / .woff2 / .ttc）')
+      return
+    }
+    if (slot === 'en') props.draft.en_font_custom = picked
+    else props.draft.zh_font_custom = picked
+    props.host.haptic('light')
+  } catch (error) {
+    props.host.notify('error', error?.message || '浏览字体目录失败')
+  } finally {
+    browsingSlot.value = ''
+  }
+}
 </script>
 
 <template>
@@ -203,11 +232,11 @@ async function uploadFont(slot) {
           />
         </VCol>
         <VCol cols="12" md="6">
-          <div class="mcg-inline-field">
+          <div class="mcg-inline-field mcg-inline-field--stacked">
             <VTextField
               v-model="draft.zh_font_custom"
               label="自定义主标题字体"
-              hint="链接、安全目录路径或点击右侧上传"
+              hint="支持上传字体、点「浏览」选择已上传字体，或填字体链接/路径"
               persistent-hint
               prepend-inner-icon="mdi-link-variant"
               density="comfortable"
@@ -215,23 +244,35 @@ async function uploadFont(slot) {
               clearable
               :color="host.accentColor"
             />
-            <button
-              type="button"
-              class="mcg-action-btn mcg-action-btn--line"
-              :disabled="Boolean(uploadingSlot)"
-              @click="uploadFont('zh')"
-            >
-              <VIcon icon="mdi-upload-outline" size="16" aria-hidden="true" />
-              <span>{{ uploadingSlot === 'zh' ? '上传中…' : '上传' }}</span>
-            </button>
+            <div class="mcg-inline-actions">
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(uploadingSlot)"
+                @click="uploadFont('zh')"
+              >
+                <VIcon icon="mdi-upload-outline" size="15" aria-hidden="true" />
+                <span>{{ uploadingSlot === 'zh' ? '上传中…' : '上传' }}</span>
+              </button>
+              <button
+                v-if="host.canBrowseServer.value"
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(browsingSlot)"
+                @click="browseFont('zh')"
+              >
+                <VIcon icon="mdi-folder-search-outline" size="15" aria-hidden="true" />
+                <span>浏览</span>
+              </button>
+            </div>
           </div>
         </VCol>
         <VCol cols="12" md="6">
-          <div class="mcg-inline-field">
+          <div class="mcg-inline-field mcg-inline-field--stacked">
             <VTextField
               v-model="draft.en_font_custom"
               label="自定义副标题字体"
-              hint="链接、安全目录路径或点击右侧上传"
+              hint="支持上传字体、点「浏览」选择已上传字体，或填字体链接/路径"
               persistent-hint
               prepend-inner-icon="mdi-link-variant"
               density="comfortable"
@@ -239,15 +280,27 @@ async function uploadFont(slot) {
               clearable
               :color="host.accentColor"
             />
-            <button
-              type="button"
-              class="mcg-action-btn mcg-action-btn--line"
-              :disabled="Boolean(uploadingSlot)"
-              @click="uploadFont('en')"
-            >
-              <VIcon icon="mdi-upload-outline" size="16" aria-hidden="true" />
-              <span>{{ uploadingSlot === 'en' ? '上传中…' : '上传' }}</span>
-            </button>
+            <div class="mcg-inline-actions">
+              <button
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(uploadingSlot)"
+                @click="uploadFont('en')"
+              >
+                <VIcon icon="mdi-upload-outline" size="15" aria-hidden="true" />
+                <span>{{ uploadingSlot === 'en' ? '上传中…' : '上传' }}</span>
+              </button>
+              <button
+                v-if="host.canBrowseServer.value"
+                type="button"
+                class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                :disabled="Boolean(browsingSlot)"
+                @click="browseFont('en')"
+              >
+                <VIcon icon="mdi-folder-search-outline" size="15" aria-hidden="true" />
+                <span>浏览</span>
+              </button>
+            </div>
           </div>
         </VCol>
       </VRow>
@@ -283,8 +336,8 @@ async function uploadFont(slot) {
         <VCol cols="6" md="4">
           <VTextField v-model="draft.zh_font_offset" label="标题上下偏移" hint="上移填负值" persistent-hint type="number" clearable density="comfortable" variant="outlined" :color="host.accentColor" />
         </VCol>
-        <VCol cols="6" md="4">
-          <VTextField v-model="draft.blur_size" label="背景虚化强度" hint="默认 50" persistent-hint type="number" min="0" density="comfortable" variant="outlined" :color="host.accentColor" />
+        <VCol cols="12" sm="6" md="4">
+          <VTextField v-model="draft.blur_size" label="背景虚化强度" hint="默认 50；仅对带虚化背景的风格生效（预告/景深/详情/扇面/胶卷）" persistent-hint type="number" min="0" density="comfortable" variant="outlined" :color="host.accentColor" />
         </VCol>
       </VRow>
 

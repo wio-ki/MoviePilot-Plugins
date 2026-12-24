@@ -243,10 +243,8 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._covers_output = str(cfg.get("covers_output") or "")
         plugin._covers_input = str(cfg.get("covers_input") or "")
         plugin._title_config = str(cfg.get("title_config") or "")
-        plugin._zh_font_url = str(cfg.get("zh_font_url") or "")
-        plugin._en_font_url = str(cfg.get("en_font_url") or "")
-        plugin._zh_font_path = str(cfg.get("zh_font_path") or "")
-        plugin._en_font_path = str(cfg.get("en_font_path") or "")
+        plugin._zh_font_path = ""
+        plugin._en_font_path = ""
 
         raw_style = str(cfg.get("cover_style") or "animated_1")
         default_base, default_variant = resolve_cover_style_ui(raw_style)
@@ -270,8 +268,9 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._en_letter_spacing = cfg.get("en_letter_spacing")
         plugin._title_scale = clamp_value(to_number(cfg.get("title_scale"), 1.0, float), 0.5, 2.0, 1.0, "title_scale", float)
         plugin._resolution = str(cfg.get("resolution") or "720p")
-        plugin._custom_width = to_number(cfg.get("custom_width"), 1920, int)
-        plugin._custom_height = to_number(cfg.get("custom_height"), 1080, int)
+        if plugin._resolution not in ("1080p", "720p", "480p"):
+            plugin._resolution = "720p"
+            dirty = True
         plugin._animation_duration = clamp_value(
             to_number(cfg.get("animation_duration"), 12, int), 1, 60, 12, "animation_duration", int
         )
@@ -294,8 +293,6 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
         plugin._animation_image_count = clamp_value(
             to_number(cfg.get("animation_image_count"), 6, int), 3, 12, 6, "animation_image_count", int
         )
-        plugin._clean_images = bool(cfg.get("clean_images", False))
-        plugin._clean_fonts = bool(cfg.get("clean_fonts", False))
         plugin._save_recent_covers = bool(cfg.get("save_recent_covers", True))
         plugin._covers_history_limit_per_library = clamp_value(
             to_number(cfg.get("covers_history_limit_per_library"), 10, int),
@@ -322,7 +319,10 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
             int,
         )
         plugin._bg_color_mode = str(cfg.get("bg_color_mode") or "auto")
-        if plugin._bg_color_mode not in ("auto", "custom", "image", "config"):
+        if plugin._bg_color_mode == "config":
+            plugin._bg_color_mode = "auto"
+            dirty = True
+        elif plugin._bg_color_mode not in ("auto", "custom", "image"):
             plugin._bg_color_mode = "auto"
         plugin._custom_bg_color = str(cfg.get("custom_bg_color") or "")
 
@@ -338,8 +338,21 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
 
         _, plugin._title_config_error = parse_title_config(plugin._title_config or "")
 
-        # 对历史配置里遗留的非法字段做一次性清洗
-        if "style_naming_v2" in cfg or "covers_v3" in cfg:
+        # 对历史配置里遗留的旧字段做一次性清洗
+        legacy_keys = (
+            "style_naming_v2",
+            "covers_v3",
+            "pet_enabled",
+            "zh_font_url",
+            "en_font_url",
+            "zh_font_path",
+            "en_font_path",
+            "custom_width",
+            "custom_height",
+            "clean_images",
+            "clean_fonts",
+        )
+        if any(key in cfg for key in legacy_keys):
             dirty = True
     return dirty
 
@@ -367,10 +380,6 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
         "covers_output": plugin._covers_output or "",
         "covers_input": plugin._covers_input or "",
         "title_config": plugin._title_config or "",
-        "zh_font_url": str(plugin._zh_font_url or ""),
-        "en_font_url": str(plugin._en_font_url or ""),
-        "zh_font_path": str(plugin._zh_font_path or ""),
-        "en_font_path": str(plugin._en_font_path or ""),
         "cover_style": plugin._cover_style,
         "cover_style_base": plugin._cover_style_base,
         "cover_style_variant": plugin._cover_style_variant,
@@ -398,8 +407,6 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
         "animation_image_count": plugin._animation_image_count,
         "bg_color_mode": plugin._bg_color_mode,
         "custom_bg_color": plugin._custom_bg_color,
-        "clean_images": bool(plugin._clean_images),
-        "clean_fonts": bool(plugin._clean_fonts),
         "save_recent_covers": bool(plugin._save_recent_covers),
         "zspace_scheduled_local": bool(plugin._zspace_scheduled_local),
         "covers_history_limit_per_library": int(plugin._covers_history_limit_per_library),

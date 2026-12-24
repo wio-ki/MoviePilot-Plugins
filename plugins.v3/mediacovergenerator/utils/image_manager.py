@@ -118,15 +118,11 @@ def safe_image_operation(func):
 class ResolutionConfig:
     """分辨率配置类"""
 
-    # 预设分辨率选项
+    # 预设分辨率选项（与当前静态封面设置保持一致）
     PRESETS = {
         "1080p": (1920, 1080),
         "720p": (1280, 720),
         "480p": (854, 480),
-        "360p": (640, 360),
-        "4k": (3840, 2160),
-        "1440p": (2560, 1440),
-        "custom": None  # 自定义分辨率
     }
 
     def __init__(self, resolution: Union[str, Tuple[int, int]] = "1080p"):

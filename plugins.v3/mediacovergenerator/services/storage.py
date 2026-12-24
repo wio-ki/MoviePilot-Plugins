@@ -484,14 +484,21 @@ class CoverStorageService:
         """存放通过 Web/App 上传的单库自定义素材根目录。"""
         return self.data_path / "custom"
 
+    def library_custom_dir(self, library_name: str, *, ensure: bool = False) -> Path:
+        """返回指定媒体库专属的上传素材子目录（按媒体库名称隔离）。"""
+        target_dir = self.uploaded_custom_root() / self.sanitize_filename(library_name)
+        if ensure:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
     def save_uploaded_material(self, library_name: str, raw: bytes, filename: str) -> Path:
-        """将用户上传的自定义素材图片保存到该媒体库专属素材目录。"""
+        """将用户上传的自定义素材图片保存到该媒体库专属素材子目录。"""
         ext, content = validate_uploaded_image(raw, filename)
-        safe_lib = self.sanitize_filename(library_name)
-        target_dir = self.uploaded_custom_root() / safe_lib
-        target_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = self.library_custom_dir(library_name, ensure=True)
+        raw_stem = Path(filename or "material").stem
+        safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_stem).strip(" ._")[:48] or "material"
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        target = target_dir / f"upload_{stamp}_{secrets.token_hex(4)}{ext}"
+        target = target_dir / f"{safe_stem}_{stamp}_{secrets.token_hex(2)}{ext}"
         temp_path = target_dir / f".upload-{secrets.token_hex(6)}.tmp"
         try:
             temp_path.write_bytes(content)

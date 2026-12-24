@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { unwrapEnvelope, usePluginHost } from '../utils/host'
 import { scheduleBackground } from '../utils/background'
+import ServerFileBrowserModal from './ServerFileBrowserModal.vue'
+import WaveLoader from './WaveLoader.vue'
 
 const props = defineProps({
   initialConfig: { type: Object, default: () => ({}) },
@@ -16,7 +18,7 @@ const props = defineProps({
   initialMeta: { type: Promise, default: null },
 })
 
-const emit = defineEmits(['save', 'close', 'switch', 'layout'])
+const emit = defineEmits(['save', 'close', 'switch', 'layout', 'dismiss'])
 
 const host = usePluginHost(props)
 
@@ -30,7 +32,7 @@ const CONFIG_TABS = [
   { key: 'style', label: '风格', icon: 'mdi-palette-swatch-outline' },
   { key: 'title', label: '标题', icon: 'mdi-format-title' },
   { key: 'typography', label: '字体排版', icon: 'mdi-format-font' },
-  { key: 'motion', label: 'GIF 动图', icon: 'mdi-play-box-multiple-outline' },
+  { key: 'motion', label: '动图设置', icon: 'mdi-play-box-multiple-outline' },
   { key: 'storage', label: '目录与历史', icon: 'mdi-folder-outline' },
 ]
 
@@ -107,6 +109,9 @@ const meta = ref({
   styles: [],
   typography_presets: [],
   default_model: {},
+  font_dir: '',
+  custom_dir_root: '',
+  output_dir_root: '',
 })
 
 const draft = reactive({
@@ -192,6 +197,9 @@ function hydrateDraft(sourceConfig) {
     ? [...new Set(draft.selected_servers.filter(name => typeof name === 'string' && name.trim()))]
     : typeof draft.selected_servers === 'string' && draft.selected_servers.trim() ? [draft.selected_servers] : []
   draft.title_config = typeof draft.title_config === 'string' ? draft.title_config : ''
+  if (draft.bg_color_mode === 'config') {
+    draft.bg_color_mode = 'auto'
+  }
   draft.include_libraries = Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : []
   draft.rotate_styles = normalizeRotateStyles(draft.rotate_styles)
   if (!draft.cover_style_variant || !['animated', 'static'].includes(draft.cover_style_variant)) {
@@ -209,7 +217,7 @@ const panelProps = computed(() => ({
   title: { draft, meta: meta.value, host, loadingLibraries: loadingLibraries.value, librariesError: librariesError.value, handleTitleTemplate },
   typography: { draft, meta: meta.value, host },
   motion: { draft, host },
-  storage: { draft, host },
+  storage: { draft, meta: meta.value, host },
 }))
 
 const filteredLibraryItems = computed(() => {
@@ -357,7 +365,21 @@ function buildCompleteConfig() {
   for (const key of NULLABLE_NUMERIC_KEYS) {
     normalized[key] = toOptionalNumber(draft[key])
   }
-  delete normalized.pet_enabled
+  for (const legacyKey of [
+    'pet_enabled',
+    'zh_font_url',
+    'en_font_url',
+    'zh_font_path',
+    'en_font_path',
+    'custom_width',
+    'custom_height',
+    'clean_images',
+    'clean_fonts',
+    'style_naming_v2',
+    'covers_v3',
+  ]) {
+    delete normalized[legacyKey]
+  }
   return normalized
 }
 
@@ -568,6 +590,10 @@ async function handleTitleTemplate() {
 }
 
 function handleBackPress() {
+  if (host.fileBrowserState.value.open) {
+    host.closeFileBrowser()
+    return true
+  }
   if (activeTab.value !== 'basic') {
     activeTab.value = 'basic'
     return true
@@ -617,7 +643,7 @@ onBeforeUnmount(() => {
 
 onMounted(() => {
   if (!props.inline) {
-    emit('layout', { maxWidth: '72rem' })
+    emit('layout', { maxWidth: '78rem' })
     host.registerBack(handleBackPress)
   }
   loadMeta()
@@ -651,7 +677,7 @@ onMounted(() => {
           class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
           aria-label="关闭"
           title="关闭"
-          @click="emit('close')"
+          @click="inline ? emit('dismiss') : emit('close')"
         >
           <VIcon icon="mdi-close" size="18" aria-hidden="true" />
         </button>
@@ -671,8 +697,8 @@ onMounted(() => {
       <div class="mcg-banner-text">{{ savedNotice }}</div>
     </div>
 
-    <!-- 6 页签 -->
-    <nav class="mcg-nav-tabs" role="tablist" aria-label="设置分类">
+    <!-- 6 页签（就绪后展示，加载过渡期仅保留居中墨绿四点动画） -->
+    <nav v-if="persistedConfig" class="mcg-nav-tabs" role="tablist" aria-label="设置分类">
       <button
         v-for="tab in CONFIG_TABS"
         :key="tab.key"
@@ -688,10 +714,7 @@ onMounted(() => {
       </button>
     </nav>
 
-    <div v-if="loadingMeta && !persistedConfig" class="py-4" role="status">
-      <div class="mcg-section-note">正在读取已保存的设置…</div>
-      <VSkeletonLoader aria-hidden="true" type="list-item-two-line, list-item-two-line, article" />
-    </div>
+    <WaveLoader v-if="loadingMeta && !persistedConfig" label="正在读取设置" />
 
     <template v-else-if="persistedConfig">
       <!-- 1. 基础 -->
@@ -910,8 +933,8 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- 底部安全区吸底保存栏 -->
-    <footer class="mcg-sticky-footer">
+    <!-- 底部安全区吸底保存栏（仅配置就绪后显示，避免过渡动画期间出现左下/右下按钮） -->
+    <footer v-if="persistedConfig" class="mcg-sticky-footer">
       <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="effectiveSaving" @click="emit('switch')">
         <VIcon icon="mdi-database-eye-outline" size="16" aria-hidden="true" />
         <span>查看数据</span>
@@ -928,5 +951,7 @@ onMounted(() => {
         </button>
       </div>
     </footer>
+
+    <ServerFileBrowserModal :host="host" />
   </div>
 </template>

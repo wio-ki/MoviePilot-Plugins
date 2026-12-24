@@ -286,6 +286,7 @@ class LibraryEntryItem(BaseModel):
     own_variant: Optional[str] = None
     own_index: Optional[int] = None
     override: LibraryOverrideItem = Field(default_factory=LibraryOverrideItem)
+    custom_material_dir: str = ""
 
 
 class HistoryCoverItem(BaseModel):
@@ -464,6 +465,9 @@ class FormMetaData(BaseModel):
     en_font_items: Optional[List[OptionItem]] = None
     styles: Optional[List[StyleCatalogItem]] = None
     typography_presets: Optional[List[Dict[str, Any]]] = None
+    font_dir: Optional[str] = None
+    custom_dir_root: Optional[str] = None
+    output_dir_root: Optional[str] = None
 
 
 class FormLibrariesData(BaseModel):
@@ -501,3 +505,42 @@ class PresetExportData(BaseModel):
     config: Dict[str, Any]
     library_styles: Dict[str, str] = Field(default_factory=dict)
     library_overrides: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+
+
+class BrowseFsRootItem(BaseModel):
+    """服务器目录浏览快捷入口。"""
+
+    label: str
+    path: str
+    icon: str = "mdi-folder-outline"
+
+
+class BrowseFsEntry(BaseModel):
+    """服务器目录浏览单条子目录或文件。"""
+
+    name: str
+    path: str
+    type: Literal["dir", "file"]
+    size: int = 0
+    size_text: str = ""
+    ext: str = ""
+    selectable: bool = False
+    is_font: bool = False
+    is_image: bool = False
+    mtime: str = ""
+
+
+class BrowseFsData(BaseModel):
+    """服务器目录/文件浏览响应载荷。"""
+
+    kind: Literal["directory", "file"] = "directory"
+    scope: str = "storage"
+    current_path: str
+    parent_path: Optional[str] = None
+    can_go_up: bool = False
+    roots: List[BrowseFsRootItem] = Field(default_factory=list)
+    entries: List[BrowseFsEntry] = Field(default_factory=list)
+    dir_count: int = 0
+    file_count: int = 0
+    matched_file_count: int = 0
+    truncated: bool = False

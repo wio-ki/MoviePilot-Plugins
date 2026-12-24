@@ -179,7 +179,7 @@ function toggleRequirements() {
       <div class="mcg-bar">
         <div class="mcg-section-head mb-0">
           <div class="mcg-section-title">封面标题</div>
-          <div class="mcg-section-note">未手动配置的媒体库会自动套用内置中英文副标与专属点缀色；如需自定义，点「按媒体库补全模板」即可可视化微调</div>
+          <div class="mcg-section-note">未手动配置的媒体库会自动套用内置中英文副标；如需自定义标题或指定点缀色，点「按媒体库补全模板」即可可视化微调，填写点缀色后自动生效</div>
         </div>
         <div class="mcg-seg" role="group" aria-label="编辑模式">
           <button
@@ -290,7 +290,7 @@ function toggleRequirements() {
                 <VTextField
                   v-model="row.color"
                   label="可选点缀色"
-                  placeholder="如 #B5845C"
+                  placeholder="留空跟随风格，如 #B5845C"
                   density="compact"
                   variant="outlined"
                   clearable
@@ -393,7 +393,7 @@ function toggleRequirements() {
                       v-model="row.color"
                       type="text"
                       class="mcg-soft-input mcg-soft-input--color"
-                      placeholder="留空自动取色，如 #B5845C"
+                      placeholder="留空跟随风格，如 #B5845C"
                       @input="syncToYaml"
                     >
                     <button

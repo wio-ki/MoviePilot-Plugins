@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, shallowRef, watch } from 'vue'
 import { extractEnvelopeMessage, unwrapEnvelope, usePluginHost } from '../utils/host'
 import StyleGallery from './StyleGallery.vue'
+import ServerFileBrowserModal from './ServerFileBrowserModal.vue'
+import WaveLoader from './WaveLoader.vue'
 import { scheduleBackground } from '../utils/background'
 
 const props = defineProps({
@@ -13,6 +15,7 @@ const props = defineProps({
   showSwitch: { type: Boolean, default: true },
   showClose: { type: Boolean, default: true },
   appFullscreen: { type: Boolean, default: false },
+  delegateSettingsSwitch: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['close', 'switch', 'action', 'layout', 'minimize'])
@@ -351,7 +354,7 @@ function warmSections() {
 }
 
 function onGalleryReady() {
-  if (!galleryReady.value && host.isAppRuntime.value && host.canSaveConfig.value) {
+  if (!galleryReady.value && !props.delegateSettingsSwitch && host.canSaveConfig.value) {
     stopSettingsWarmup = scheduleBackground(() => {
       stopSettingsWarmup = null
       if (!disposed && !settingsOpen.value) void import('./WorkshopConfig.vue').catch(() => {})
@@ -540,11 +543,15 @@ function stopPolling() {
 
 function openSettings() {
   if (disposed || settingsOpen.value || leavingWorkshop.value) return
+  if (props.delegateSettingsSwitch) {
+    emit('switch')
+    return
+  }
   if (isWebAppPage.value && !host.canSaveConfig.value) {
     showMessage('error', '当前宿主不支持保存插件设置')
     return
   }
-  if ((!props.appFullscreen && !host.isAppRuntime.value) || !host.canSaveConfig.value) {
+  if (!host.canSaveConfig.value) {
     emit('switch')
     return
   }
@@ -1010,6 +1017,10 @@ function handleBackPress() {
     if (!settingsSaving.value && !settingsRef.value?.onBack?.()) void closeSettings()
     return true
   }
+  if (host.fileBrowserState.value.open) {
+    host.closeFileBrowser()
+    return true
+  }
   if (fallbackConfirm.value.open) {
     resolveFallbackConfirm(false)
     return true
@@ -1168,22 +1179,42 @@ onBeforeUnmount(() => {
       :initial-meta="initialSettingsMeta"
       @save="saveSettings"
       @close="closeSettings()"
+      @dismiss="emit('close')"
       @switch="closeSettings()"
     />
     <div
       v-else
-      class="mcg-shell mcg-theme-scope"
+      class="mcg-shell mcg-theme-scope mcg-form"
       :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }"
     >
+      <header class="mcg-topbar" data-native-dialog-header>
+        <div class="mcg-brand">
+          <VIcon icon="mdi-cog-outline" :color="host.accentColor" size="22" aria-hidden="true" />
+          <div>
+            <h1 class="mcg-brand-title">动态封面工坊 · 设置</h1>
+            <div v-if="state?.plugin_version" class="mcg-brand-sub">v{{ state.plugin_version }}</div>
+          </div>
+        </div>
+        <div class="mcg-topbar-actions">
+          <button
+            v-if="!host.isAppRuntime.value"
+            type="button"
+            class="mcg-action-btn mcg-action-btn--line mcg-action-btn--icon"
+            aria-label="关闭"
+            title="关闭"
+            @click="emit('close')"
+          >
+            <VIcon icon="mdi-close" size="18" aria-hidden="true" />
+          </button>
+        </div>
+      </header>
       <div v-if="settingsLoadError" role="alert" class="mcg-banner mcg-banner--error">
-        <span>设置组件加载失败，请重试。</span>
-        <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadSettingsComponent">重试</button>
+        <div class="mcg-banner-text">设置组件加载失败，请重试。</div>
+        <div class="mcg-banner-actions">
+          <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadSettingsComponent">重试</button>
+        </div>
       </div>
-      <div v-else role="status">
-        <div class="mcg-section-note">正在打开设置…</div>
-        <VSkeletonLoader aria-hidden="true" type="list-item-two-line, article" />
-      </div>
-      <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="closeSettings()">返回详情页</button>
+      <WaveLoader v-else label="正在打开设置" />
     </div>
   </template>
   <div
@@ -1273,10 +1304,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 初次加载骨架 -->
-    <div v-if="loading && !state" class="py-4">
-      <VSkeletonLoader type="heading, text, image, image" />
-    </div>
+    <!-- 初次加载与切换过渡 -->
+    <WaveLoader v-if="loading && !state" label="正在加载动态封面工坊" />
 
     <template v-else-if="state">
       <!-- 新用户 30 秒快速出图引导（轻 UI 一键出图 + 咔嗒 AI 懒人定制） -->
@@ -1831,5 +1860,8 @@ onBeforeUnmount(() => {
         </VCardActions>
       </VCard>
     </VDialog>
+
+    <!-- 跨端服务器目录与字体浏览弹窗 -->
+    <ServerFileBrowserModal :host="host" />
   </div>
 </template>

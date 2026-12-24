@@ -192,7 +192,7 @@ class AgentBusinessService:
                 "\n当前完整配置：",
                 f"- 基础：AI视觉审美选图={'开' if getattr(p, '_ai_aesthetic', False) else '关'} | 已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 轮换范围={self._format_rotate_pool(rotate_pool)} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
                 f"- 纳入批量库：{p._include_libraries or '全部启用媒体库'}",
-                f"- 外观：静态分辨率={p._resolution} | 优先主图={p._use_primary} | 模糊半径={p._blur_size} | 色彩融合={p._color_ratio} | 背景色模式={p._bg_color_mode}({p._custom_bg_color or '自动'})",
+                f"- 外观：静态分辨率={p._resolution} | 优先主图={p._use_primary} | 模糊半径={p._blur_size} | 色彩融合={p._color_ratio} | 点缀色模式={p._bg_color_mode}({p._custom_bg_color or '默认'})",
                 f"- 字体排版：中文预设={p._zh_font_preset} | 英文预设={p._en_font_preset} | 自定义中/英={p._zh_font_custom or '无'}/{p._en_font_custom or '无'} | 缩放={p._title_scale} | 字号中/英={p._zh_font_size}/{p._en_font_size} | 偏移={p._zh_font_offset} | 行距={p._title_spacing}/{p._en_line_spacing} | 字距={p._zh_letter_spacing}/{p._en_letter_spacing}",
                 f"- 动图：格式={p._animation_format} | 时长={p._animation_duration}s | 帧率={p._animation_fps}fps | 分辨率={p._animation_resolution} | 降色={p._animation_reduce_colors} | 轮播张数={p._animation_image_count}",
                 f"- 目录与历史：保存历史={'开' if p._save_recent_covers else '关'} | 单库保留={p._covers_history_limit_per_library} | 页面展示上限={p._covers_page_history_limit} | 容量上限={p._max_cache_mb}MB | 素材目录={p._covers_input or '默认'} | 输出目录={p._covers_output or '默认'}",
@@ -612,18 +612,18 @@ class AgentBusinessService:
             changes.append(f"色彩融合={p._color_ratio}")
         if "bg_color_mode" in updates:
             mode_val = str(updates["bg_color_mode"] or "").strip().lower()
-            if mode_val not in ("auto", "custom"):
-                return "bg_color_mode 仅支持 auto 或 custom。"
+            if mode_val not in ("auto", "image", "custom"):
+                return "bg_color_mode 仅支持 auto（风格默认）、image（从图片提取）或 custom（统一自定义颜色）。"
             p._bg_color_mode = mode_val
-            changes.append(f"背景色模式={mode_val}")
+            changes.append(f"点缀色模式={mode_val}")
         if "custom_bg_color" in updates:
             color_val = str(updates["custom_bg_color"] or "").strip()
             if color_val and not re.fullmatch(r"#[0-9a-fA-F]{6}", color_val):
-                return f"自定义背景色「{color_val}」格式无效，请使用 #RRGGBB。"
+                return f"自定义点缀色「{color_val}」格式无效，请使用 #RRGGBB。"
             p._custom_bg_color = color_val
             if color_val and "bg_color_mode" not in updates:
                 p._bg_color_mode = "custom"
-            changes.append(f"自定义背景色={color_val or '已清空'}")
+            changes.append(f"自定义点缀色={color_val or '已清空'}")
 
         if "title_config" in updates:
             raw_yaml = str(updates["title_config"] or "")
@@ -656,7 +656,7 @@ class AgentBusinessService:
             en_title = str(spec["en_title"]).strip() if "en_title" in spec else (str(existing[1]) if len(existing) > 1 else "")
             color = str(spec["color"]).strip() if "color" in spec else (str(existing[2]) if len(existing) > 2 else "")
             if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-                return f"标题颜色「{color}」格式无效，请使用 #RRGGBB。"
+                return f"点缀色「{color}」格式无效，请使用 #RRGGBB。"
             entry_list = [zh_title, en_title]
             if color:
                 entry_list.append(color)
@@ -667,7 +667,7 @@ class AgentBusinessService:
                 return f"更新媒体库标题失败：{err}"
             p._title_config = new_yaml
             p._title_config_error = ""
-            changes.append(f"已更新「{lib_name}」封面标题（中文={zh_title}，英文={en_title or '空'}{('，颜色=' + color) if color else ''}）")
+            changes.append(f"已更新「{lib_name}」封面标题（中文={zh_title}，英文={en_title or '空'}{('，点缀色=' + color) if color else ''}）")
 
         if updates.get("reset_typography"):
             p._reset_typography()

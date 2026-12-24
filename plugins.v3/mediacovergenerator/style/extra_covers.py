@@ -1066,10 +1066,25 @@ def _render_veins_scratched_title(cover, seed=666):
     bone_v = 232.0 - 38.0 * (1.0 - scratch_tex) - 24.0 * (1.0 - col_streaks)
     main_rgb = np.stack([bone_v * 1.01, bone_v * 0.98, bone_v * 0.93], axis=-1)
     if has_sub:
-        sub_rgb = np.stack(
-            [242.0 - 18.0 * (1.0 - scratch_tex), 146.0 + 24.0 * scratch_tex, 134.0 + 22.0 * scratch_tex],
-            axis=-1,
-        )
+        if cover.custom_accent and cover.accent:
+            ar, ag, ab = (float(c) for c in cover.accent[:3])
+            luma = 0.299 * ar + 0.587 * ag + 0.114 * ab
+            if 1.0 <= luma < 110.0:
+                lift = min(2.2, 110.0 / luma)
+                ar, ag, ab = min(255.0, ar * lift), min(255.0, ag * lift), min(255.0, ab * lift)
+            sub_rgb = np.stack(
+                [
+                    np.clip(ar * (0.90 + 0.10 * scratch_tex), 0.0, 255.0),
+                    np.clip(ag * (0.90 + 0.10 * scratch_tex), 0.0, 255.0),
+                    np.clip(ab * (0.90 + 0.10 * scratch_tex), 0.0, 255.0),
+                ],
+                axis=-1,
+            )
+        else:
+            sub_rgb = np.stack(
+                [242.0 - 18.0 * (1.0 - scratch_tex), 146.0 + 24.0 * scratch_tex, 134.0 + 22.0 * scratch_tex],
+                axis=-1,
+            )
         rgb = main_rgb * (1.0 - is_sub[..., None]) + sub_rgb * is_sub[..., None]
     else:
         rgb = main_rgb

@@ -306,6 +306,13 @@ def composite_at(canvas, layer, x_pos, y_pos):
     canvas.alpha_composite(layer, (max(0, x_pos), max(0, y_pos)))
 
 
+def _contrast_ink(color):
+    """根据底色相对亮度选择高对比度前景色（深灰或幽灵白）。"""
+    r, g, b = color[:3]
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    return CARD if luma >= 145 else GHOST_WHITE
+
+
 def play_chip(height, width=None, fill=GHOST_WHITE, icon=CARD):
     """白底圆角的播放键。"""
     scale = 4
@@ -325,8 +332,10 @@ def play_chip(height, width=None, fill=GHOST_WHITE, icon=CARD):
 class Cover:
     """一款风格。子类实现 prepare 和 frame。"""
 
-    def __init__(self, size, images, title, fonts, spec, accent, tint, blur_size, color_ratio, animated, display_font=None):
+    def __init__(self, size, images, title, fonts, spec, accent, tint, blur_size, color_ratio, animated,
+                 display_font=None, custom_accent=False):
         self.display_font = display_font
+        self.custom_accent = bool(custom_accent)
         self.size = size
         self.W, self.H = size
         self.s = self.H / 1080.0
@@ -413,7 +422,7 @@ class Cover:
         return layer
 
     def title_block(self, max_width, sub_style="tag", button=False, main_fill=GHOST_WHITE, sub_fill=None, shadow=None,
-                    main_factor=1.0, align="left"):
+                    main_factor=1.0, align="left", button_fill=None):
         """
         主标题加一行标签或副标题，返回 (RGBA 图层, 笔画左边距, 笔画高度)。
         图层四周留了边，投影不会被切掉；上下偏移由调用方加上。
@@ -429,7 +438,10 @@ class Cover:
         if tag is not None:
             chip_h = tag.height
         if button:
-            items.append(play_chip(chip_h))
+            if button_fill is not None:
+                items.append(play_chip(chip_h, fill=button_fill, icon=_contrast_ink(button_fill)))
+            else:
+                items.append(play_chip(chip_h))
         if tag is not None:
             items.append(tag)
         text = self.layout(max_width, part="sub") if sub_style == "text" and self.has_sub() else None
@@ -508,8 +520,10 @@ class Gallery(Cover):
         alpha = smooth((y_axis - 0.4) / 0.6) * 0.98 * self.scrim_strength()
         self.overlay = rgba_from_alpha((4, 4, 6), np.clip(alpha, 0, 1))
 
+        accent_override = self.accent if self.custom_accent else None
         self.block, self.margin, ink_h = self.title_block(
-            self.W * 0.62, button=True, shadow=self.text_shadow(110))
+            self.W * 0.62, button=True, sub_fill=accent_override, button_fill=accent_override,
+            shadow=self.text_shadow(110))
         self.block_y = int(self.H * 0.925 - ink_h - self.margin + self.spec.offset_y * s)
         self.pad = int(self.W * 0.024)
         box = self.block.getbbox() or (0, 0, 1, 1)
@@ -612,7 +626,10 @@ class Titan(Cover):
         box = (*self.card_box, self.card_box[0] + card_w, self.card_box[1] + card_h)
         self.overlay.alpha_composite(shadow_layer(self.size, box, radius, 26 * s, 0.55, 10 * s))
 
-        block, margin, ink_h = self.title_block(W * 0.68, button=True, shadow=self.text_shadow(150))
+        accent_override = self.accent if self.custom_accent else None
+        block, margin, ink_h = self.title_block(
+            W * 0.68, button=True, sub_fill=accent_override, button_fill=accent_override,
+            shadow=self.text_shadow(150))
         composite_at(self.overlay, block, W * 0.046 - margin,
                      H * 0.915 - ink_h - margin + self.spec.offset_y * s)
 
@@ -671,7 +688,9 @@ class NotFound(Cover):
     def prepare(self):
         W, H, s = self.W, self.H, self.s
         self.beat_count = max(1, min(self.BEATS, self.count))
-        block, margin, ink_h = self.title_block(W * 0.84, sub_style="text", align="center")
+        accent_override = self.accent if self.custom_accent else None
+        block, margin, ink_h = self.title_block(
+            W * 0.84, sub_style="text", align="center", sub_fill=accent_override)
         digits = self._render_digits()
         box = digits.getbbox() or (0, 0, 1, 1)
         digit_h = box[3] - box[1]
@@ -1067,8 +1086,9 @@ class Trailer(Cover):
         ribbon = Image.new("RGBA", self.size, self.accent + (0,))
         ribbon.putalpha(mask)
         self.overlay.alpha_composite(ribbon)
+        ribbon_ink = _contrast_ink(self.accent)
         self.overlay.alpha_composite(sub.render(self.size, text_x, y_pos + pad_y - sub.offset_y,
-                                                sub_fill=CARD + (255,)))
+                                                sub_fill=ribbon_ink + (255,)))
         return y_pos + height
 
     def frame(self, phase):
@@ -1168,7 +1188,9 @@ class Surround(Cover):
 
         _x_axis, y_axis = axes(self.size)
         self.overlay = rgba_from_alpha((4, 4, 6), np.clip(smooth((y_axis - 0.46) / 0.54) * 0.95 * self.scrim_strength(), 0, 1))
-        block, margin, ink_h = self.title_block(W * 0.74, align="center", shadow=self.text_shadow(150))
+        accent_override = self.accent if self.custom_accent else None
+        block, margin, ink_h = self.title_block(
+            W * 0.74, align="center", sub_fill=accent_override, shadow=self.text_shadow(150))
         composite_at(self.overlay, block, W * 0.13 - margin, H * 0.925 - ink_h - margin + self.spec.offset_y * s)
         self._cached = None
 
@@ -1253,7 +1275,10 @@ class Depth(Cover):
         scrim.putalpha(ImageChops.multiply(scrim.getchannel("A"), mask))
         self.overlay.alpha_composite(scrim, (left, top))
         pad = self.front_size[0] * 0.05
-        block, margin, ink_h = self.title_block(self.front_size[0] * 0.86, button=True, shadow=self.text_shadow(130))
+        accent_override = self.accent if self.custom_accent else None
+        block, margin, ink_h = self.title_block(
+            self.front_size[0] * 0.86, button=True, sub_fill=accent_override, button_fill=accent_override,
+            shadow=self.text_shadow(130))
         composite_at(self.overlay, block, left + pad - margin,
                      top + self.front_size[1] * 0.92 - ink_h - margin + self.spec.offset_y * s)
         shadow_box = (left, top, left + self.front_size[0], top + self.front_size[1])
@@ -1339,8 +1364,14 @@ class Detail(Cover):
                          self.hero_box[1] + self.hero_size[1] - badge.height - inset)
 
         text_x = W * 0.588
-        block, margin, ink_h = self.title_block(W * 0.37, sub_style="text", shadow=self.text_shadow(120))
-        chip = play_chip(self.spec.sub_size * s * 1.72, self.spec.sub_size * s * 3.0)
+        accent_override = self.accent if self.custom_accent else None
+        block, margin, ink_h = self.title_block(
+            W * 0.37, sub_style="text", sub_fill=accent_override, shadow=self.text_shadow(120))
+        if accent_override is not None:
+            chip = play_chip(self.spec.sub_size * s * 1.72, self.spec.sub_size * s * 3.0,
+                             fill=accent_override, icon=_contrast_ink(accent_override))
+        else:
+            chip = play_chip(self.spec.sub_size * s * 1.72, self.spec.sub_size * s * 3.0)
         total = ink_h + 44 * s + chip.height
         top = hero_full[1] + (self.hero_size[1] - total) / 2.0 + self.spec.offset_y * s
         composite_at(self.overlay, block, text_x - margin, top - margin)
@@ -1608,7 +1639,12 @@ def _compose_gif(listing, output, colors, stop_event):
 
 
 def _accent_and_tint(image, info, config):
-    """点缀色：默认用风格自带的颜色，也可以从图片提取或由用户指定。底色色调总是取自图片。"""
+    """
+    点缀色与底色基调，返回 (accent, tint, custom_accent)：
+    - 单库/标题配置指定的 config_color 自动优先生效，无需额外切换颜色来源；
+    - 未指定时按全局 mode（风格默认 / 从图片提取 / 统一自定义颜色）决定；
+    - 底色色调总是取自图片。
+    """
     config = config or {}
     mode = config.get("mode", "auto")
     tint = (120, 110, 100)
@@ -1618,18 +1654,29 @@ def _accent_and_tint(image, info, config):
         logger.debug(f"提取主色失败，使用默认色: {error}")
 
     accent = info.accent
+    custom_accent = False
+
+    config_color = str(config.get("config_color") or "").strip()
+    if config_color:
+        parsed = ColorHelper.parse_color_string(config_color)
+        if parsed:
+            return parsed, tint, True
+        logger.warning(f"无法解析标题/单库点缀色 {config_color}，回退到全局点缀色模式")
+
     if mode == "image":
         hue, saturation, _value = ColorHelper.rgb_to_hsv(tint)
         accent = ColorHelper.hsv_to_rgb(hue, min(0.72, max(0.45, saturation)), 0.95)
-    elif mode in ("custom", "config"):
-        try:
-            accent = tuple(int(value) for value in ColorHelper.get_background_color(
-                image, color_mode=mode, custom_color=config.get("custom_color"),
-                config_color=config.get("config_color"),
-            )[:3])
-        except Exception as error:
-            logger.debug(f"读取自定义颜色失败，使用风格默认色: {error}")
-    return accent, tint
+        custom_accent = True
+    elif mode == "custom":
+        custom_color = str(config.get("custom_color") or "").strip()
+        if custom_color:
+            parsed = ColorHelper.parse_color_string(custom_color)
+            if parsed:
+                accent = parsed
+                custom_accent = True
+            else:
+                logger.warning(f"无法解析自定义点缀色 {custom_color}，使用风格默认色")
+    return accent, tint, custom_accent
 
 
 def encode_animated_webp(render_frame, duration, fps, size, stop_event):
@@ -1724,7 +1771,7 @@ def render_single_frame(
         images = load_pictures(library_dir, info.slots, limit)
         if not images:
             return False
-        accent, tint = _accent_and_tint(images[0].main.image, info, bg_color_config)
+        accent, tint, custom_accent = _accent_and_tint(images[0].main.image, info, bg_color_config)
         cover = design_for(info.index)(
             size,
             images,
@@ -1737,6 +1784,7 @@ def render_single_frame(
             color_ratio,
             False,
             display_font=display_font,
+            custom_accent=custom_accent,
         )
         return encode_jpeg(cover.frame(0.0), quality=86)
     except Exception as error:
@@ -1759,9 +1807,9 @@ def create_cover(index, animated, library_dir, title, fonts, spec, size, image_c
         if not images:
             logger.warning(f"风格「{info.name}」没有找到可用的素材")
             return False
-        accent, tint = _accent_and_tint(images[0].main.image, info, bg_color_config)
+        accent, tint, custom_accent = _accent_and_tint(images[0].main.image, info, bg_color_config)
         cover = design_for(info.index)(size, images, title, fonts, spec, accent, tint, blur_size, color_ratio, animated,
-                                   display_font=display_font)
+                                   display_font=display_font, custom_accent=custom_accent)
         if not animated:
             return encode_jpeg(cover.frame(0.0))
         if str(animation_format or "gif").lower() == "webp":

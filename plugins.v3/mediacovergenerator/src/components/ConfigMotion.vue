@@ -40,16 +40,16 @@ const ANIM_COLOR_ITEMS = [
         <VCol cols="12" md="6">
           <VSelect v-model="draft.animation_resolution" label="尺寸" :items="ANIM_RES_ITEMS" prepend-inner-icon="mdi-aspect-ratio" density="comfortable" variant="outlined" :color="ACCENT" :menu-props="host.selectMenuProps.value" :list-props="host.selectListProps.value" />
         </VCol>
-        <VCol v-if="draft.animation_format !== 'webp'" cols="12" md="4">
+        <VCol v-if="draft.animation_format !== 'webp'" cols="12" sm="6">
           <VSelect v-model="draft.animation_reduce_colors" label="GIF 颜色数量" :items="ANIM_COLOR_ITEMS" prepend-inner-icon="mdi-palette-outline" density="comfortable" variant="outlined" :color="ACCENT" :menu-props="host.selectMenuProps.value" :list-props="host.selectListProps.value" />
         </VCol>
-        <VCol cols="12" :md="draft.animation_format === 'webp' ? 4 : 4">
+        <VCol cols="12" :sm="draft.animation_format === 'webp' ? 4 : 6">
           <VTextField v-model="draft.animation_image_count" label="轮播图片数量" hint="3 到 12 张，默认 6" persistent-hint type="number" min="3" max="12" prepend-inner-icon="mdi-image-multiple" density="comfortable" variant="outlined" :color="ACCENT" />
         </VCol>
-        <VCol cols="6" :md="draft.animation_format === 'webp' ? 4 : 4">
+        <VCol cols="6" :sm="draft.animation_format === 'webp' ? 4 : 6">
           <VTextField v-model="draft.animation_duration" label="循环时长（秒）" hint="默认 12，范围 1–60" persistent-hint type="number" min="1" max="60" prepend-inner-icon="mdi-clock-outline" density="comfortable" variant="outlined" :color="ACCENT" />
         </VCol>
-        <VCol cols="6" :md="draft.animation_format === 'webp' ? 4 : 12">
+        <VCol cols="6" :sm="draft.animation_format === 'webp' ? 4 : 6">
           <VTextField v-model="draft.animation_fps" label="帧率" hint="默认 15，范围 1–30" persistent-hint type="number" min="1" max="30" prepend-inner-icon="mdi-speedometer" density="comfortable" variant="outlined" :color="ACCENT" />
         </VCol>
       </VRow>

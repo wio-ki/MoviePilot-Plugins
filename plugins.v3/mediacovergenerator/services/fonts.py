@@ -394,12 +394,13 @@ class FontService:
         return removed
 
     def save_uploaded_font(self, raw: bytes, filename: str, slot: str = "zh") -> Path:
-        """校验并保存用户从 Web/App 上传的自定义字体文件到插件数据目录。"""
+        """校验并保存用户从 Web/App 上传的自定义字体文件到字体目录（保留清晰原名，便于多字体浏览选择）。"""
         ext, content = validate_uploaded_font(raw, filename)
-        safe_slot = "en" if slot == "en" else "zh"
-        safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename or "custom").stem).strip("._")[:48] or "custom"
+        raw_stem = Path(filename or "custom").stem
+        safe_stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", raw_stem).strip(" ._")[:64] or "custom"
         self.font_dir.mkdir(parents=True, exist_ok=True)
-        target = self.font_dir / f"uploaded_{safe_slot}_{safe_stem}{ext}"
+        name_stem = safe_stem if safe_stem.lower().startswith("uploaded_") else f"uploaded_{safe_stem}"
+        target = self.font_dir / f"{name_stem}{ext}"
         temp_path = self.font_dir / f".upload-{secrets.token_hex(8)}.tmp"
         try:
             temp_path.write_bytes(content)

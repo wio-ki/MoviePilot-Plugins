@@ -18,6 +18,7 @@ from app import schemas
 from app.plugins.mediacovergenerator.models import (
     ActionResultData,
     AgentPetStateData,
+    BrowseFsData,
     FormLibrariesData,
     FormMetaData,
     LibraryItemsData,
@@ -148,6 +149,15 @@ def build_api_routes(plugin: Any) -> List[Dict[str, Any]]:
             "dependencies": admin_dep,
             "response_model": schemas.Response[UploadResultData],
             "summary": "上传自定义字体文件",
+        },
+        {
+            "path": "/browse_fs",
+            "endpoint": plugin.api_browse_fs,
+            "methods": ["GET"],
+            "auth": "bear",
+            "dependencies": admin_dep,
+            "response_model": schemas.Response[BrowseFsData],
+            "summary": "跨端浏览服务器字体与素材目录",
         },
         {
             "path": "/cover_file",

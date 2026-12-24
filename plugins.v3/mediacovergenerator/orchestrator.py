@@ -1455,7 +1455,7 @@ class CoverOrchestrator:
                         name,
                         title,
                         effective_bg_color,
-                        bool(override["bg_color"]),
+                        bool(effective_bg_color),
                         style_override=f"animated_{first_index}",
                         material_dir=style_dirs[first_index],
                     )
@@ -1479,7 +1479,7 @@ class CoverOrchestrator:
                             name,
                             title,
                             effective_bg_color,
-                            bool(override["bg_color"]),
+                            bool(effective_bg_color),
                             style_override=f"animated_{style_idx}",
                             material_dir=style_dirs[style_idx],
                         )
@@ -1557,11 +1557,21 @@ class CoverOrchestrator:
 
         # 确定目标媒体库与可用素材目录
         lib_name = ""
+        lib_key = ""
+        collection_type = ""
         if req.library:
             matched = next((item for item in p._all_libraries if item["value"] == req.library), None)
-            lib_name = (matched.get("library") or matched["name"]) if matched else req.library
+            if matched:
+                lib_name = matched.get("library") or matched["name"]
+                lib_key = matched.get("value") or ""
+                collection_type = str(matched.get("type") or "")
+            else:
+                lib_name = req.library
         elif p._all_libraries:
-            lib_name = p._all_libraries[0].get("library") or p._all_libraries[0]["name"]
+            first_lib = p._all_libraries[0]
+            lib_name = first_lib.get("library") or first_lib["name"]
+            lib_key = first_lib.get("value") or ""
+            collection_type = str(first_lib.get("type") or "")
 
         material_dir: Optional[Path] = None
         source_kind = "cache"
@@ -1590,7 +1600,9 @@ class CoverOrchestrator:
         if material_dir is None:
             return False, "暂无可用于实时预览的素材，请先生成一次封面或上传自定义素材", None
 
-        cfg_zh, cfg_en, cfg_color = self.get_title_from_config(lib_name or "电影")
+        cfg_zh, cfg_en, cfg_color = self.get_title_from_config(lib_name or "电影", collection_type)
+        override_color = p._get_library_override(lib_key).get("bg_color") if lib_key else ""
+        effective_color = override_color or cfg_color
         title = (
             req.zh_title if req.zh_title is not None else (cfg_zh or lib_name or "电影"),
             req.en_title if req.en_title is not None else (cfg_en or "MOVIES"),
@@ -1601,6 +1613,15 @@ class CoverOrchestrator:
         zh_custom = req.zh_font_custom if req.zh_font_custom is not None else p._zh_font_custom
         en_custom = req.en_font_custom if req.en_font_custom is not None else p._en_font_custom
 
+        zh_font_path = ""
+        if zh_custom or zh_preset != AUTO_FONT:
+            resolved_zh = p._fonts.resolve_font("主标题", zh_preset, zh_custom, "zh")
+            zh_font_path = str(resolved_zh) if resolved_zh else ""
+        en_font_path = ""
+        if en_custom or en_preset != AUTO_FONT:
+            resolved_en = p._fonts.resolve_font("副标题", en_preset, en_custom, "en")
+            en_font_path = str(resolved_en) if resolved_en else ""
+
         fonts = p._fonts.title_fonts(
             title,
             info.type,
@@ -1608,8 +1629,8 @@ class CoverOrchestrator:
             en_preset=en_preset,
             zh_custom=zh_custom,
             en_custom=en_custom,
-            zh_font_path="",
-            en_font_path="",
+            zh_font_path=zh_font_path,
+            en_font_path=en_font_path,
         )
         if not fonts:
             return False, "预览字体加载失败，请检查字体设置", None
@@ -1647,9 +1668,9 @@ class CoverOrchestrator:
             blur_size=req.blur_size if req.blur_size is not None else (50 if p._blur_size is None else p._blur_size),
             color_ratio=req.color_ratio if req.color_ratio is not None else (0.8 if p._color_ratio is None else p._color_ratio),
             bg_color_config={
-                "mode": req.bg_color_mode or p._bg_color_mode,
+                "mode": "config" if effective_color else (req.bg_color_mode or p._bg_color_mode),
                 "custom_color": req.custom_bg_color if req.custom_bg_color is not None else p._custom_bg_color,
-                "config_color": cfg_color,
+                "config_color": effective_color,
             },
             display_font=display_font,
         )
@@ -1713,13 +1734,14 @@ class CoverOrchestrator:
                     match = values
                     break
         if match is None:
-            # 未手动配置的库自动套用内置中文/英文媒体库副标题与配色字典
-            main_t, sub_t, auto_color = resolve_builtin_library_profile(library_name, collection_type)
-            return main_t or library_name, sub_t, auto_color
+            # 未手动配置的库仅套用内置中文/英文媒体库副标题（不自动套用模板点缀色）
+            main_t, sub_t = resolve_builtin_library_profile(library_name, collection_type)
+            return main_t or library_name, sub_t, None
+        color = match[2].strip() if len(match) > 2 and match[2] else ""
         return (
             match[0] or library_name,
             match[1] if len(match) > 1 else "",
-            match[2] if len(match) > 2 and match[2] else None,
+            color or None,
         )
 
     def prepare_user_fonts(self) -> None:
@@ -1755,14 +1777,14 @@ class CoverOrchestrator:
         }
 
         if p._preview_mode and p._preview_stocked:
-            return self.generate_cover(service.name, library_name, title, effective_bg_color, bool(override["bg_color"]))
+            return self.generate_cover(service.name, library_name, title, effective_bg_color, bool(effective_bg_color))
 
         custom_images = self._check_custom_image(library_name, override["custom_dir"])
         if custom_images:
             logger.info(f"媒体库 {service.name}：{library_name} 从自定义素材生成封面")
             self._stage_custom_images(library_name, custom_images)
             image_data = self.generate_cover(
-                service.name, library_name, title, effective_bg_color, bool(override["bg_color"])
+                service.name, library_name, title, effective_bg_color, bool(effective_bg_color)
             )
         else:
             image_data = self._generate_from_server(
@@ -1771,7 +1793,7 @@ class CoverOrchestrator:
                 title,
                 sort_override=override["sort_by"],
                 bg_color=effective_bg_color,
-                force_bg_color=bool(override["bg_color"]),
+                force_bg_color=bool(effective_bg_color),
                 pinned_ids=pinned_ids,
                 excluded_ids=excluded_ids,
             )
@@ -2205,7 +2227,7 @@ class CoverOrchestrator:
         else:
             width, height = int(p._resolution_config.width), int(p._resolution_config.height)
 
-        bg_mode = "config" if force_bg_color else p._bg_color_mode
+        bg_mode = "config" if (force_bg_color or config_bg_color) else p._bg_color_mode
         item_count = max(info.slots, int(p._animation_image_count)) if animated else info.slots
         anim_format = "webp" if p._preview_mode else p._animation_format
 

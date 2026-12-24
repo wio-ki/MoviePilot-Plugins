@@ -155,8 +155,16 @@ async function copyKadaPinPrompt(lib) {
   }
 }
 
-async function pickCustomDir() {
-  const picked = await props.host.selectHostDirectory({ title: '选择独立素材目录' })
+async function pickCustomDir(lib) {
+  const initialPath = String(form.custom_dir || '').trim()
+    || String(lib?.custom_material_dir || '').trim()
+    || undefined
+  const picked = await props.host.selectHostDirectory({
+    title: `选择「${lib?.name || '媒体库'}」素材目录`,
+    scope: 'material',
+    libraryName: lib?.name || '',
+    initialPath,
+  })
   if (picked) form.custom_dir = picked
 }
 
@@ -429,7 +437,7 @@ async function uploadForLibrary(lib) {
                   :disabled="Boolean(busyAction)"
                   @click="handleGenerateLibrary(lib, 'local')"
                 >
-                  仅生成 GIF
+                  仅生成本地
                 </button>
                 <button
                   type="button"
@@ -455,7 +463,7 @@ async function uploadForLibrary(lib) {
 
             <!-- App 端保留原生 Vuetify 表单交互 -->
             <template v-if="host.isAppRuntime.value">
-              <VRow dense>
+              <VRow dense class="mcg-override-app-row">
                 <VCol cols="12" sm="6" md="4">
                   <VSwitch
                     v-model="form.locked"
@@ -507,11 +515,11 @@ async function uploadForLibrary(lib) {
                   </div>
                 </VCol>
                 <VCol cols="12">
-                  <div class="mcg-inline-field">
+                  <div class="mcg-inline-field mcg-inline-field--compact">
                     <VTextField
                       v-model="form.custom_dir"
                       label="独立自定义素材目录（可选）"
-                      placeholder="如 /mnt/custom/动漫，留空使用全局目录或媒体服务器图片"
+                      placeholder="留空自动使用「传素材」目录或媒体服务器图片，点「浏览」直达本库素材目录"
                       density="compact"
                       variant="outlined"
                       clearable
@@ -519,10 +527,10 @@ async function uploadForLibrary(lib) {
                       hide-details
                     />
                     <button
-                      v-if="host.canSelectFiles.value"
+                      v-if="host.canBrowseServer.value"
                       type="button"
                       class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                      @click="pickCustomDir"
+                      @click="pickCustomDir(lib)"
                     >
                       <VIcon icon="mdi-folder-search-outline" size="15" aria-hidden="true" />
                       <span>浏览</span>
@@ -606,18 +614,18 @@ async function uploadForLibrary(lib) {
 
                 <div class="mcg-soft-field mcg-override-dir">
                   <span class="mcg-soft-label">独立自定义素材目录（可选）</span>
-                  <div class="mcg-inline-field">
+                  <div class="mcg-inline-field mcg-inline-field--compact">
                     <input
                       v-model="form.custom_dir"
                       type="text"
                       class="mcg-soft-input"
-                      placeholder="如 /mnt/custom/动漫，留空使用全局目录或媒体服务器图片"
+                      placeholder="留空自动使用「传素材」目录或媒体服务器图片，点「浏览」直达本库素材目录"
                     >
                     <button
-                      v-if="host.canSelectFiles.value"
+                      v-if="host.canBrowseServer.value"
                       type="button"
                       class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
-                      @click="pickCustomDir"
+                      @click="pickCustomDir(lib)"
                     >
                       <VIcon icon="mdi-folder-search-outline" size="15" aria-hidden="true" />
                       <span>浏览</span>

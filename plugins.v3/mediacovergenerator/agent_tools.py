@@ -233,15 +233,15 @@ class CoverUpdateConfigInput(BaseModel):
     use_primary: Optional[str] = Field(default=None, description="是否优先使用海报主图：auto、true 或 false")
     blur_size: Optional[int] = Field(default=None, ge=0, le=200, description="背景模糊半径（0-200）")
     color_ratio: Optional[float] = Field(default=None, ge=0.0, le=1.0, description="色彩融合比例（0.0-1.0）")
-    bg_color_mode: Optional[str] = Field(default=None, description="背景色调模式：auto（自动取色）或 custom（自定义颜色）")
-    custom_bg_color: Optional[str] = Field(default=None, description="自定义背景色十六进制值（如 #233044）")
+    bg_color_mode: Optional[str] = Field(default=None, description="点缀色模式：auto（风格默认）、image（从图片提取）或 custom（统一自定义颜色）")
+    custom_bg_color: Optional[str] = Field(default=None, description="统一自定义点缀色十六进制值（如 #58DDA3）")
     # 标题设置
     title_config: Optional[str] = Field(default=None, description="完整 YAML 格式标题配置（高级用法，留空保留原值）")
     set_library_title: Optional[Dict[str, str]] = Field(
         default=None,
         description=(
             "快捷修改单个媒体库封面标题，免手写 YAML；支持键：library（必填，媒体库名）、"
-            "zh_title（中文主标题）、en_title（英文副标题）、color（可选十六进制标题色，如 #FFFFFF）"
+            "zh_title（中文主标题）、en_title（英文副标题）、color（可选十六进制点缀色，如 #B5845C，填写即自动生效）"
         ),
     )
     fill_title_template: bool = Field(
@@ -513,7 +513,7 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
             "include_libraries, sort_by, zspace_scheduled_local), style appearance (resolution, use_primary, "
             "blur_size, color_ratio, bg_color_mode, custom_bg_color), titles (title_config, set_library_title, "
             "fill_title_template), typography (typography_preset, zh/en font presets/custom, title_scale, sizes, "
-            "spacings, reset_typography), GIF motion (animation_duration, animation_fps, animation_resolution, "
+            "spacings, reset_typography), motion (animation_format, animation_duration, animation_fps, animation_resolution, "
             "animation_reduce_colors, animation_image_count), and storage/history. Unspecified fields remain "
             "unchanged. Requires admin permission."
         )

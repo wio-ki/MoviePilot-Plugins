@@ -4,6 +4,7 @@ import {
   PLUGIN_HOST_KEYS,
   PLUGIN_HOST_SDK_KEY,
   type PluginEnvironmentSnapshot,
+  type PluginFileItem,
   type PluginHostProps,
   type PluginHostSDK,
   type PluginNativeHostServices,
@@ -11,7 +12,6 @@ import {
 } from '../sdk/moviepilot/v1'
 
 const MAX_NATIVE_BASE64_BYTES = 15 * 1024 * 1024
-const MAX_UPLOAD_FONT_BYTES = 25 * 1024 * 1024
 const WIDGET_KEY = 'overview'
 
 // 插件自持锁定色值通道（严禁回流读取宿主 --mp-accent，避免 MoviePilot 更新或 App 系统色劫持插件配色）
@@ -112,7 +112,7 @@ function describePickerError(error: any, fallback: string): string {
   if (code === 'PICKER_BUSY') return '已有文件选择窗口打开，请稍候再试'
   if (code === 'PICKER_INTERRUPTED') return ''
   if (code === 'PICKER_FAILED') return '无法打开系统文件选择器，请稍后重试'
-  if (code === 'FILE_TOO_LARGE') return '所选文件超过 15 MB 上限，请选择更小的文件'
+  if (code === 'FILE_TOO_LARGE') return '所选文件超过 App 桥接读取上限，请在 Web 端上传'
   if (code === 'TYPE_MISMATCH') return '所选文件类型不符合要求，请重新选择'
   if (code === 'UNSUPPORTED_PARAMETER') return '当前系统选择器不支持该文件过滤条件，请重试'
   if (code === 'PERMISSION_DENIED') return '缺少访问权限，请在系统设置中授权后重试'
@@ -141,6 +141,16 @@ function pickLocalBrowserFile(accept: string): Promise<File | null> {
     document.body.appendChild(input)
     input.click()
   })
+}
+
+export interface FileBrowserRequest {
+  open: boolean
+  kind: 'directory' | 'file'
+  scope: 'font' | 'material' | 'storage'
+  title: string
+  initialPath: string
+  selectedPath: string
+  libraryName: string
 }
 
 export function versionedStaticUrl(base: string | undefined, filename: string | undefined, version?: string | number): string {
@@ -390,7 +400,76 @@ export function usePluginHost(props: PluginHostProps) {
   const canHaptic = computed(() => Boolean(native?.device?.haptic))
   const canShare = computed(() => typeof native?.device?.share === 'function')
   const canSelectFiles = computed(() => Boolean(sdk?.supports?.('files.select') && sdk?.files?.select))
+  const canBrowseServer = computed(() => isAdmin.value && (typeof apiClient.value?.get === 'function' || canSelectFiles.value))
   const canDesktopWidget = computed(() => Boolean((sdk?.supports?.('native.widget') || native?.widget) && typeof native?.widget?.update === 'function'))
+
+  const fileBrowserState = ref<FileBrowserRequest>({
+    open: false,
+    kind: 'directory',
+    scope: 'storage',
+    title: '',
+    initialPath: '',
+    selectedPath: '',
+    libraryName: '',
+  })
+  let fileBrowserResolve: ((value: string | null) => void) | null = null
+  let fileBrowserMountedCount = 0
+
+  function registerFileBrowserHost() {
+    fileBrowserMountedCount += 1
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      fileBrowserMountedCount = Math.max(0, fileBrowserMountedCount - 1)
+    }
+  }
+
+  function closeFileBrowser() {
+    const resolve = fileBrowserResolve
+    fileBrowserResolve = null
+    if (fileBrowserState.value.open) {
+      fileBrowserState.value = { ...fileBrowserState.value, open: false }
+    }
+    resolve?.(null)
+  }
+
+  function confirmFileBrowser(pickedPath: string) {
+    const resolve = fileBrowserResolve
+    fileBrowserResolve = null
+    if (fileBrowserState.value.open) {
+      fileBrowserState.value = { ...fileBrowserState.value, open: false }
+    }
+    const clean = String(pickedPath || '').trim()
+    resolve?.(clean || null)
+  }
+
+  function openBuiltInFileBrowser(options: {
+    kind: 'directory' | 'file'
+    scope: 'font' | 'material' | 'storage'
+    title?: string
+    initialPath?: string
+    selectedPath?: string
+    libraryName?: string
+  }): Promise<string | null> {
+    if (fileBrowserResolve) {
+      const prev = fileBrowserResolve
+      fileBrowserResolve = null
+      prev(null)
+    }
+    return new Promise<string | null>(resolve => {
+      fileBrowserResolve = resolve
+      fileBrowserState.value = {
+        open: true,
+        kind: options.kind,
+        scope: options.scope,
+        title: options.title || (options.kind === 'file' ? '选择字体文件' : '选择服务器目录'),
+        initialPath: String(options.initialPath || '').trim(),
+        selectedPath: String(options.selectedPath || '').trim(),
+        libraryName: String(options.libraryName || '').trim(),
+      }
+    })
+  }
   const canEvents = computed(() => Boolean(sdk?.supports?.('events') && typeof sdk?.events?.subscribe === 'function'))
   const canPreferences = computed(() => Boolean(sdk?.supports?.('preferences') && typeof sdk?.preferences?.get === 'function'))
   const canHeaderButton = computed(() => Boolean(sdk?.supports?.('shell.button') && typeof sdk?.shell?.registerButton === 'function'))
@@ -894,22 +973,113 @@ export function usePluginHost(props: PluginHostProps) {
     }
   }
 
+  function buildInitialDirItem(initialPath?: string, storage = 'local'): PluginFileItem | undefined {
+    const trimmed = String(initialPath || '').trim()
+    if (!trimmed) return undefined
+    const clean = trimmed.replace(/\/+$/, '') || '/'
+    const withSlash = clean === '/' ? '/' : `${clean}/`
+    const name = clean === '/' ? '/' : (clean.split('/').pop() || clean)
+    return {
+      storage: storage || 'local',
+      type: 'dir',
+      name,
+      path: withSlash,
+      basename: name,
+    }
+  }
+
   /**
-   * 严格按官方 Frontend SDK v1 契约调用宿主目录选择器：
-   * 后端仅读取本机挂载路径，默认限定 `storage: 'local'` 防止在 V3 多实例存储下误选云盘目录。
+   * 跨端服务器目录选择器：
+   * 优先使用插件内置跨端目录浏览器（Web 桌面 / 移动 / MoviePilot-App 统一支持直达素材目录、返回上级、一键选中当前目录与快捷跳转）；
+   * 若未挂载内置浏览器，则按官方 Frontend SDK v1 契约回退至宿主 `sdk.files.select`。
    */
-  async function selectHostDirectory({ storage = 'local' }: { storage?: string; title?: string } = {}): Promise<string | null> {
+  async function selectHostDirectory(
+    {
+      storage = 'local',
+      title = '选择服务器目录',
+      initialPath,
+      scope = 'storage',
+      libraryName = '',
+    }: {
+      storage?: string
+      title?: string
+      initialPath?: string
+      scope?: 'font' | 'material' | 'storage'
+      libraryName?: string
+    } = {},
+  ): Promise<string | null> {
+    if (typeof apiClient.value?.get === 'function' && fileBrowserMountedCount > 0) {
+      return openBuiltInFileBrowser({
+        kind: 'directory',
+        scope,
+        title,
+        initialPath,
+        libraryName,
+      })
+    }
     if (!canSelectFiles.value || !sdk?.files?.select) return null
     try {
+      const initial = buildInitialDirItem(initialPath, storage)
       const result = await sdk.files.select({
         kind: 'directory',
         multiple: false,
         ...(storage ? { storage } : {}),
+        ...(initial ? { initial } : {}),
       })
       if (!result || result.success !== true) return null
       const items = result.data
       if (Array.isArray(items) && items[0]?.path) {
-        return items[0].path
+        const rawPath = String(items[0].path)
+        return rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 跨端服务器文件选择器（例如浏览字体目录选择字体文件）：
+   * 优先使用插件内置跨端文件浏览器（自动过滤字体格式、隐藏 .hash、Web 与 App 全端可用）；
+   * 若未挂载内置浏览器，则回退至宿主 `sdk.files.select`。
+   */
+  async function selectHostFile(
+    {
+      storage = 'local',
+      title = '选择字体文件',
+      initialPath,
+      selectedPath = '',
+      scope = 'font',
+    }: {
+      storage?: string
+      title?: string
+      initialPath?: string
+      selectedPath?: string
+      scope?: 'font' | 'material' | 'storage'
+    } = {},
+  ): Promise<string | null> {
+    if (typeof apiClient.value?.get === 'function' && fileBrowserMountedCount > 0) {
+      return openBuiltInFileBrowser({
+        kind: 'file',
+        scope,
+        title,
+        initialPath,
+        selectedPath,
+      })
+    }
+    if (!canSelectFiles.value || !sdk?.files?.select) return null
+    try {
+      const initial = buildInitialDirItem(initialPath, storage)
+      const result = await sdk.files.select({
+        kind: 'file',
+        multiple: false,
+        ...(storage ? { storage } : {}),
+        ...(initial ? { initial } : {}),
+      })
+      if (!result || result.success !== true) return null
+      const items = result.data
+      if (Array.isArray(items) && items[0]?.path) {
+        return String(items[0].path)
       }
       return null
     } catch {
@@ -933,8 +1103,8 @@ export function usePluginHost(props: PluginHostProps) {
         const list = Array.isArray(picked.files) ? picked.files : (Array.isArray(picked.items) ? picked.items : [])
         const item: any = list[0]
         if (!item) return null
-        if (item.truncated || (item.sizeBytes && item.sizeBytes > MAX_NATIVE_BASE64_BYTES) || !item.base64) {
-          notify('warning', '所选图片超过 15 MB 上限或未读取到内容，请选择体积更小的图片')
+        if (item.truncated || !item.base64) {
+          notify('warning', 'App 端未能读取完整图片内容，大体积图片请在 Web 端上传')
           return null
         }
         blob = base64ToBlob(item.base64, item.mimeType || 'image/jpeg')
@@ -948,10 +1118,6 @@ export function usePluginHost(props: PluginHostProps) {
     } else {
       const file = await pickLocalBrowserFile('image/jpeg,image/png,image/webp,image/bmp')
       if (!file) return null
-      if (file.size > MAX_NATIVE_BASE64_BYTES) {
-        notify('warning', '所选图片超过 15 MB 上限')
-        return null
-      }
       blob = file
       filename = file.name || 'material.jpg'
     }
@@ -960,7 +1126,7 @@ export function usePluginHost(props: PluginHostProps) {
     const formData = new FormData()
     formData.append('library', libraryKey)
     formData.append('file', blob, filename)
-    const raw = await apiPost('upload_material', formData, { timeout: 45000 })
+    const raw = await apiPost('upload_material', formData, { timeout: 300000 })
     const data = unwrapEnvelope(raw)
     haptic('success')
     notify('success', extractEnvelopeMessage(raw) || '自定义素材上传成功')
@@ -1001,8 +1167,8 @@ export function usePluginHost(props: PluginHostProps) {
         const list = Array.isArray(picked.files) ? picked.files : (Array.isArray(picked.items) ? picked.items : [])
         const item: any = list[0]
         if (!item) return null
-        if (item.truncated || (item.sizeBytes && item.sizeBytes > MAX_NATIVE_BASE64_BYTES) || !item.base64) {
-          notify('warning', 'App 端单次选择字体文件受 15 MB 桥接上限限制，较大字体请在 Web 端上传')
+        if (item.truncated || !item.base64) {
+          notify('warning', 'App 端未能读取完整字体内容，大体积字体请在 Web 端上传')
           return null
         }
         blob = base64ToBlob(item.base64, item.mimeType || 'font/ttf')
@@ -1016,10 +1182,6 @@ export function usePluginHost(props: PluginHostProps) {
     } else {
       const file = await pickLocalBrowserFile('.ttf,.otf,.woff,.woff2,.ttc')
       if (!file) return null
-      if (file.size > MAX_UPLOAD_FONT_BYTES) {
-        notify('warning', '字体文件超过 25 MB 上限')
-        return null
-      }
       blob = file
       filename = file.name || 'custom.ttf'
     }
@@ -1028,7 +1190,7 @@ export function usePluginHost(props: PluginHostProps) {
     const formData = new FormData()
     formData.append('slot', slot === 'en' ? 'en' : 'zh')
     formData.append('file', blob, filename)
-    const raw = await apiPost('upload_font', formData, { timeout: 60000 })
+    const raw = await apiPost('upload_font', formData, { timeout: 300000 })
     const data = unwrapEnvelope(raw)
     haptic('success')
     notify('success', extractEnvelopeMessage(raw) || '自定义字体上传成功')
@@ -1247,6 +1409,7 @@ export function usePluginHost(props: PluginHostProps) {
   }
 
   onBeforeUnmount(() => {
+    closeFileBrowser()
     setKeepAwake(false)
     for (const controller of activeControllers) {
       try { controller.abort() } catch { /* ignore */ }
@@ -1286,6 +1449,11 @@ export function usePluginHost(props: PluginHostProps) {
     canShare,
     canSaveConfig,
     canSelectFiles,
+    canBrowseServer,
+    fileBrowserState,
+    registerFileBrowserHost,
+    closeFileBrowser,
+    confirmFileBrowser,
     canDesktopWidget,
     canEvents,
     canPreferences,
@@ -1316,6 +1484,7 @@ export function usePluginHost(props: PluginHostProps) {
     updateCapsule,
     syncDesktopWidget,
     selectHostDirectory,
+    selectHostFile,
     pickAndUploadMaterial,
     pickAndUploadFont,
     exportPresetFile,

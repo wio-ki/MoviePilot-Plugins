@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 
 from app.plugins.mediacovergenerator.style.catalog import STYLE_COUNT, style_info
 
-PLUGIN_VERSION = "3.1.0"
+PLUGIN_VERSION = "3.2.0"
 ACCENT = "#2FA97C"
 
 STATIC_STYLES = frozenset(f"static_{index}" for index in range(1, STYLE_COUNT + 1))
@@ -42,7 +42,7 @@ PAGE_TABS: List[Tuple[str, str, str]] = [
 ]
 
 TITLE_EXAMPLE = """# 按媒体库名称配置封面标题，名称需与媒体库完全一致
-# 第三行点缀色可选，仅在「点缀色」选择「从标题配置读取」时生效
+# 第三行点缀色可选
 电影:
   - 电影
   - MOVIES
@@ -103,11 +103,11 @@ def default_form_model() -> Dict[str, Any]:
         "animation_format": DEFAULT_ANIMATION_FORMAT,
         "animation_reduce_colors": "medium",
         "animation_image_count": 6,
-        "clean_images": False,
-        "clean_fonts": False,
         "save_recent_covers": True,
         "zspace_scheduled_local": False,
         "covers_history_limit_per_library": 10,
         "covers_page_history_limit": 50,
         "max_cache_mb": DEFAULT_MAX_CACHE_MB,
+        "covers_input": "",
+        "covers_output": "",
     }

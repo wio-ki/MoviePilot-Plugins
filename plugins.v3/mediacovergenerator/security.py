@@ -27,8 +27,6 @@ from app.sdk.security import (
     verify_token,
 )
 
-MAX_UPLOAD_IMAGE_BYTES = 15 * 1024 * 1024
-MAX_UPLOAD_FONT_BYTES = 25 * 1024 * 1024
 ALLOWED_FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2", ".ttc"})
 ALLOWED_IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".bmp"})
 
@@ -132,11 +130,9 @@ def resolve_safe_local_font(raw_path: str, data_path: Path, plugin_dir: Path) ->
 
 
 def validate_uploaded_image(raw: bytes, filename: str) -> Tuple[str, bytes]:
-    """校验上传的自定义素材图片大小、扩展名与真实图像内容。"""
+    """校验上传的自定义素材图片扩展名与真实图像内容（不设文件体积上限）。"""
     if not raw:
         raise ValueError("上传图片内容为空")
-    if len(raw) > MAX_UPLOAD_IMAGE_BYTES:
-        raise ValueError("图片体积超过 15 MB 上限")
     ext = Path(filename or "upload.jpg").suffix.lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
         ext = ".jpg"
@@ -149,11 +145,9 @@ def validate_uploaded_image(raw: bytes, filename: str) -> Tuple[str, bytes]:
 
 
 def validate_uploaded_font(raw: bytes, filename: str) -> Tuple[str, bytes]:
-    """校验上传的自定义字体大小、扩展名与真实 FreeType 头部。"""
+    """校验上传的自定义字体扩展名与真实 FreeType 头部（不设文件体积上限）。"""
     if not raw:
         raise ValueError("上传字体内容为空")
-    if len(raw) > MAX_UPLOAD_FONT_BYTES:
-        raise ValueError("字体文件超过 25 MB 上限")
     ext = Path(filename or "custom.ttf").suffix.lower()
     if ext not in ALLOWED_FONT_EXTENSIONS:
         raise ValueError("仅支持 .ttf、.otf、.woff、.woff2、.ttc 字体文件")

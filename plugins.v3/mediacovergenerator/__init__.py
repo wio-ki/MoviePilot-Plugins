@@ -12,9 +12,11 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hmac
 import json
 import mimetypes
+import os
 import re
 import secrets
 import shutil
@@ -33,6 +35,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response, Streamin
 from app import schemas
 from app.schemas.types import EventType
 from app.sdk import scheduler as scheduler_sdk
+from app.sdk.config import settings as sdk_settings
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.media import MediaInfo
@@ -82,6 +85,9 @@ from app.plugins.mediacovergenerator.models import (
     ApplyThemePackRequest,
     AgentPetStateData,
     AssignStylesRequest,
+    BrowseFsData,
+    BrowseFsEntry,
+    BrowseFsRootItem,
     ConfirmActionRequest,
     FileActionRequest,
     FormLibrariesData,
@@ -105,6 +111,11 @@ from app.plugins.mediacovergenerator.models import (
     UploadResultData,
 )
 from app.plugins.mediacovergenerator.orchestrator import CoverOrchestrator
+from app.plugins.mediacovergenerator.security import (
+    ALLOWED_FONT_EXTENSIONS,
+    ALLOWED_IMAGE_EXTENSIONS,
+    allowed_local_font_roots,
+)
 from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT, FontService, download_strategies
 from app.plugins.mediacovergenerator.services.media_source import (
@@ -201,8 +212,6 @@ class MediaCoverGenerator(_PluginBase):
     _covers_output = ""
     _covers_input = ""
     _preview_mode = False
-    _zh_font_url = ""
-    _en_font_url = ""
     _zh_font_path = ""
     _en_font_path = ""
     _title_config = ""
@@ -228,8 +237,6 @@ class MediaCoverGenerator(_PluginBase):
     _en_letter_spacing = None
     _title_scale = 1.0
     _resolution = "720p"
-    _custom_width = 1920
-    _custom_height = 1080
     _resolution_config: Optional[ResolutionConfig] = None
     _animation_duration = 12
     _animation_fps = 15
@@ -237,8 +244,6 @@ class MediaCoverGenerator(_PluginBase):
     _animation_format = DEFAULT_ANIMATION_FORMAT
     _animation_reduce_colors = "medium"
     _animation_image_count = 6
-    _clean_images = False
-    _clean_fonts = False
     _save_recent_covers = True
     _zspace_scheduled_local = False
     _covers_history_limit_per_library = 10
@@ -326,17 +331,6 @@ class MediaCoverGenerator(_PluginBase):
         self._library_overrides = self._load_library_overrides()
         self._rotate_styles = []
         dirty = apply_config_to_plugin(self, config)
-
-        if self._clean_images:
-            self._storage.clean_generated_images(Path(self._covers_path), self._covers_output or "")
-            self._clean_images = False
-            dirty = True
-        if self._clean_fonts:
-            self._fonts.clean_downloaded_fonts()
-            self._zh_font_path = ""
-            self._en_font_path = ""
-            self._clean_fonts = False
-            dirty = True
 
         if self._selected_servers:
             try:
@@ -898,8 +892,6 @@ class MediaCoverGenerator(_PluginBase):
             return schemas.Response(success=False, message="清理图片缓存需要显式确认")
         try:
             removed = self._storage.clean_generated_images(Path(self._covers_path), self._covers_output or "")
-            self._clean_images = False
-            self._update_config()
             self._publish_event("state_changed", {"reason": "clean_images"})
             return schemas.Response(success=True, message=f"图片缓存清理完成（{removed} 项）", data=ActionResultData())
         except Exception as error:
@@ -916,8 +908,6 @@ class MediaCoverGenerator(_PluginBase):
             removed = self._fonts.clean_downloaded_fonts()
             self._zh_font_path = ""
             self._en_font_path = ""
-            self._clean_fonts = False
-            self._update_config()
             return schemas.Response(success=True, message=f"字体缓存清理完成（{removed} 项）", data=ActionResultData())
         except Exception as error:
             logger.error(f"【MediaCoverGenerator】清理字体缓存失败: {error}", exc_info=True)
@@ -1349,6 +1339,225 @@ class MediaCoverGenerator(_PluginBase):
             logger.error(f"上传字体失败: {error}", exc_info=True)
             return schemas.Response(success=False, message=f"上传字体失败: {error}")
 
+    def api_browse_fs(
+        self,
+        path: str = "",
+        kind: str = "directory",
+        scope: str = "storage",
+        library: str = "",
+    ) -> schemas.Response[BrowseFsData]:
+        """跨端（Web 桌面 / 移动 / MoviePilot-App）管理员服务器目录与字体浏览端点。"""
+        safe_scope = scope if scope in ("font", "material", "storage") else "storage"
+        safe_kind = "file" if (kind == "file" or safe_scope == "font") else "directory"
+        lib_name = (library or "").strip()
+        raw_path = (path or "").strip()
+
+        try:
+            roots: List[BrowseFsRootItem] = []
+            seen_roots: set[str] = set()
+
+            def _add_root(label: str, candidate: Path, icon: str = "mdi-folder-outline") -> None:
+                try:
+                    resolved = candidate.expanduser().resolve()
+                except OSError:
+                    return
+                if not resolved.is_dir():
+                    return
+                key = str(resolved)
+                if key in seen_roots:
+                    return
+                seen_roots.add(key)
+                roots.append(BrowseFsRootItem(label=label, path=key, icon=icon))
+
+            if safe_scope == "font":
+                font_dir = self._fonts.font_dir
+                font_dir.mkdir(parents=True, exist_ok=True)
+                allowed_roots = allowed_local_font_roots(self.get_data_path(), self._plugin_dir)
+                _add_root("插件字体目录", font_dir, "mdi-format-font")
+                _add_root("系统字体", Path("/usr/share/fonts"), "mdi-folder-text-outline")
+                _add_root("本地系统字体", Path("/usr/local/share/fonts"), "mdi-folder-text-outline")
+                _add_root("配置目录", Path(sdk_settings.CONFIG_PATH), "mdi-cog-outline")
+
+                default_dir = font_dir.resolve()
+                target = default_dir
+                if raw_path and not raw_path.lower().startswith(("http://", "https://")):
+                    try:
+                        cand = Path(raw_path).expanduser().resolve()
+                        if cand.is_file():
+                            cand = cand.parent
+                        while not cand.is_dir() and cand.parent != cand:
+                            cand = cand.parent
+                        if cand.is_dir() and any(cand.is_relative_to(r) for r in allowed_roots):
+                            target = cand
+                    except OSError:
+                        target = default_dir
+
+                parent = target.parent if target.parent != target else None
+                if parent is not None and not any(parent.is_relative_to(r) for r in allowed_roots):
+                    parent = None
+            else:
+                custom_root = self._storage.uploaded_custom_root()
+                custom_root.mkdir(parents=True, exist_ok=True)
+                output_root = self._storage.recent_cover_output_dir(self._covers_output or "")
+                output_root.mkdir(parents=True, exist_ok=True)
+
+                default_dir = custom_root.resolve()
+                if safe_scope == "material" and lib_name:
+                    lib_dir = self._storage.library_custom_dir(lib_name, ensure=True)
+                    default_dir = lib_dir.resolve()
+                    _add_root(f"「{lib_name}」素材", lib_dir, "mdi-folder-image")
+                    _add_root("全部上传素材", custom_root, "mdi-folder-multiple-image")
+                    if self._covers_input:
+                        _add_root("全局素材目录", Path(self._covers_input), "mdi-image-multiple-outline")
+                    _add_root("根目录 /", Path("/"), "mdi-harddisk")
+                else:
+                    _add_root("上传素材目录", custom_root, "mdi-folder-image")
+                    _add_root("历史封面目录", output_root, "mdi-folder-download")
+                    if self._covers_input:
+                        _add_root("全局素材目录", Path(self._covers_input), "mdi-image-multiple-outline")
+                    _add_root("根目录 /", Path("/"), "mdi-harddisk")
+
+                target = default_dir
+                if raw_path:
+                    try:
+                        cand = Path(raw_path).expanduser().resolve()
+                        if cand.is_file():
+                            cand = cand.parent
+                        while not cand.is_dir() and cand.parent != cand:
+                            cand = cand.parent
+                        if cand.is_dir():
+                            target = cand
+                    except OSError:
+                        target = default_dir
+
+                parent = target.parent if target.parent != target else None
+
+            dir_rows: List[Tuple[str, BrowseFsEntry]] = []
+            file_rows: List[Tuple[float, str, BrowseFsEntry]] = []
+            total_dirs = 0
+            total_files = 0
+            matched_files = 0
+            preview_image_exts = ALLOWED_IMAGE_EXTENSIONS | {".gif"}
+
+            try:
+                with os.scandir(target) as it:
+                    for item in it:
+                        name = item.name
+                        if not name or name.startswith("."):
+                            continue
+                        try:
+                            is_dir = item.is_dir(follow_symlinks=True)
+                            is_file = (not is_dir) and item.is_file(follow_symlinks=True)
+                        except OSError:
+                            continue
+
+                        if is_dir:
+                            try:
+                                resolved_entry = (target / name).resolve()
+                            except OSError:
+                                continue
+                            if safe_scope == "font" and not any(
+                                resolved_entry.is_relative_to(r) for r in allowed_roots
+                            ):
+                                continue
+                            total_dirs += 1
+                            entry_path = str(resolved_entry)
+                            dir_rows.append((
+                                name.lower(),
+                                BrowseFsEntry(
+                                    name=name,
+                                    path=entry_path,
+                                    type="dir",
+                                    selectable=(safe_kind == "directory"),
+                                ),
+                            ))
+                        elif is_file:
+                            total_files += 1
+                            ext = Path(name).suffix.lower()
+                            if safe_scope == "font":
+                                if ext not in ALLOWED_FONT_EXTENSIONS:
+                                    continue
+                                try:
+                                    resolved_entry = (target / name).resolve()
+                                except OSError:
+                                    continue
+                                if not any(resolved_entry.is_relative_to(r) for r in allowed_roots):
+                                    continue
+                                is_font = True
+                                is_image = False
+                                selectable = True
+                            else:
+                                if ext not in preview_image_exts:
+                                    continue
+                                try:
+                                    resolved_entry = (target / name).resolve()
+                                except OSError:
+                                    continue
+                                is_font = False
+                                is_image = True
+                                selectable = False
+                            try:
+                                st = item.stat(follow_symlinks=True)
+                                fsize = int(st.st_size)
+                                mtime_ts = float(st.st_mtime)
+                                mtime_str = datetime.datetime.fromtimestamp(mtime_ts).strftime("%m-%d %H:%M")
+                            except OSError:
+                                fsize = 0
+                                mtime_ts = 0.0
+                                mtime_str = ""
+                            matched_files += 1
+                            entry_path = str(resolved_entry)
+                            file_rows.append((
+                                -mtime_ts,
+                                name.lower(),
+                                BrowseFsEntry(
+                                    name=name,
+                                    path=entry_path,
+                                    type="file",
+                                    size=fsize,
+                                    size_text=self._storage.format_size(fsize),
+                                    ext=ext.lstrip(".").upper(),
+                                    selectable=selectable,
+                                    is_font=is_font,
+                                    is_image=is_image,
+                                    mtime=mtime_str,
+                                ),
+                            ))
+            except PermissionError:
+                return schemas.Response(success=False, message=f"没有权限读取目录：{target}")
+            except OSError as error:
+                return schemas.Response(success=False, message=f"读取目录失败：{error}")
+
+            dir_rows.sort(key=lambda pair: pair[0])
+            file_rows.sort(key=lambda triple: (triple[0], triple[1]))
+
+            max_entries = 300
+            capped_dirs = [entry for _, entry in dir_rows[:250]]
+            remaining = max(0, max_entries - len(capped_dirs))
+            capped_files = [entry for _, _, entry in file_rows[:remaining]]
+            truncated = (len(dir_rows) > len(capped_dirs)) or (len(file_rows) > len(capped_files))
+
+            return schemas.Response(
+                success=True,
+                message="",
+                data=BrowseFsData(
+                    kind=safe_kind,
+                    scope=safe_scope,
+                    current_path=str(target),
+                    parent_path=str(parent) if parent is not None else None,
+                    can_go_up=parent is not None,
+                    roots=roots,
+                    entries=[*capped_dirs, *capped_files],
+                    dir_count=total_dirs,
+                    file_count=total_files,
+                    matched_file_count=matched_files,
+                    truncated=truncated,
+                ),
+            )
+        except Exception as error:
+            logger.error(f"浏览服务器目录失败: {error}", exc_info=True)
+            return schemas.Response(success=False, message=f"浏览目录失败: {error}")
+
     def api_set_cover_style(
         self, payload: Optional[SetCoverStyleRequest] = Body(default=None), style: str = ""
     ) -> schemas.Response[ActionResultData]:
@@ -1745,6 +1954,7 @@ class MediaCoverGenerator(_PluginBase):
                 "raw_url": self._cover_raw_url(cover) if cover else None,
                 "own_style": self._library_styles.get(key) or "",
                 "override": self._get_library_override(key),
+                "custom_material_dir": str(self._storage.library_custom_dir(library_name, ensure=True)),
             }
             if entry_dict["own_style"]:
                 own_variant, own_index = self._get_cover_style_parts(entry_dict["own_style"])
@@ -1947,7 +2157,13 @@ class MediaCoverGenerator(_PluginBase):
                         {"title": f"{entry.index:02d} {entry.name}", "value": entry.index}
                         for entry in sorted(STYLE_CATALOG, key=lambda x: x.index)
                     ],
+                    "font_dir": str(self._fonts.font_dir),
+                    "custom_dir_root": str(self._storage.uploaded_custom_root()),
+                    "output_dir_root": str(self._storage.recent_cover_output_dir(self._covers_output or "")),
                 })
+                self._fonts.font_dir.mkdir(parents=True, exist_ok=True)
+                self._storage.uploaded_custom_root().mkdir(parents=True, exist_ok=True)
+                self._storage.recent_cover_output_dir(self._covers_output or "").mkdir(parents=True, exist_ok=True)
                 if include_config:
                     data["saved_config"] = self.get_config(self._instance_id()) or {}
                     data["default_model"] = default_form_model()
