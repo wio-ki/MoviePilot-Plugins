@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Tuple
 
 from app.plugins.mediacovergenerator.style.catalog import STYLE_COUNT, style_info
 
-PLUGIN_VERSION = "3.3.0"
+PLUGIN_VERSION = "3.4.0"
 ACCENT = "#2FA97C"
 
 STATIC_STYLES = frozenset(f"static_{index}" for index in range(1, STYLE_COUNT + 1))
@@ -29,6 +29,8 @@ PREVIEW_SIZE = (480, 270)
 LIVE_PREVIEW_SIZE = (640, 360)
 LIBRARY_CACHE_SECONDS = 120
 DEFAULT_MAX_CACHE_MB = 256
+MIN_MONITOR_DELAY_SECONDS = 5
+MONITOR_PENDING_MAX = 64
 
 VALID_SORT_OVERRIDES = frozenset({"", "Random", "DateCreated", "PremiereDate"})
 ONCE_JOB_UPDATE = "update_once"
@@ -64,11 +66,11 @@ def default_form_model() -> Dict[str, Any]:
     """返回 V3 配置页默认数据结构。"""
     return {
         "enabled": True,
-        "update_now": False,
         "transfer_monitor": True,
         "notify": False,
         "cron": "",
         "rotate_style": False,
+        "rotate_cron": "",
         "rotate_styles": [],
         "delay": 60,
         "selected_servers": [],

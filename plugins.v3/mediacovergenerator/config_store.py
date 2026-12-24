@@ -20,6 +20,7 @@ from app.plugins.mediacovergenerator.constants import (
     DEFAULT_ANIMATION_FORMAT,
     DEFAULT_ANIMATION_RESOLUTION,
     DEFAULT_MAX_CACHE_MB,
+    MIN_MONITOR_DELAY_SECONDS,
     PLUGIN_VERSION,
     STATIC_STYLES,
     STYLE_COUNT,
@@ -34,6 +35,7 @@ EXPORTABLE_CONFIG_KEYS = (
     "notify",
     "cron",
     "rotate_style",
+    "rotate_cron",
     "rotate_styles",
     "delay",
     "sort_by",
@@ -229,13 +231,15 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
 
     if config:
         plugin._enabled = bool(cfg.get("enabled", False))
-        plugin._update_now = bool(cfg.get("update_now", False))
         plugin._transfer_monitor = bool(cfg.get("transfer_monitor", True))
         plugin._notify = bool(cfg.get("notify", False))
-        plugin._cron = cfg.get("cron") or ""
+        plugin._cron = str(cfg.get("cron") or "").strip()
         plugin._rotate_style = bool(cfg.get("rotate_style", False))
+        plugin._rotate_cron = str(cfg.get("rotate_cron") or "").strip()
         plugin._rotate_styles = sanitize_rotate_styles(cfg.get("rotate_styles"))
-        plugin._delay = clamp_value(to_number(cfg.get("delay"), 60, int), 0, 3600, 60, "delay", int)
+        plugin._delay = clamp_value(
+            to_number(cfg.get("delay"), 60, int), MIN_MONITOR_DELAY_SECONDS, 3600, 60, "delay", int
+        )
         plugin._selected_servers = list(cfg.get("selected_servers") or [])
         plugin._include_libraries = list(cfg.get("include_libraries") or [])
         plugin._sort_by = cfg.get("sort_by") or "Random"
@@ -340,6 +344,7 @@ def apply_config_to_plugin(plugin: Any, config: Optional[dict]) -> bool:
 
         # 对历史配置里遗留的旧字段做一次性清洗
         legacy_keys = (
+            "update_now",
             "style_naming_v2",
             "covers_v3",
             "pet_enabled",
@@ -365,13 +370,13 @@ def serialize_plugin_config(plugin: Any) -> Dict[str, Any]:
     )
     return {
         "enabled": bool(plugin._enabled),
-        "update_now": bool(plugin._update_now),
         "transfer_monitor": bool(plugin._transfer_monitor),
         "notify": bool(plugin._notify),
-        "cron": plugin._cron or "",
+        "cron": str(plugin._cron or "").strip(),
         "rotate_style": bool(plugin._rotate_style),
+        "rotate_cron": str(getattr(plugin, "_rotate_cron", "") or "").strip(),
         "rotate_styles": sanitize_rotate_styles(getattr(plugin, "_rotate_styles", None)),
-        "delay": int(plugin._delay or 60),
+        "delay": max(MIN_MONITOR_DELAY_SECONDS, int(plugin._delay or 60)),
         "selected_servers": list(plugin._selected_servers or []),
         "include_libraries": list(plugin._include_libraries or []),
         "all_libraries": list(plugin._all_libraries or []),

@@ -1,5 +1,6 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
+import RotateStyleEditor from './RotateStyleEditor.vue'
 
 const props = defineProps({
   libraries: { type: Array, required: true },
@@ -108,25 +109,12 @@ function styleShortName(index) {
   return `${String(num).padStart(2, '0')} ${entry ? entry.name : `风格 ${num}`}`
 }
 
-const rotateStyleOptions = computed(() =>
+const rotateStyleCatalog = computed(() =>
   (props.state?.styles || []).map(entry => ({
-    title: `${String(entry.index).padStart(2, '0')} ${entry.name}`,
-    value: Number(entry.index),
+    index: Number(entry.index),
+    name: entry.name,
   })),
 )
-
-function addRotateStyle(event) {
-  const num = Number(event?.target?.value)
-  if (Number.isInteger(num) && num >= 1 && !form.rotate_styles.includes(num)) {
-    form.rotate_styles.push(num)
-    props.host.haptic('light')
-  }
-  if (event?.target) event.target.value = ''
-}
-
-function removeRotateStyle(index) {
-  form.rotate_styles = form.rotate_styles.filter(n => n !== index)
-}
 
 function movePinToFront(index) {
   if (index <= 0 || index >= form.pinned_items.length) return
@@ -216,7 +204,7 @@ async function uploadForLibrary(lib) {
             所有媒体库都跟随默认风格「{{ formatStyleLabel(state.style_index, state.style_variant) }}」。
           </template>
           <template v-if="state.rotate_style">
-            {{ state.cron ? ' 定时轮换已开启：每次定时更新各换下一款。' : ' 定时轮换已打开，但尚未设置 Cron 表达式。' }}
+            {{ state.rotate_cron ? ' 定时轮换已开启：到期将按设定顺序切换风格并更新封面。' : ' 定时轮换已打开，但尚未设置定时轮换风格 Cron 表达式。' }}
           </template>
         </div>
         <div class="mcg-banner-actions">
@@ -381,12 +369,12 @@ async function uploadForLibrary(lib) {
                   <span>排除 {{ lib.override.excluded_items.length }}</span>
                 </span>
                 <span
-                  v-if="lib.override?.rotate_styles?.length"
+                  v-if="state.rotate_style && lib.override?.rotate_styles?.length"
                   class="mcg-chip mcg-chip--accent"
                   :title="`独立轮换：${lib.override.rotate_styles.map(styleShortName).join(' → ')}`"
                 >
                   <VIcon icon="mdi-autorenew" size="12" aria-hidden="true" />
-                  <span>轮换 {{ lib.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('/') }}</span>
+                  <span>轮换 {{ lib.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('→') }}</span>
                 </span>
               </div>
             </div>
@@ -537,25 +525,6 @@ async function uploadForLibrary(lib) {
                     </button>
                   </div>
                 </VCol>
-                <VCol cols="12">
-                  <VSelect
-                    v-model="form.rotate_styles"
-                    label="独立轮换风格（留空跟随全局）"
-                    :items="rotateStyleOptions"
-                    multiple
-                    clearable
-                    density="compact"
-                    variant="outlined"
-                    :color="host.accentColor"
-                    :menu-props="host.selectMenuProps.value"
-                    :list-props="host.selectListProps.value"
-                    hide-details
-                  >
-                    <template #selection="{ index }">
-                      <span v-if="index === 0" class="mcg-app-select-count">已选 {{ form.rotate_styles.length }} 款</span>
-                    </template>
-                  </VSelect>
-                </VCol>
               </VRow>
             </template>
 
@@ -654,43 +623,21 @@ async function uploadForLibrary(lib) {
               </div>
             </template>
 
-            <!-- 轻量单库控图与独立轮换：状态展示 + 咔嗒 AI 托管入口 -->
-            <div class="mcg-kada-pin-bar">
-              <div v-if="!host.isAppRuntime.value" class="mcg-pin-list">
-                <span class="mcg-pin-label">独立轮换：</span>
-                <span
-                  v-for="idx in form.rotate_styles"
-                  :key="idx"
-                  class="mcg-chip mcg-chip--accent mcg-pin-chip"
-                >
-                  <span>{{ styleShortName(idx) }}</span>
-                  <button type="button" class="mcg-chip-x" title="移出本库轮换" @click="removeRotateStyle(idx)">×</button>
-                </span>
-                <span v-if="!form.rotate_styles.length" class="mcg-section-note">跟随全局</span>
-                <select
-                  class="mcg-ai-chip"
-                  aria-label="为本库添加轮换风格"
-                  @change="addRotateStyle"
-                >
-                  <option value="">+ 添加风格</option>
-                  <option
-                    v-for="entry in (state.styles || []).filter(s => !form.rotate_styles.includes(Number(s.index)))"
-                    :key="entry.index"
-                    :value="entry.index"
-                  >
-                    {{ String(entry.index).padStart(2, '0') }} {{ entry.name }}
-                  </option>
-                </select>
-                <button
-                  v-if="form.rotate_styles.length"
-                  type="button"
-                  class="mcg-ai-chip"
-                  @click="form.rotate_styles = []"
-                >
-                  恢复全局
-                </button>
-              </div>
+            <!-- 仅在设置-基础开启「定时轮换风格」后显示单库独立轮换风格配置（全端统一有序添加） -->
+            <div v-if="state.rotate_style" class="mcg-override-rotate">
+              <RotateStyleEditor
+                v-model="form.rotate_styles"
+                :styles="rotateStyleCatalog"
+                :current-style-index="lib.own_style && lib.own_index ? Number(lib.own_index) : Number(state.style_index || 1)"
+                :host="host"
+                title="独立轮换风格"
+                empty-note="未添加时跟随全局轮换顺序；点「添加风格」即可从本库当前风格起按任意顺序循环轮换"
+                compact
+              />
+            </div>
 
+            <!-- 轻量单库控图：状态展示 + 咔嗒 AI 托管入口 -->
+            <div class="mcg-kada-pin-bar">
               <div v-if="form.pinned_items.length" class="mcg-pin-list">
                 <span class="mcg-pin-label">已钉选代表作：</span>
                 <span v-for="(item, pIdx) in form.pinned_items" :key="item.id" class="mcg-chip mcg-chip--accent mcg-pin-chip">

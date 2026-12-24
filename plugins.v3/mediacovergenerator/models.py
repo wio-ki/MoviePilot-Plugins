@@ -358,6 +358,7 @@ class StateData(BaseModel):
     asset_base: Optional[str] = None
     static_asset_base: Optional[str] = None
     rotate_style: Optional[bool] = None
+    rotate_cron: Optional[str] = None
     rotate_styles: Optional[List[int]] = None
     cron: Optional[str] = None
     anonymous: Optional[bool] = None
@@ -442,6 +443,7 @@ class LibraryFormOptionItem(BaseModel):
     server: str
     name: str
     template: str = ""
+    has_builtin_template: bool = True
 
 
 class FormMetaData(BaseModel):

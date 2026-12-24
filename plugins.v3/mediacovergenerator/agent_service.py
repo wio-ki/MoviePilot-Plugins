@@ -42,9 +42,9 @@ class AgentBusinessService:
     def _format_rotate_pool(pool: List[int]) -> str:
         clean = sanitize_rotate_styles(pool)
         if not clean:
-            return f"全量 {STYLE_COUNT} 款（01-{STYLE_COUNT:02d}）"
-        labels = "、".join(f"{idx:02d} {style_info(idx).name}" for idx in clean)
-        return f"自选 {len(clean)} 款（{labels}）"
+            return f"默认顺序循环（01-{STYLE_COUNT:02d}）"
+        labels = " → ".join(f"{idx:02d} {style_info(idx).name}" for idx in clean)
+        return f"按序 {len(clean)} 款（{labels}）"
 
     @staticmethod
     def _parse_rotate_styles_input(raw: Any) -> Tuple[Optional[List[int]], Optional[str]]:
@@ -133,9 +133,10 @@ class AgentBusinessService:
             if isinstance(ov, dict) and sanitize_rotate_styles(ov.get("rotate_styles"))
         )
         custom_lib_suffix = f"，另有 {custom_rotate_libs} 个库设了独立轮换池" if custom_rotate_libs else ""
+        rotate_cron = str(getattr(p, "_rotate_cron", "") or "").strip()
         rotate_summary = (
-            f"{'已开启' if p._rotate_style else '未开启'}（全局：{self._format_rotate_pool(rotate_pool)}{custom_lib_suffix}）"
-            if (p._rotate_style or rotate_pool or custom_rotate_libs)
+            f"已开启（计划：{rotate_cron or '未设 Cron'}；全局：{self._format_rotate_pool(rotate_pool)}{custom_lib_suffix}）"
+            if p._rotate_style
             else "未开启"
         )
         lines = [
@@ -171,7 +172,7 @@ class AgentBusinessService:
                 if ov["custom_dir"]:
                     flags.append(f"素材目录={ov['custom_dir']}")
                 if ov.get("rotate_styles"):
-                    lib_pool_str = "、".join(f"{idx:02d} {style_info(idx).name}" for idx in ov["rotate_styles"])
+                    lib_pool_str = " → ".join(f"{idx:02d} {style_info(idx).name}" for idx in ov["rotate_styles"])
                     flags.append(f"独立轮换={lib_pool_str}")
                 flag_str = f" [{'、'.join(flags)}]" if flags else ""
                 lib_type = str(item.get("type") or "").strip().lower()
@@ -190,7 +191,7 @@ class AgentBusinessService:
             avail_servers = [cfg.name for cfg in p._server_configs()] if hasattr(p, "_server_configs") else []
             lines.extend([
                 "\n当前完整配置：",
-                f"- 基础：AI视觉审美选图={'开' if getattr(p, '_ai_aesthetic', False) else '关'} | 已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'} | 轮换范围={self._format_rotate_pool(rotate_pool)} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
+                f"- 基础：AI视觉审美选图={'开' if getattr(p, '_ai_aesthetic', False) else '关'} | 已选服务器={p._selected_servers or '无'}（可用：{avail_servers or '无'}） | 定时更新现有封面Cron={p._cron or '未设置'} | 定时轮换风格={'开' if p._rotate_style else '关'}(Cron={rotate_cron or '未设置'}) | 全库轮换顺序={self._format_rotate_pool(rotate_pool)} | 入库监控={'开' if p._transfer_monitor else '关'}(延迟{p._delay}s) | 完成通知={'开' if p._notify else '关'} | 全局排序={p._sort_by} | 极空间定时仅本地={'开' if p._zspace_scheduled_local else '关'}",
                 f"- 纳入批量库：{p._include_libraries or '全部启用媒体库'}",
                 f"- 外观：静态分辨率={p._resolution} | 优先主图={p._use_primary} | 模糊半径={p._blur_size} | 色彩融合={p._color_ratio} | 点缀色模式={p._bg_color_mode}({p._custom_bg_color or '默认'})",
                 f"- 字体排版：中文预设={p._zh_font_preset} | 英文预设={p._en_font_preset} | 自定义中/英={p._zh_font_custom or '无'}/{p._en_font_custom or '无'} | 缩放={p._title_scale} | 字号中/英={p._zh_font_size}/{p._en_font_size} | 偏移={p._zh_font_offset} | 行距={p._title_spacing}/{p._en_line_spacing} | 字距={p._zh_letter_spacing}/{p._en_letter_spacing}",
@@ -529,13 +530,27 @@ class AgentBusinessService:
                 try:
                     CronTrigger.from_crontab(cron_val)
                 except (TypeError, ValueError) as error:
-                    return f"Cron 表达式「{cron_val}」无效：{error}（需为 5 段：分 时 日 月 周）"
+                    return f"定时更新现有封面 Cron 表达式「{cron_val}」无效：{error}（需为 5 段：分 时 日 月 周）"
             p._cron = cron_val
             need_scheduler_refresh = True
-            changes.append(f"定时更新Cron={cron_val or '已清除'}")
+            changes.append(f"定时更新现有封面Cron={cron_val or '已清除'}")
         if "rotate_style" in updates:
             p._rotate_style = bool(updates["rotate_style"])
+            need_scheduler_refresh = True
             changes.append(f"定时轮换风格={'开' if p._rotate_style else '关'}")
+        if "rotate_cron" in updates:
+            rotate_cron_val = str(updates["rotate_cron"] or "").strip()
+            if rotate_cron_val:
+                try:
+                    CronTrigger.from_crontab(rotate_cron_val)
+                except (TypeError, ValueError) as error:
+                    return f"定时轮换风格 Cron 表达式「{rotate_cron_val}」无效：{error}（需为 5 段：分 时 日 月 周）"
+            p._rotate_cron = rotate_cron_val
+            need_scheduler_refresh = True
+            changes.append(f"定时轮换风格Cron={rotate_cron_val or '已清除'}")
+            if rotate_cron_val and "rotate_style" not in updates and not p._rotate_style:
+                p._rotate_style = True
+                changes.append("定时轮换风格=开（已自动开启）")
         if "rotate_styles" in updates:
             parsed_pool, err = self._parse_rotate_styles_input(updates["rotate_styles"])
             if err:
@@ -552,8 +567,8 @@ class AgentBusinessService:
                 return err
             changes.extend(lib_notices)
         if "delay" in updates:
-            p._delay = max(0, min(3600, int(updates["delay"])))
-            changes.append(f"入库延迟={p._delay}秒")
+            p._delay = max(5, min(3600, int(updates["delay"])))
+            changes.append(f"入库更新延迟={p._delay}秒")
         if "selected_servers" in updates:
             raw_servers = updates["selected_servers"]
             if not isinstance(raw_servers, list):

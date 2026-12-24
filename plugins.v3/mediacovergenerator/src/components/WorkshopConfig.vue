@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, watch } from 'vue'
 import { unwrapEnvelope, usePluginHost } from '../utils/host'
 import { scheduleBackground } from '../utils/background'
+import RotateStyleEditor from './RotateStyleEditor.vue'
 import ServerFileBrowserModal from './ServerFileBrowserModal.vue'
 import WaveLoader from './WaveLoader.vue'
 
@@ -25,12 +26,15 @@ const host = usePluginHost(props)
 
 const ACCENT = host.accentColor
 const SWITCH_COLOR = 'var(--mcg-switch, #5E6D55)'
-// App 端窄胶囊多选框收起态不展示会被截断的 chip 列表，仅用动态插槽显示单行「已选 N 项」；Web 端保持原生 chips 渲染
-const appSelectionSlot = computed(() => (host.isAppRuntime.value ? 'selection' : '__mcg_web_default'))
+// 多端多选下拉框收起态统一展示单行「已选 N 项」，仅在下拉面板中勾选明细，避免多选后撑高拉长输入框
+function formatSelectedSummary(values, items) {
+  if (!Array.isArray(values) || !values.length) return ''
+  const map = new Map((Array.isArray(items) ? items : []).map(item => [item?.value, item?.title ?? String(item?.value ?? '')]))
+  return values.map(v => map.get(v) ?? String(v)).join('、')
+}
 
 const CONFIG_TABS = [
   { key: 'basic', label: '基础', icon: 'mdi-tune-variant' },
-  { key: 'style', label: '风格', icon: 'mdi-palette-swatch-outline' },
   { key: 'title', label: '标题', icon: 'mdi-format-title' },
   { key: 'typography', label: '字体排版', icon: 'mdi-format-font' },
   { key: 'motion', label: '动图设置', icon: 'mdi-play-box-multiple-outline' },
@@ -38,18 +42,17 @@ const CONFIG_TABS = [
 ]
 
 const PANEL_LOADERS = {
-  style: () => import('./ConfigStyle.vue'),
   title: () => import('./ConfigTitle.vue'),
   typography: () => import('./ConfigTypography.vue'),
   motion: () => import('./ConfigMotion.vue'),
   storage: () => import('./ConfigStorage.vue'),
 }
-const METADATA_PANELS = new Set(['style', 'title', 'typography'])
+const METADATA_PANELS = new Set(['title', 'typography'])
 
 const CRON_PRESETS = [
-  { label: '每天 03:00', value: '0 3 * * *' },
-  { label: '每周一 03:00', value: '0 3 * * 1' },
-  { label: '每 6 小时', value: '0 */6 * * *' },
+  { label: '每半小时', value: '*/30 * * * *' },
+  { label: '每1小时', value: '0 * * * *' },
+  { label: '每天03:00', value: '0 3 * * *' },
   { label: '清空', value: '' },
 ]
 
@@ -118,13 +121,13 @@ const meta = ref({
 
 const draft = reactive({
   enabled: true,
-  update_now: false,
   transfer_monitor: true,
   notify: false,
   cron: '',
   rotate_style: false,
+  rotate_cron: '',
   rotate_styles: [],
-  delay: 60,
+  delay: '',
   selected_servers: [],
   include_libraries: [],
   sort_by: 'Random',
@@ -202,6 +205,14 @@ function hydrateDraft(sourceConfig) {
   if (draft.bg_color_mode === 'config') {
     draft.bg_color_mode = 'auto'
   }
+  const rawDelay = merged.delay
+  const delayNum = Number(rawDelay)
+  draft.delay = (
+    rawDelay === '' || rawDelay === null || rawDelay === undefined
+    || !Number.isFinite(delayNum) || Math.trunc(delayNum) === 60
+  )
+    ? ''
+    : Math.max(5, Math.min(3600, Math.trunc(delayNum)))
   draft.include_libraries = Array.isArray(draft.include_libraries) ? [...draft.include_libraries] : []
   draft.rotate_styles = normalizeRotateStyles(draft.rotate_styles)
   if (!draft.cover_style_variant || !['animated', 'static'].includes(draft.cover_style_variant)) {
@@ -215,7 +226,6 @@ function hydrateDraft(sourceConfig) {
 const selectedStyleIndex = computed(() => parseStyleIndex(draft.cover_style_base, draft.cover_style))
 const libraryKey = computed(() => JSON.stringify([...draft.selected_servers].sort()))
 const panelProps = computed(() => ({
-  style: { draft, meta: meta.value, host, selectedStyleIndex: selectedStyleIndex.value, selectStyleIndex, setStyleVariant },
   title: { draft, meta: meta.value, host, loadingLibraries: loadingLibraries.value, librariesError: librariesError.value, handleTitleTemplate },
   typography: { draft, meta: meta.value, host },
   motion: { draft, host },
@@ -233,35 +243,48 @@ const librarySelectItems = computed(() => {
   return [...items, ...draft.include_libraries.filter(value => !known.has(value)).map(value => ({ title: value, value }))]
 })
 
-const rotateStyleSelectItems = computed(() => {
+const rotateStyleCatalog = computed(() => {
   if (Array.isArray(meta.value.style_options) && meta.value.style_options.length) {
-    return meta.value.style_options
+    return meta.value.style_options.map(opt => {
+      const idx = Number(opt.value)
+      const name = String(opt.title || '').replace(/^\d{1,2}\s+/, '').trim() || `风格 ${idx}`
+      return { index: idx, name, title: opt.title }
+    })
   }
   if (Array.isArray(meta.value.styles) && meta.value.styles.length) {
     return meta.value.styles.map(entry => ({
+      index: Number(entry.index),
+      name: entry.name,
       title: `${String(entry.index).padStart(2, '0')} ${entry.name}`,
-      value: Number(entry.index),
     }))
   }
   const count = Number(meta.value.style_count || 16)
   return Array.from({ length: count }, (_, idx) => ({
+    index: idx + 1,
+    name: `风格 ${idx + 1}`,
     title: `${String(idx + 1).padStart(2, '0')} 风格 ${idx + 1}`,
-    value: idx + 1,
   }))
 })
 
-const cronError = computed(() => {
-  const value = String(draft.cron || '').trim()
+function validateCronExpr(raw, label) {
+  const value = String(raw || '').trim()
   if (!value) return ''
   const parts = value.split(/\s+/)
-  if (parts.length !== 5) return 'Cron 表达式需为 5 段（分 时 日 月 周），例如 0 3 * * *'
+  if (parts.length !== 5) return `${label} Cron 表达式需为 5 段（分 时 日 月 周），例如 0 3 * * *`
   return ''
-})
+}
 
-const updateNowHint = computed(() => {
-  if (!draft.enabled) return '需同时开启「启用插件」，保存后才会立即更新'
-  if (!draft.selected_servers.length) return '需先选择至少一个媒体服务器，保存后才会立即更新'
-  return '保存后在后台更新全部媒体库封面，触发后自动关闭'
+const cronError = computed(() => validateCronExpr(draft.cron, '定时更新现有封面'))
+const rotateCronError = computed(() => (draft.rotate_style ? validateCronExpr(draft.rotate_cron, '定时轮换风格') : ''))
+const delayError = computed(() => {
+  if (!draft.transfer_monitor) return ''
+  const raw = draft.delay
+  if (raw === '' || raw === null || raw === undefined) return ''
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num < 5 || num > 3600) {
+    return '延迟范围需为 5–3600 秒（留空默认 60 秒）'
+  }
+  return ''
 })
 
 const aiAestheticHint = computed(() => {
@@ -277,22 +300,23 @@ const aiAestheticHint = computed(() => {
   return '借助 MoviePilot 多模态 AI 辅助选图，二次命中缓存不消耗token；无视觉 AI 时自动回退本地算法'
 })
 
-function selectStyleIndex(index) {
-  draft.cover_style_base = `static_${index}`
-  draft.cover_style = `${draft.cover_style_variant}_${index}`
-  host.haptic('light')
-}
-
-function setStyleVariant(variant) {
-  draft.cover_style_variant = variant === 'static' ? 'static' : 'animated'
-  draft.cover_style = `${draft.cover_style_variant}_${selectedStyleIndex.value}`
-  host.haptic('light')
-}
-
 function fillTitleFromLibraries() {
+  if (!draft.selected_servers.length) {
+    host.notify('info', '请先在「基础」页选择媒体服务器')
+    return
+  }
+  if (!filteredLibraryItems.value.length) {
+    host.notify('info', '未获取到媒体库，请检查媒体服务器连接')
+    return
+  }
   const lines = draft.title_config.trimEnd().split(/\r?\n/)
   const known = new Set()
-  const byName = new Map(filteredLibraryItems.value.map(library => [library.name, library]))
+  const byName = new Map()
+  for (const library of filteredLibraryItems.value) {
+    if (library.has_builtin_template !== false && library.template && !byName.has(library.name)) {
+      byName.set(library.name, library)
+    }
+  }
   let filled = 0
   for (const [index, line] of lines.entries()) {
     const match = line.match(/^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#:][^:：]*?)\s*[:：](?:\s|$)/)
@@ -311,17 +335,36 @@ function fillTitleFromLibraries() {
     }
   }
   const blocks = []
+  const unmatchedNames = new Set()
   for (const library of filteredLibraryItems.value) {
-    if (!library.template || known.has(library.name)) continue
+    const name = String(library.name || '').trim()
+    if (!name || known.has(name)) continue
+    if (library.has_builtin_template === false || !library.template) {
+      unmatchedNames.add(name)
+      continue
+    }
     blocks.push(library.template.trimEnd())
-    known.add(library.name)
+    known.add(name)
   }
-  if (!blocks.length && !filled) {
-    host.notify('info', '没有需要补充的媒体库；请先选择服务器')
+  const generatedCount = blocks.length + filled
+  const unmatchedCount = unmatchedNames.size
+  if (!generatedCount) {
+    host.notify(
+      'info',
+      unmatchedCount
+        ? `已匹配的内置模板均已生成；另有 ${unmatchedCount} 个未收录媒体库可在上方点击添加`
+        : '全部媒体库均已配置，无需重复生成',
+    )
     return
   }
   draft.title_config = [lines.join('\n'), ...blocks].filter(Boolean).join('\n\n') + '\n'
   host.haptic('light')
+  host.notify(
+    'success',
+    unmatchedCount
+      ? `已按内置模板生成 ${generatedCount} 个媒体库；另有 ${unmatchedCount} 个未收录媒体库可在上方点击添加`
+      : `已按内置模板生成 ${generatedCount} 个媒体库`,
+  )
 }
 
 function toOptionalNumber(value) {
@@ -344,7 +387,8 @@ function buildCompleteConfig() {
     ...(persistedConfig.value || props.initialConfig || {}),
     ...draft,
     cron: String(draft.cron || '').trim(),
-    delay: Math.max(0, Math.trunc(toNumberWithDefault(draft.delay, 60))),
+    rotate_cron: String(draft.rotate_cron || '').trim(),
+    delay: Math.max(5, Math.min(3600, Math.trunc(toNumberWithDefault(draft.delay, 60)))),
     blur_size: Math.max(0, Math.trunc(toNumberWithDefault(draft.blur_size, 50))),
     color_ratio: Math.min(1, Math.max(0, toNumberWithDefault(draft.color_ratio, 0.8))),
     title_scale: Math.max(0.1, toNumberWithDefault(draft.title_scale, 1.0)),
@@ -368,6 +412,7 @@ function buildCompleteConfig() {
     normalized[key] = toOptionalNumber(draft[key])
   }
   for (const legacyKey of [
+    'update_now',
     'pet_enabled',
     'zh_font_url',
     'en_font_url',
@@ -387,9 +432,8 @@ function buildCompleteConfig() {
 
 function markSaved(savedCfg, noticeText = '已保存设置') {
   if (savedCfg && typeof savedCfg === 'object') {
-    persistedConfig.value = { ...savedCfg, update_now: false }
+    persistedConfig.value = { ...savedCfg }
   }
-  draft.update_now = false
   localSaveError.value = ''
   savedNotice.value = noticeText
   clearTimeout(savedNoticeTimer)
@@ -400,20 +444,14 @@ function markSaved(savedCfg, noticeText = '已保存设置') {
 
 async function handleSave() {
   if (effectiveSaving.value || !persistedConfig.value) return
-  if (cronError.value) {
+  const firstBasicError = delayError.value || cronError.value || rotateCronError.value
+  if (firstBasicError) {
     activeTab.value = 'basic'
     host.haptic('error')
-    host.notify('warning', cronError.value)
+    host.notify('warning', firstBasicError)
     return
   }
   const complete = buildCompleteConfig()
-  if (complete.update_now) {
-    if (!complete.enabled) {
-      host.notify('warning', '插件未启用，本次保存不会触发立即更新')
-    } else if (!complete.selected_servers.length) {
-      host.notify('warning', '未选择媒体服务器，本次保存无法触发立即更新')
-    }
-  }
   host.emitAgent('mcg.config.saved', { enabled: complete.enabled, cover_style: complete.cover_style })
   // 内联模式交由 WorkshopPage.saveSettings 直接保存并停留在设置页；
   // 独立弹窗模式（Config.vue）在宿主支持 api.put 时直接通过 host.saveConfig 保存，避免触发宿主 emit('save') 自动关闭插件页面
@@ -421,14 +459,10 @@ async function handleSave() {
     localSaving.value = true
     localSaveError.value = ''
     savedNotice.value = ''
-    const willTriggerUpdate = Boolean(
-      complete.update_now && complete.enabled && Array.isArray(complete.selected_servers) && complete.selected_servers.length,
-    )
     try {
       unwrapEnvelope(await host.saveConfig(complete))
       if (disposed) return
-      const msg = willTriggerUpdate ? '已保存设置，正在后台启动封面更新' : '已保存设置'
-      if (willTriggerUpdate) host.haptic('medium')
+      const msg = '已保存设置'
       host.notify('success', msg)
       markSaved(complete, msg)
     } catch (error) {
@@ -552,6 +586,9 @@ async function loadActivePanel() {
   const tab = activeTab.value
   panelError.value = false
   if (tab === 'basic' || !persistedConfig.value) return
+  if (tab === 'title') {
+    void loadLibraries()
+  }
   try {
     await Promise.all([loadPanel(tab), METADATA_PANELS.has(tab) && loadAdvancedMetadata()])
   } catch {
@@ -716,7 +753,7 @@ onMounted(() => {
       <div class="mcg-banner-text">{{ savedNotice }}</div>
     </div>
 
-    <!-- 6 页签（就绪后展示，加载过渡期仅保留居中墨绿四点动画） -->
+    <!-- 5 页签（就绪后展示，加载过渡期仅保留居中墨绿四点动画） -->
     <nav v-if="persistedConfig" class="mcg-nav-tabs" role="tablist" aria-label="设置分类">
       <button
         v-for="tab in CONFIG_TABS"
@@ -758,15 +795,6 @@ onMounted(() => {
             </VCol>
             <VCol cols="12" sm="6" md="4">
               <VSwitch
-                v-model="draft.transfer_monitor"
-                label="入库后自动更新"
-                hint="媒体入库后刷新其所在媒体库的封面"
-                persistent-hint
-                :color="SWITCH_COLOR"
-              />
-            </VCol>
-            <VCol cols="12" sm="6" md="4">
-              <VSwitch
                 v-model="draft.notify"
                 label="任务完成时通知"
                 hint="手动或定时任务结束后发送消息"
@@ -774,34 +802,39 @@ onMounted(() => {
                 :color="SWITCH_COLOR"
               />
             </VCol>
-            <VCol cols="12" sm="6" md="4">
+            <VCol cols="12" md="6">
               <VSwitch
-                v-model="draft.update_now"
-                label="保存后立即更新一次"
-                :hint="updateNowHint"
+                v-model="draft.transfer_monitor"
+                label="入库后自动更新"
+                hint="媒体入库后延迟刷新所在媒体库封面，批量入库会自动合并防抖"
                 persistent-hint
                 :color="SWITCH_COLOR"
               />
             </VCol>
-            <VCol cols="12" sm="6" md="4">
+            <VCol v-if="draft.transfer_monitor" cols="12" md="6">
               <VTextField
                 v-model="draft.delay"
-                label="入库后等待（秒）"
-                hint="等待媒体服务器扫描完成，多次入库会合并处理"
-                persistent-hint
+                label="入库更新延迟（默认 60 秒）"
+                placeholder="60"
                 type="number"
-                min="0"
+                min="5"
+                max="3600"
+                :error-messages="delayError"
                 prepend-inner-icon="mdi-timer-sand"
                 density="comfortable"
                 variant="outlined"
+                clearable
+                hide-details="auto"
                 :color="ACCENT"
               />
             </VCol>
-            <VCol cols="12" md="4">
+            <VCol cols="12" md="6">
               <VTextField
                 v-model="draft.cron"
-                label="定时更新（5 位 Cron）"
+                label="定时更新现有封面（5 位 Cron）"
                 placeholder="例如 0 3 * * *，留空不启用"
+                hint="仅按当前风格重新选图更新封面，不会切换风格"
+                persistent-hint
                 :error-messages="cronError"
                 prepend-inner-icon="mdi-clock-outline"
                 density="comfortable"
@@ -812,7 +845,7 @@ onMounted(() => {
               <div class="mcg-cron-presets">
                 <button
                   v-for="preset in CRON_PRESETS"
-                  :key="preset.label"
+                  :key="`cover-${preset.label}`"
                   type="button"
                   class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
                   @click="draft.cron = preset.value"
@@ -825,35 +858,50 @@ onMounted(() => {
               <VSwitch
                 v-model="draft.rotate_style"
                 label="定时轮换风格"
-                :hint="draft.rotate_styles.length
-                  ? `每次定时更新，将在已选的 ${draft.rotate_styles.length} 款风格之间循环`
-                  : `每次定时更新，默认风格与单独设置的媒体库各换下一款，${meta.style_count || 16} 款循环`"
+                :hint="draft.rotate_style
+                  ? (draft.rotate_styles.length
+                    ? `按自定义顺序（${draft.rotate_styles.length} 款）定时轮换风格并生成封面`
+                    : `未指定顺序时，默认风格与各独享库按 01–${meta.style_count || 16} 依次循环轮换`)
+                  : '开启后可配置定时轮换计划、全库统一轮换顺序及各媒体库独立轮换顺序'"
                 persistent-hint
                 :color="SWITCH_COLOR"
               />
             </VCol>
-            <VCol v-if="draft.rotate_style || draft.rotate_styles.length" cols="12" md="6">
-              <VSelect
-                v-model="draft.rotate_styles"
-                label="轮换风格范围"
-                :items="rotateStyleSelectItems"
-                :hint="`留空则全部 ${meta.style_count || 16} 款循环；可自由多选，也可让「咔嗒」AI 一句话配置`"
+            <VCol v-if="draft.rotate_style" cols="12" md="6">
+              <VTextField
+                v-model="draft.rotate_cron"
+                label="定时轮换风格（5 位 Cron）"
+                placeholder="例如 0 3 * * *，留空不启用"
+                hint="到期自动按顺序切换至下一风格并重新生成封面"
                 persistent-hint
-                multiple
-                :chips="!host.isAppRuntime.value"
-                :closable-chips="!host.isAppRuntime.value"
-                clearable
-                prepend-inner-icon="mdi-palette-swatch-outline"
+                :error-messages="rotateCronError"
+                prepend-inner-icon="mdi-autorenew"
                 density="comfortable"
                 variant="outlined"
+                clearable
                 :color="ACCENT"
-                :menu-props="host.selectMenuProps.value"
-                :list-props="host.selectListProps.value"
-              >
-                <template #[appSelectionSlot]="{ index }">
-                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.rotate_styles.length }} 款</span>
-                </template>
-              </VSelect>
+              />
+              <div class="mcg-cron-presets">
+                <button
+                  v-for="preset in CRON_PRESETS"
+                  :key="`rotate-${preset.label}`"
+                  type="button"
+                  class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm"
+                  @click="draft.rotate_cron = preset.value"
+                >
+                  {{ preset.label }}
+                </button>
+              </div>
+            </VCol>
+            <VCol v-if="draft.rotate_style" cols="12">
+              <RotateStyleEditor
+                v-model="draft.rotate_styles"
+                :styles="rotateStyleCatalog"
+                :current-style-index="selectedStyleIndex"
+                :host="host"
+                title="全库统一轮换风格"
+                :empty-note="`未添加时默认按 01–${meta.style_count || 16} 依次循环（各媒体库按各自当前风格顺次轮换）；点「添加风格」可从当前风格起按任意顺序循环轮换`"
+              />
             </VCol>
           </VRow>
         </div>
@@ -873,7 +921,6 @@ onMounted(() => {
                 :hint="meta.server_hint"
                 persistent-hint
                 multiple
-                :chips="!host.isAppRuntime.value"
                 clearable
                 prepend-inner-icon="mdi-server"
                 density="comfortable"
@@ -882,8 +929,12 @@ onMounted(() => {
                 :menu-props="host.selectMenuProps.value"
                 :list-props="host.selectListProps.value"
               >
-                <template #[appSelectionSlot]="{ index }">
-                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.selected_servers.length }} 项</span>
+                <template #selection="{ index }">
+                  <span
+                    v-if="index === 0"
+                    class="mcg-select-count"
+                    :title="formatSelectedSummary(draft.selected_servers, meta.server_items)"
+                  >已选 {{ draft.selected_servers.length }} 项</span>
                 </template>
               </VSelect>
             </VCol>
@@ -911,7 +962,6 @@ onMounted(() => {
                 hint="留空表示全部媒体库；电视直播不包含在内，需要时单独勾选"
                 persistent-hint
                 multiple
-                :chips="!host.isAppRuntime.value"
                 clearable
                 prepend-inner-icon="mdi-folder-multiple-image"
                 density="comfortable"
@@ -921,8 +971,12 @@ onMounted(() => {
                 :list-props="host.selectListProps.value"
                 @update:menu="open => { if (open) loadLibraries() }"
               >
-                <template #[appSelectionSlot]="{ index }">
-                  <span v-if="index === 0" class="mcg-app-select-count">已选 {{ draft.include_libraries.length }} 项</span>
+                <template #selection="{ index }">
+                  <span
+                    v-if="index === 0"
+                    class="mcg-select-count"
+                    :title="formatSelectedSummary(draft.include_libraries, librarySelectItems)"
+                  >已选 {{ draft.include_libraries.length }} 项</span>
                 </template>
                 <template #no-data>
                   <div class="mcg-section-note px-4 py-2" role="status">

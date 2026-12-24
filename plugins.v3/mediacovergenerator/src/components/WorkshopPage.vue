@@ -56,7 +56,6 @@ const attemptedWarmup = new Set()
 const settingsOpen = ref(false)
 const settingsSaving = ref(false)
 const settingsSavedInSession = ref(false)
-const settingsTrackUpdate = ref(false)
 const settingsComponent = shallowRef(null)
 const settingsLoadError = ref('')
 const settingsRef = ref(null)
@@ -215,16 +214,16 @@ const slateFields = computed(() => {
       const entry = styles.value.find(item => item.index === Number(idx))
       return `${String(idx).padStart(2, '0')} ${entry ? entry.name : `风格 ${idx}`}`
     })
-    .join('、')
+    .join(' → ')
   const customRotateLibs = libraries.value.filter(item => Array.isArray(item.override?.rotate_styles) && item.override.rotate_styles.length)
-  const customRotateSummary = customRotateLibs.length ? ` · ${customRotateLibs.length} 库独立池` : ''
+  const customRotateSummary = customRotateLibs.length ? ` · ${customRotateLibs.length} 库独立顺序` : ''
   const customRotateDetail = customRotateLibs
-    .map(item => `${item.name}(${item.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('/')})`)
+    .map(item => `${item.name}(${item.override.rotate_styles.map(n => String(n).padStart(2, '0')).join('→')})`)
     .join('；')
-  const rotateScope = rotatePool.length ? `自选 ${rotatePool.length} 款` : `全量 ${state.value.style_count || 16} 款`
+  const rotateScope = rotatePool.length ? `按序 ${rotatePool.length} 款` : `默认顺序 ${state.value.style_count || 16} 款`
   const rotateValue = state.value.rotate_style
-    ? (state.value.cron ? `${rotateScope}轮换${customRotateSummary}` : `已开启（${rotateScope}${customRotateSummary}），未设 Cron`)
-    : (rotatePool.length || customRotateLibs.length ? `未开启定时 · 已配自选池${customRotateSummary}` : '未开启')
+    ? (state.value.rotate_cron ? `${rotateScope}轮换${customRotateSummary}` : `已开启（${rotateScope}${customRotateSummary}），未设轮换 Cron`)
+    : '未开启'
   const rotateTitleParts = [rotateValue]
   if (rotatePoolNames) rotateTitleParts.push(`全局：${rotatePoolNames}`)
   if (customRotateDetail) rotateTitleParts.push(`单库：${customRotateDetail}`)
@@ -593,12 +592,10 @@ async function exitWebWorkshop() {
   }
 }
 
-async function closeSettings({ saved = false, trackUpdate = false } = {}) {
+async function closeSettings({ saved = false } = {}) {
   if (!settingsOpen.value || disposed || (settingsSaving.value && !saved)) return
   const didSave = Boolean(saved || settingsSavedInSession.value)
-  const shouldTrack = Boolean(trackUpdate || settingsTrackUpdate.value)
   settingsSavedInSession.value = false
-  settingsTrackUpdate.value = false
   settingsOpen.value = false
   initialSettingsRequest?.abort()
   initialSettingsRequest = null
@@ -606,11 +603,7 @@ async function closeSettings({ saved = false, trackUpdate = false } = {}) {
   const scroll = savedScroll
   savedScroll = null
   if (didSave || !state.value) {
-    void loadState({ silent: Boolean(state.value) }).then(() => {
-      if (shouldTrack && !disposed && !settingsOpen.value && running.value) {
-        startPolling()
-      }
-    })
+    void loadState({ silent: Boolean(state.value) })
   } else {
     void loadSection()
     if (running.value) startPolling()
@@ -625,16 +618,11 @@ async function saveSettings(config) {
   if (settingsSaving.value || !settingsOpen.value) return
   settingsSaving.value = true
   settingsError.value = ''
-  const willTriggerUpdate = Boolean(
-    config?.update_now && config?.enabled && Array.isArray(config?.selected_servers) && config.selected_servers.length,
-  )
   try {
     unwrapEnvelope(await host.saveConfig(config))
     if (disposed) return
     settingsSavedInSession.value = true
-    if (willTriggerUpdate) settingsTrackUpdate.value = true
-    const msg = willTriggerUpdate ? '已保存设置，正在后台启动封面更新' : '已保存设置'
-    if (willTriggerUpdate) host.haptic('medium')
+    const msg = '已保存设置'
     host.notify('success', msg)
     // 保存后留在设置页，不再自动关闭设置页面；由用户手动点击返回/详情页退出
     settingsRef.value?.markSaved?.(config, msg)
@@ -1764,6 +1752,7 @@ onBeforeUnmount(() => {
     <VDialog
       :model-value="Boolean(lightboxItem)"
       max-width="760"
+      scrollable
       :content-class="host.dialogContentClass.value"
       @update:model-value="val => { if (!val) lightboxItem = null }"
     >
@@ -1842,6 +1831,7 @@ onBeforeUnmount(() => {
     <VDialog
       :model-value="fallbackConfirm.open"
       max-width="440"
+      scrollable
       :content-class="host.dialogContentClass.value"
       @update:model-value="val => { if (!val) resolveFallbackConfirm(false) }"
     >

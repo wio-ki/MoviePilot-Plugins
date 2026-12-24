@@ -131,9 +131,21 @@ watch(
   { immediate: true },
 )
 
-const unusedLibraries = computed(() => {
+const unmatchedLibraries = computed(() => {
+  const servers = Array.isArray(props.draft.selected_servers) ? props.draft.selected_servers : []
   const existing = new Set(rows.value.map(r => String(r.key || '').trim()))
-  return (props.meta.library_items || []).filter(item => item.name && !existing.has(item.name))
+  const seen = new Set()
+  const list = []
+  for (const item of props.meta.library_items || []) {
+    const name = String(item?.name || '').trim()
+    if (!name) continue
+    if (item.server && servers.length && !servers.includes(item.server)) continue
+    if (item.has_builtin_template !== false) continue
+    if (existing.has(name) || seen.has(name)) continue
+    seen.add(name)
+    list.push(item)
+  }
+  return list
 })
 
 function addRow(prefill = null) {
@@ -179,7 +191,7 @@ function toggleRequirements() {
       <div class="mcg-bar">
         <div class="mcg-section-head mb-0">
           <div class="mcg-section-title">封面标题</div>
-          <div class="mcg-section-note">未手动配置的媒体库会自动套用内置中英文副标；如需自定义标题或指定点缀色，点「按媒体库补全模板」即可可视化微调，填写点缀色后自动生效</div>
+          <div class="mcg-section-note">未手动配置的常见媒体库会自动套用内置中英文副标；如需微调标题或指定点缀色，点「按内置模板一键生成」即可可视化编辑，填写点缀色后自动生效</div>
         </div>
         <div class="mcg-seg" role="group" aria-label="编辑模式">
           <button
@@ -204,7 +216,7 @@ function toggleRequirements() {
       <div class="mcg-banner-actions mb-3">
         <button type="button" class="mcg-action-btn mcg-action-btn--sm" :disabled="loadingLibraries" @click="handleTitleTemplate">
           <VIcon icon="mdi-auto-fix" size="15" aria-hidden="true" />
-          <span>{{ loadingLibraries ? '加载媒体库…' : librariesError ? '重试加载媒体库' : '按媒体库补全模板' }}</span>
+          <span>{{ loadingLibraries ? '加载媒体库…' : librariesError ? '重试加载媒体库' : '按内置模板一键生成' }}</span>
         </button>
         <button
           v-if="editMode === 'visual'"
@@ -227,24 +239,29 @@ function toggleRequirements() {
 
       <pre v-if="showTitleRequirements" class="mcg-code-hint mb-3">{{ meta.title_example }}</pre>
 
-      <!-- 可视化编辑模式 -->
-      <template v-if="editMode === 'visual' && !parseError">
-        <div v-if="unusedLibraries.length" class="mcg-quick-libs mb-3">
-          <span class="mcg-targets-label">快速添加媒体库：</span>
+      <div v-if="unmatchedLibraries.length && !parseError" class="mcg-unmatched-libs mb-3" role="status">
+        <div class="mcg-unmatched-head">
+          <VIcon icon="mdi-information-outline" size="16" color="#C98A1B" class="mcg-unmatched-icon" aria-hidden="true" />
+          <span class="mcg-unmatched-text">内置模板未收录以下 {{ unmatchedLibraries.length }} 个媒体库，点击可直接添加并自定义标题：</span>
+        </div>
+        <div class="mcg-unmatched-chips">
           <button
-            v-for="lib in unusedLibraries.slice(0, 8)"
-            :key="lib.value"
+            v-for="lib in unmatchedLibraries"
+            :key="lib.value || lib.name"
             type="button"
-            class="mcg-target"
+            class="mcg-target mcg-unmatched-chip"
             @click="addRow(lib)"
           >
             <span>+ {{ lib.name }}</span>
           </button>
         </div>
+      </div>
 
+      <!-- 可视化编辑模式 -->
+      <template v-if="editMode === 'visual' && !parseError">
         <div v-if="!rows.length" class="mcg-empty">
           <VIcon icon="mdi-format-title" size="30" aria-hidden="true" />
-          <div>暂未配置自定义标题；点击「按媒体库补全模板」或「新增一条」开始编辑。</div>
+          <div>暂未配置自定义标题；点击「按内置模板一键生成」或「新增一条」开始编辑。</div>
         </div>
 
         <div v-else class="mcg-title-cards">

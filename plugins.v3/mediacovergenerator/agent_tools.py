@@ -200,13 +200,14 @@ class CoverUpdateConfigInput(BaseModel):
     )
     transfer_monitor: Optional[bool] = Field(default=None, description="入库后是否自动延迟更新对应媒体库封面")
     notify: Optional[bool] = Field(default=None, description="封面更新完成后是否发送通知")
-    cron: Optional[str] = Field(default=None, description="5 段定时更新 Cron 表达式（如 '0 3 * * *'），传空字符串清除定时")
-    rotate_style: Optional[bool] = Field(default=None, description="定时更新前是否自动轮换一次封面风格")
+    cron: Optional[str] = Field(default=None, description="5 段定时更新现有封面 Cron 表达式（仅按当前风格更新封面不切换风格，如 '0 3 * * *'），传空字符串清除")
+    rotate_style: Optional[bool] = Field(default=None, description="是否开启定时轮换风格开关（开启后才会执行定时轮换与独立轮换配置）")
+    rotate_cron: Optional[str] = Field(default=None, description="5 段定时轮换风格 Cron 表达式（如 '0 3 * * *'，开启定时轮换风格后按此计划切换至下一风格并生成封面），传空字符串清除")
     rotate_styles: Optional[List[str]] = Field(
         default=None,
         description=(
-            "全局自定义风格轮换范围（支持风格编号 1-16、ID 或中文名列表，如 ['巨幕', '焦距', '胶卷']）；"
-            "传空列表 [] 恢复全部 16 款全量轮换；传入非空列表且未显式关闭 rotate_style 时将自动开启定时轮换"
+            "全库统一轮换风格有序列表（按传入顺序循环轮换，如 ['巨幕', '焦距', '胶卷'] 即 巨幕→焦距→胶卷→巨幕）；"
+            "传空列表 [] 恢复全部 16 款按序轮换；传入非空列表且未显式关闭 rotate_style 时将自动开启定时轮换"
         ),
     )
     library_rotate_styles: Optional[Dict[str, List[str]]] = Field(
@@ -217,7 +218,7 @@ class CoverUpdateConfigInput(BaseModel):
             "传入非空池且未显式关闭 rotate_style 时将自动开启定时轮换"
         ),
     )
-    delay: Optional[int] = Field(default=None, ge=0, le=3600, description="入库监控聚合延迟秒数")
+    delay: Optional[int] = Field(default=None, ge=5, le=3600, description="入库更新延迟秒数（5-3600，默认 60；多次入库自动合并防抖）")
     selected_servers: Optional[List[str]] = Field(default=None, description="要处理的媒体服务器名称列表")
     include_libraries: Optional[List[str]] = Field(
         default=None,
@@ -509,7 +510,7 @@ def build_agent_tools(plugin_id: str) -> List[Type[Any]]:
         name: str = _scoped_name("mcg_update_config", plugin_id)
         description: str = (
             "Update any settings of MediaCoverGenerator (动态封面工坊) across all 6 config tabs: basic "
-            "(enabled, ai_aesthetic, transfer_monitor, notify, cron, rotate_style, rotate_styles, library_rotate_styles, delay, selected_servers, "
+            "(enabled, ai_aesthetic, transfer_monitor, notify, cron, rotate_style, rotate_cron, rotate_styles, library_rotate_styles, delay, selected_servers, "
             "include_libraries, sort_by, zspace_scheduled_local), style appearance (resolution, use_primary, "
             "blur_size, color_ratio, bg_color_mode, custom_bg_color), titles (title_config, set_library_title, "
             "fill_title_template), typography (typography_preset, zh/en font presets/custom, title_scale, sizes, "

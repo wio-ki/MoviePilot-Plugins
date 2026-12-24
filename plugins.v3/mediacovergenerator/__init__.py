@@ -126,6 +126,7 @@ from app.plugins.mediacovergenerator.services.media_source import (
     get_all_libraries,
     search_library_items,
     get_server_adapter,
+    match_builtin_library_profile,
     set_library_image,
     title_config_from_libraries,
 )
@@ -195,12 +196,12 @@ class MediaCoverGenerator(_PluginBase):
     mschain: Any = None
     mediaserver_helper: Optional[MediaServerHelper] = None
     _enabled = False
-    _update_now = False
     _transfer_monitor = True
     _notify = False
     _cron: Optional[str] = ""
     _delay = 60
     _rotate_style = False
+    _rotate_cron: Optional[str] = ""
     _rotate_styles: List[int] = []
     _servers: Optional[Dict[str, Any]] = None
     _selected_servers: List[str] = []
@@ -264,10 +265,11 @@ class MediaCoverGenerator(_PluginBase):
         self._pending_history: List[Any] = []
         self._preview_stocked = False
         self._task: Dict[str, Any] = {"running": False}
-        self._once_pending_task: Optional[Dict[str, Any]] = None
         self._monitor_lock = threading.Lock()
+        self._monitor_flush_lock = threading.Lock()
         self._monitor_pending: Dict[str, Any] = {}
-        self._monitor_batch_updated: set = set()
+        self._monitor_fallback_timer: Optional[threading.Timer] = None
+        self._monitor_lib_last_updated: Dict[Tuple[str, str], float] = {}
         self._example_lock = threading.Lock()
         self._example_downloads: set = set()
         self._example_failures: Dict[str, float] = {}
@@ -315,7 +317,6 @@ class MediaCoverGenerator(_PluginBase):
         if not self._update_lock.locked():
             self._current_updating_items.clear()
             self._event.clear()
-            self._once_pending_task = None
             if self._task.get("running"):
                 self._task = {"running": False}
 
@@ -329,6 +330,7 @@ class MediaCoverGenerator(_PluginBase):
 
         self._library_styles = self._load_library_styles()
         self._library_overrides = self._load_library_overrides()
+        self._rotate_cron = ""
         self._rotate_styles = []
         dirty = apply_config_to_plugin(self, config)
 
@@ -352,63 +354,8 @@ class MediaCoverGenerator(_PluginBase):
                 self._all_libraries = refreshed
                 dirty = True
 
-        trigger_once = bool(self._update_now)
-        if trigger_once:
-            self._update_now = False
-            dirty = True
-
         if dirty or config is not None:
             self._update_config()
-
-        if trigger_once:
-            self._trigger_once_update_after_init()
-
-    def _trigger_once_update_after_init(self) -> None:
-        """保存配置勾选「保存后立即更新一次」后，排入宿主一次性任务或回退线程。"""
-        if not self._enabled:
-            logger.warning("已勾选「保存后立即更新一次」，但插件未启用，已跳过本次立即更新")
-            return
-        if not self._selected_servers:
-            logger.warning("已勾选「保存后立即更新一次」，但未选择媒体服务器，已跳过本次立即更新")
-            return
-        if self._orchestrator.is_running():
-            logger.warning("已勾选「保存后立即更新一次」，但当前已有封面更新任务正在执行，已跳过本次重复触发")
-            return
-        self._event.clear()
-        pending_task: Dict[str, Any] = {"running": True, "total": 0, "done": 0, "current": ""}
-        self._once_pending_task = pending_task
-        self._task = pending_task
-        self._publish_event("task_state")
-        if not self._schedule_once_job(
-            ONCE_JOB_UPDATE,
-            self._run_once_update,
-            "动态封面工坊立即更新",
-            delay_seconds=1.5,
-        ):
-            threading.Thread(
-                target=self._run_once_update,
-                name=f"{self._instance_id()}-Once",
-                daemon=True,
-            ).start()
-
-    def _run_once_update(self) -> str:
-        """作为插件本体绑定方法供宿主一次性调度器回调，避免服务重建时被误判为旧实例任务。"""
-        pending_task = self._once_pending_task
-        self._once_pending_task = None
-        if self._event.is_set():
-            self._event.clear()
-            if pending_task is not None and self._task is pending_task:
-                self._task = {"running": False}
-                self._publish_event("task_state")
-            logger.info("已取消待执行的保存后立即更新任务")
-            return "已取消保存后立即更新"
-        try:
-            logger.info("开始执行「保存后立即更新一次」封面更新任务")
-            return self._orchestrator.update_all_libraries()
-        finally:
-            if pending_task is not None and self._task is pending_task:
-                self._task = {"running": False}
-                self._publish_event("task_state")
 
     def _run_monitor_flush(self) -> None:
         """作为插件本体绑定方法供宿主入库防抖一次性任务回调，避免服务重建时被误判为旧实例任务。"""
@@ -420,11 +367,13 @@ class MediaCoverGenerator(_PluginBase):
             if self._update_lock.locked():
                 self._event.set()
             else:
-                self._once_pending_task = None
                 if self._task.get("running"):
                     self._task = {"running": False}
             with self._monitor_lock:
                 self._monitor_pending.clear()
+                if self._monitor_fallback_timer is not None:
+                    self._monitor_fallback_timer.cancel()
+                    self._monitor_fallback_timer = None
             for job_id in (ONCE_JOB_UPDATE, ONCE_JOB_MONITOR):
                 try:
                     scheduler_sdk.remove_plugin_once_job(self._instance_id(), job_id)
@@ -533,13 +482,26 @@ class MediaCoverGenerator(_PluginBase):
             try:
                 trigger = CronTrigger.from_crontab(self._cron)
             except (TypeError, ValueError) as error:
-                logger.error(f"定时更新封面 Cron 配置无效: {error}")
+                logger.error(f"定时更新现有封面 Cron 配置无效: {error}")
             else:
                 services.append({
                     "id": f"{instance_id}.ScheduledUpdate",
-                    "name": "媒体库封面定时更新",
+                    "name": "媒体库现有封面定时更新",
                     "trigger": trigger,
                     "func": self._scheduled_update,
+                    "kwargs": {},
+                })
+        if self._enabled and self._rotate_style and self._rotate_cron:
+            try:
+                rotate_trigger = CronTrigger.from_crontab(self._rotate_cron)
+            except (TypeError, ValueError) as error:
+                logger.error(f"定时轮换风格 Cron 配置无效: {error}")
+            else:
+                services.append({
+                    "id": f"{instance_id}.ScheduledRotate",
+                    "name": "媒体库封面定时轮换风格",
+                    "trigger": rotate_trigger,
+                    "func": self._scheduled_rotate,
                     "kwargs": {},
                 })
         return services
@@ -2085,8 +2047,9 @@ class MediaCoverGenerator(_PluginBase):
             "asset_base": self._asset_base(),
             "static_asset_base": self._static_example_base(),
             "rotate_style": bool(self._rotate_style),
+            "rotate_cron": str(getattr(self, "_rotate_cron", "") or "").strip(),
             "rotate_styles": sanitize_rotate_styles(self._rotate_styles),
-            "cron": self._cron or "",
+            "cron": str(self._cron or "").strip(),
             "anonymous": True,
             "local_preview": local_preview,
             "api_prefix": self._api_prefix(),
@@ -2195,16 +2158,18 @@ class MediaCoverGenerator(_PluginBase):
             except ValueError:
                 return schemas.Response(success=False, message="媒体服务器选项无效")
         libraries = self._libraries_for_form(selected) if selected != [] else []
-        items = [
-            {
+        items = []
+        for item in libraries:
+            lib_name = item["library"]
+            _, _, matched = match_builtin_library_profile(lib_name, str(item.get("type") or ""))
+            items.append({
                 "title": item["name"],
                 "value": item["value"],
                 "server": item["server"],
-                "name": item["library"],
-                "template": title_config_from_libraries([item], existing=""),
-            }
-            for item in libraries
-        ]
+                "name": lib_name,
+                "template": title_config_from_libraries([item], existing="", only_builtin=True) if matched else "",
+                "has_builtin_template": matched,
+            })
         return schemas.Response(success=True, message="", data=FormLibrariesData(library_items=items))
 
     # ------------------------------------------------------------------
@@ -2230,28 +2195,20 @@ class MediaCoverGenerator(_PluginBase):
         return self._agent_service.maintain(**kwargs)
 
     def _scheduled_update(self):
-        if self._rotate_style and not self._orchestrator.is_running():
-            self._orchestrator.rotate_styles_once()
+        return self._orchestrator.update_all_libraries(mode="scheduled")
+
+    def _scheduled_rotate(self):
+        if not self._rotate_style:
+            return "定时轮换风格未开启，已跳过"
+        if self._orchestrator.is_running():
+            logger.warning("已有封面更新任务正在运行，跳过本次定时轮换风格")
+            return "已有封面更新任务正在运行，已跳过本次定时轮换风格"
+        self._orchestrator.rotate_styles_once()
         return self._orchestrator.update_all_libraries(mode="scheduled")
 
     def stop_task(self) -> Tuple[bool, str]:
         if not self._orchestrator.is_running():
             return True, "当前没有正在执行的封面更新任务"
-        if (
-            self._once_pending_task is not None
-            and self._task is self._once_pending_task
-            and not self._update_lock.locked()
-        ):
-            try:
-                scheduler_sdk.remove_plugin_once_job(self._instance_id(), ONCE_JOB_UPDATE)
-            except Exception:
-                pass
-            self._once_pending_task = None
-            self._task = {"running": False}
-            self._event.clear()
-            self._publish_event("task_state")
-            logger.info("已取消待执行的保存后立即更新任务")
-            return True, "已取消待执行的立即更新任务"
         if not self._event.is_set():
             logger.info("正在发送停止任务信号...")
             self._event.set()
@@ -2517,7 +2474,8 @@ class MediaCoverGenerator(_PluginBase):
         if not mediainfo:
             return
         self._orchestrator.schedule_monitor(
-            f"transfer:{mediainfo.title_year}", lambda: self._orchestrator.handle_transfer(mediainfo)
+            f"transfer:{mediainfo.title_year}",
+            {"kind": "transfer", "mediainfo": mediainfo},
         )
 
     @eventmanager.register(EventType.WebhookMessage)
@@ -2540,7 +2498,20 @@ class MediaCoverGenerator(_PluginBase):
         if not server or not item_id or not self._servers or server not in self._servers:
             return
         item_name = get_value("item_name")
+        raw_obj = get_value("json_object")
+        raw_item = raw_obj.get("Item") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("Item"), dict) else {}
+        series_key = (
+            raw_item.get("SeriesId")
+            or raw_item.get("SeriesName")
+            or get_value("series_name")
+            or ""
+        )
+        dedup_key = (
+            f"webhook:{server}:series:{series_key}"
+            if series_key
+            else f"webhook:{server}:{item_id}"
+        )
         self._orchestrator.schedule_monitor(
-            f"webhook:{server}:{item_id}",
-            lambda: self._orchestrator.handle_webhook(server, item_id, item_name),
+            dedup_key,
+            {"kind": "webhook", "server": server, "item_id": item_id, "item_name": item_name},
         )

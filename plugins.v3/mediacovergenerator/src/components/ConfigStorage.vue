@@ -5,15 +5,6 @@ const props = defineProps({
   host: { type: Object, required: true },
 })
 
-async function pickInputDir() {
-  const path = await props.host.selectHostDirectory({
-    title: '选择自定义图片目录',
-    scope: 'storage',
-    initialPath: String(props.draft.covers_input || '').trim() || props.meta?.custom_dir_root || undefined,
-  })
-  if (path) props.draft.covers_input = path
-}
-
 async function pickOutputDir() {
   const path = await props.host.selectHostDirectory({
     title: '选择历史封面保存目录',
@@ -26,39 +17,6 @@ async function pickOutputDir() {
 
 <template>
   <section role="tabpanel">
-    <div class="mcg-section">
-      <div class="mcg-section-head">
-        <div class="mcg-section-title">自定义图片</div>
-        <div class="mcg-section-note">不想用媒体库图片时可指定自己的素材目录（与媒体库同名的子目录）；也可在「媒体库」页直接上传单库素材</div>
-      </div>
-      <VRow>
-        <VCol cols="12">
-          <div class="mcg-inline-field mcg-inline-field--single">
-            <VTextField
-              v-model="draft.covers_input"
-              label="自定义图片目录"
-              hint="如 /mnt/custom/电影/a.jpg 则填 /mnt/custom，插件不会改动该目录"
-              persistent-hint
-              prepend-inner-icon="mdi-folder-image"
-              clearable
-              density="comfortable"
-              variant="outlined"
-              :color="host.accentColor"
-            />
-            <button
-              v-if="host.canBrowseServer.value"
-              type="button"
-              class="mcg-action-btn mcg-action-btn--line"
-              @click="pickInputDir"
-            >
-              <VIcon icon="mdi-folder-search-outline" size="16" aria-hidden="true" />
-              <span>浏览目录</span>
-            </button>
-          </div>
-        </VCol>
-      </VRow>
-    </div>
-
     <div class="mcg-section">
       <div class="mcg-section-head">
         <div class="mcg-section-title">历史封面</div>

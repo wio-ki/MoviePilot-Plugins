@@ -35,6 +35,8 @@ from app.plugins.mediacovergenerator.constants import (
     ALL_STYLES,
     ANIMATED_STYLES,
     LIVE_PREVIEW_SIZE,
+    MIN_MONITOR_DELAY_SECONDS,
+    MONITOR_PENDING_MAX,
     ONCE_JOB_MONITOR,
     PREVIEW_SIZE,
     STYLE_COUNT,
@@ -193,13 +195,11 @@ class CoverOrchestrator:
 
     @staticmethod
     def _next_rotation_index(current_index: int, pool: List[int]) -> int:
-        """在指定轮换池内计算下一款风格编号；pool 为空时按 1..STYLE_COUNT 全量循环。"""
+        """按自定义顺序轮换列表计算下一款风格编号；pool 为空时按 1..STYLE_COUNT 全量依次循环。"""
         if not pool:
             return current_index % STYLE_COUNT + 1
         if current_index in pool:
             return pool[(pool.index(current_index) + 1) % len(pool)]
-        if pool == sorted(pool):
-            return next((idx for idx in pool if idx > current_index), pool[0])
         return pool[0]
 
     def rotate_styles_once(self) -> Tuple[str, int]:
@@ -249,7 +249,7 @@ class CoverOrchestrator:
 
         p.save_data("library_styles", styles)
         p._library_styles = styles
-        pool_desc = f"自选 {len(global_pool)} 款 {global_pool}" if global_pool else f"全量 1-{STYLE_COUNT}"
+        pool_desc = f"按序 {len(global_pool)} 款 {'→'.join(f'{i:02d}' for i in global_pool)}" if global_pool else f"全量 01-{STYLE_COUNT:02d}"
         custom_desc = f"（含 {custom_pool_libs} 个独立池库）" if custom_pool_libs else ""
         lock_desc = f"，跳过 {skipped_locked} 个锁定库" if skipped_locked else ""
         logger.info(
@@ -259,80 +259,102 @@ class CoverOrchestrator:
         return p._cover_style, next_index
 
     # ------------------------------------------------------------------
-    # 入库监控防抖与单条目触发
+    # 入库监控防抖、批量按库合并与防卡死保护
     # ------------------------------------------------------------------
 
-    def schedule_monitor(self, key: str, handler) -> None:
+    def _effective_monitor_delay(self) -> int:
+        return max(MIN_MONITOR_DELAY_SECONDS, min(3600, int(getattr(self.plugin, "_delay", 60) or 60)))
+
+    def _arm_monitor_timer(self, delay_seconds: float) -> None:
+        """滑动窗口防抖：每次新入库事件重置单一定时器，杜绝批量入库时并发线程风暴。"""
         p = self.plugin
+        safe_delay = max(float(MIN_MONITOR_DELAY_SECONDS), float(delay_seconds))
         with p._monitor_lock:
-            p._monitor_pending[key] = handler
-        logger.info(f"将在 {p._delay} 秒后合并处理入库封面刷新（待处理 {len(p._monitor_pending)} 项）")
-        if not p._schedule_once_job(
+            if p._monitor_fallback_timer is not None:
+                p._monitor_fallback_timer.cancel()
+                p._monitor_fallback_timer = None
+        if p._schedule_once_job(
             ONCE_JOB_MONITOR,
             p._run_monitor_flush,
             "动态封面工坊入库合并刷新",
-            delay_seconds=p._delay,
+            delay_seconds=safe_delay,
         ):
-            threading.Thread(
-                target=p._run_monitor_flush,
-                name=f"{p._instance_id()}-MonitorFallback",
-                daemon=True,
-            ).start()
-
-    def flush_monitor(self) -> None:
-        p = self.plugin
+            return
         with p._monitor_lock:
-            handlers = list(p._monitor_pending.values())
-            p._monitor_pending.clear()
-        p._monitor_batch_updated = set()
-        for handler in handlers:
-            if not p._enabled or not p._transfer_monitor:
-                return
-            try:
-                handler()
-            except Exception as error:
-                logger.error(f"入库监控处理失败: {error}", exc_info=True)
+            if p._monitor_fallback_timer is not None:
+                p._monitor_fallback_timer.cancel()
+            timer = threading.Timer(safe_delay, p._run_monitor_flush)
+            timer.name = f"{p._instance_id()}-MonitorDebounce"
+            timer.daemon = True
+            p._monitor_fallback_timer = timer
+            timer.start()
 
-    def handle_transfer(self, mediainfo: MediaInfo) -> None:
+    def schedule_monitor(self, key: str, event_spec: Any) -> None:
         p = self.plugin
-        try:
+        eff_delay = self._effective_monitor_delay()
+        with p._monitor_lock:
+            if key in p._monitor_pending:
+                del p._monitor_pending[key]
+            p._monitor_pending[key] = event_spec
+            while len(p._monitor_pending) > MONITOR_PENDING_MAX:
+                oldest = next(iter(p._monitor_pending))
+                del p._monitor_pending[oldest]
+            pending_count = len(p._monitor_pending)
+        if pending_count == 1 or pending_count % 10 == 0 or pending_count == MONITOR_PENDING_MAX:
+            logger.info(f"入库防抖合并：将在静默 {eff_delay} 秒后统一刷新受影响媒体库（当前已合并 {pending_count} 项）")
+        else:
+            logger.debug(f"入库防抖合并：已合并 {pending_count} 项，重置静默计时 {eff_delay} 秒")
+        self._arm_monitor_timer(eff_delay)
+
+    def _resolve_event_to_library(
+        self,
+        spec: Dict[str, Any],
+        libs_cache: Dict[str, List[Dict[str, Any]]],
+        sync_state: Dict[str, bool],
+    ) -> Optional[Tuple[str, Any, Dict[str, Any], Any, str]]:
+        """将单条入库事件解析为 (server, service, library, item_id, lib_key)；整批最多触发一次 mschain.sync()。"""
+        p = self.plugin
+        kind = spec.get("kind")
+        server = ""
+        item_id: Any = None
+        iteminfo: Any = None
+        title_year = ""
+
+        if kind == "transfer":
+            mediainfo: MediaInfo = spec["mediainfo"]
+            title_year = mediainfo.title_year
             existsinfo = p.mschain.media_exists(mediainfo=mediainfo)
-            if not existsinfo or not existsinfo.itemid:
+            if (not existsinfo or not existsinfo.itemid) and not sync_state["synced"]:
+                sync_state["synced"] = True
                 p.mschain.sync()
                 existsinfo = p.mschain.media_exists(mediainfo=mediainfo)
-                if not existsinfo or not existsinfo.itemid:
-                    logger.warning(f"{mediainfo.title_year} 不存在媒体库中，建议调大入库等待时间")
-                    return
-            iteminfo = p.mschain.iteminfo(server=existsinfo.server, item_id=existsinfo.itemid)
-            if not iteminfo:
-                return
-            self._update_library_cover_item(
-                server=existsinfo.server,
-                item_id=existsinfo.itemid,
-                iteminfo=iteminfo,
-                title_year=mediainfo.title_year,
-            )
-        except Exception as error:
-            logger.error(f"入库监控查询 {mediainfo.title_year} 失败: {error}", exc_info=True)
-
-    def handle_webhook(self, server: str, item_id: Any, item_name: Optional[str]) -> None:
-        p = self.plugin
-        try:
+            if not existsinfo or not existsinfo.itemid:
+                logger.warning(f"{title_year} 暂未在媒体服务器就绪，跳过本次入库刷新（可适当调大入库更新延迟）")
+                return None
+            server = existsinfo.server
+            item_id = existsinfo.itemid
             iteminfo = p.mschain.iteminfo(server=server, item_id=item_id)
-            if not iteminfo:
-                return
-            title_year = item_name or getattr(iteminfo, "name", None) or str(item_id)
-            self._update_library_cover_item(server=server, item_id=item_id, iteminfo=iteminfo, title_year=title_year)
-        except Exception as error:
-            logger.error(f"Webhook 入库监控更新失败: {error}", exc_info=True)
+        elif kind == "webhook":
+            server = str(spec.get("server") or "")
+            item_id = spec.get("item_id")
+            iteminfo = p.mschain.iteminfo(server=server, item_id=item_id)
+            title_year = spec.get("item_name") or getattr(iteminfo, "name", None) or str(item_id)
+        else:
+            return None
 
-    def _update_library_cover_item(self, server: str, item_id: Any, iteminfo: Any, title_year: str):
-        p = self.plugin
+        if not iteminfo or not server:
+            return None
         service = (p._servers or {}).get(server)
         adapter = get_server_adapter(service) if service else None
-        libraries = get_server_libraries(service) if service else []
+        if not service or not adapter:
+            return None
+
+        if server not in libs_cache:
+            libs_cache[server] = get_server_libraries(service) or []
+        libraries = libs_cache[server]
+
         library = None
-        if libraries and adapter:
+        if libraries:
             item_library_id = (
                 iteminfo.get("library") or iteminfo.get("LibraryId")
                 if isinstance(iteminfo, dict)
@@ -354,71 +376,167 @@ class CoverOrchestrator:
                     ),
                     None,
                 )
-        if not library or not adapter:
+        if not library:
             logger.warning(f"找不到 {title_year} 所在媒体库")
-            return
+            return None
+
         library_id = adapter.library_id(library)
         lib_key = f"{server}-{library_id}"
-        if p._include_libraries and lib_key not in p._include_libraries:
+        return server, service, library, item_id, lib_key
+
+    def flush_monitor(self) -> None:
+        """两阶段合并刷新：先按媒体库去重（整批最多同步一次媒体库），再串行逐库各更新一次，杜绝批量入库卡死。"""
+        p = self.plugin
+        if not p._enabled or not p._transfer_monitor:
+            with p._monitor_lock:
+                p._monitor_pending.clear()
             return
-        if p._get_library_override(lib_key).get("locked"):
-            logger.info(f"媒体库 {server}：{library['Name']} 封面已锁定，跳过入库自动更新")
+        if not p._monitor_flush_lock.acquire(blocking=False):
             return
 
-        update_key = (server, str(library_id))
-        if update_key in p._monitor_batch_updated or update_key in p._current_updating_items:
-            return
-        old_history = p.get_data("cover_history") or []
-        latest_item = max(
-            (
-                item
-                for item in old_history
-                if isinstance(item, dict)
-                and str(item.get("server")) == str(server)
-                and str(item.get("library_id")) == str(library_id)
-                and item.get("timestamp") is not None
-            ),
-            key=lambda x: float(x.get("timestamp", 0)),
-            default=None,
-        )
-        if latest_item and str(latest_item.get("item_id")) == str(item_id):
-            return
-
-        if not p._update_lock.acquire(blocking=False):
-            return False
-        p._monitor_sort = "DateCreated"
-        run_style = p._library_style(lib_key)
-        p._run_style = run_style
-        p._current_updating_items.add(update_key)
-        p._task = {"running": True, "total": 1, "done": 0, "current": f"{server}：{library['Name']}（入库更新）"}
-        p._publish_event("task_state")
-        p._failure_reason = ""
-        outcome, message = "failed", "入库更新中断"
+        eff_delay = self._effective_monitor_delay()
+        rearm_delay: Optional[float] = None
         try:
-            outcome, message, _saved = self.update_library(service, library, mode="auto")
-            if outcome == "uploaded":
-                update_cover_history(p, server=server, library_id=library_id, item_id=item_id)
-            if outcome in ("uploaded", "skipped"):
-                p._monitor_batch_updated.add(update_key)
-        except Exception as error:
-            logger.error(f"入库监控更新媒体库 {library['Name']} 失败: {error}", exc_info=True)
-            outcome, message = "failed", str(error)
-        finally:
-            if outcome == "failed":
-                lib_type = str(library.get("CollectionType") or "").strip().lower()
-                logger.warning(
-                    f"入库监控更新媒体库 {server}：{library['Name']}"
-                    f"（类型：{collection_type_label(lib_type)}）失败：{message or '未知原因'}"
-                )
-            self.record_library_result(server, library_id, library["Name"], outcome, message, run_style)
-            p._monitor_sort = ""
-            p._run_style = None
-            p._current_updating_items.discard(update_key)
-            p._task = {"running": False}
+            if p._update_lock.locked():
+                with p._monitor_lock:
+                    has_pending = bool(p._monitor_pending)
+                if has_pending:
+                    logger.info("当前已有封面任务运行中，延后执行入库合并刷新")
+                    rearm_delay = max(15, eff_delay)
+                return
+
+            with p._monitor_lock:
+                pending_items = list(p._monitor_pending.items())
+                p._monitor_pending.clear()
+                if p._monitor_fallback_timer is not None:
+                    p._monitor_fallback_timer.cancel()
+                    p._monitor_fallback_timer = None
+            if not pending_items:
+                return
+
+            # 阶段一：批量解析并按 (server, library_id) 合并去重
+            libs_cache: Dict[str, List[Dict[str, Any]]] = {}
+            sync_state = {"synced": False}
+            old_history = p.get_data("cover_history") or []
+            latest_by_lib: Dict[Tuple[str, str], str] = {}
+            latest_ts_by_lib: Dict[Tuple[str, str], float] = {}
+            for entry in old_history:
+                if not isinstance(entry, dict) or entry.get("timestamp") is None:
+                    continue
+                hk = (str(entry.get("server")), str(entry.get("library_id")))
+                ts = float(entry.get("timestamp", 0))
+                if ts >= latest_ts_by_lib.get(hk, -1.0):
+                    latest_ts_by_lib[hk] = ts
+                    latest_by_lib[hk] = str(entry.get("item_id"))
+
+            now_mono = time.monotonic()
+            cooldown_sec = max(30, eff_delay)
+            targets: Dict[Tuple[str, str], Tuple[Any, Dict[str, Any], Any, str]] = {}
+
+            for _key, spec in pending_items:
+                if not p._enabled or not p._transfer_monitor:
+                    return
+                if not isinstance(spec, dict):
+                    continue
+                try:
+                    resolved = self._resolve_event_to_library(spec, libs_cache, sync_state)
+                except Exception as error:
+                    logger.error(f"入库监控解析事件失败: {error}", exc_info=True)
+                    continue
+                if not resolved:
+                    continue
+                server, service, library, item_id, lib_key = resolved
+                adapter = get_server_adapter(service)
+                library_id = str(adapter.library_id(library)) if adapter else ""
+                update_key = (server, library_id)
+                if update_key in targets or update_key in p._current_updating_items:
+                    continue
+                if p._include_libraries and lib_key not in p._include_libraries:
+                    continue
+                if p._get_library_override(lib_key).get("locked"):
+                    logger.info(f"媒体库 {server}：{library['Name']} 封面已锁定，跳过入库自动更新")
+                    continue
+                last_done = p._monitor_lib_last_updated.get(update_key, 0.0)
+                if last_done and (now_mono - last_done) < cooldown_sec:
+                    logger.info(
+                        f"媒体库 {server}：{library['Name']} 刚刚完成入库刷新（冷却 {cooldown_sec}s 内），跳过重复生成"
+                    )
+                    continue
+                if latest_by_lib.get(update_key) == str(item_id):
+                    continue
+                targets[update_key] = (service, library, item_id, lib_key)
+
+            if not targets:
+                return
+
+            # 阶段二：获取全局生成锁，按去重后的媒体库逐一刷新一次
+            if not p._update_lock.acquire(blocking=False):
+                with p._monitor_lock:
+                    for k, v in pending_items:
+                        if k not in p._monitor_pending and len(p._monitor_pending) < MONITOR_PENDING_MAX:
+                            p._monitor_pending[k] = v
+                rearm_delay = max(15, eff_delay)
+                return
+
+            total = len(targets)
+            logger.info(f"入库合并完成：{len(pending_items)} 条入库事件已合并为 {total} 个媒体库，开始逐库刷新封面")
             p._event.clear()
-            p._update_lock.release()
+            p._task = {"running": True, "total": total, "done": 0, "current": "入库自动更新", "library": ""}
             p._publish_event("task_state")
-        return outcome == "uploaded"
+            try:
+                for idx, (update_key, (service, library, item_id, lib_key)) in enumerate(targets.items(), start=1):
+                    if p._event.is_set() or not p._enabled or not p._transfer_monitor:
+                        break
+                    server, library_id = update_key
+                    p._monitor_sort = "DateCreated"
+                    run_style = p._library_style(lib_key)
+                    p._run_style = run_style
+                    p._current_updating_items.add(update_key)
+                    p._task = {
+                        "running": True,
+                        "total": total,
+                        "done": idx - 1,
+                        "current": f"{server}：{library['Name']}（入库更新）",
+                        "library": library["Name"],
+                    }
+                    p._publish_event("task_state")
+                    p._failure_reason = ""
+                    outcome, message = "failed", "入库更新中断"
+                    try:
+                        outcome, message, _saved = self.update_library(service, library, mode="auto")
+                        if outcome == "uploaded":
+                            update_cover_history(p, server=server, library_id=library_id, item_id=item_id)
+                        if outcome in ("uploaded", "skipped"):
+                            p._monitor_lib_last_updated[update_key] = time.monotonic()
+                    except Exception as error:
+                        logger.error(f"入库监控更新媒体库 {library['Name']} 失败: {error}", exc_info=True)
+                        outcome, message = "failed", str(error)
+                    finally:
+                        if outcome == "failed":
+                            lib_type = str(library.get("CollectionType") or "").strip().lower()
+                            logger.warning(
+                                f"入库监控更新媒体库 {server}：{library['Name']}"
+                                f"（类型：{collection_type_label(lib_type)}）失败：{message or '未知原因'}"
+                            )
+                        self.record_library_result(server, library_id, library["Name"], outcome, message, run_style)
+                        p._monitor_sort = ""
+                        p._run_style = None
+                        p._current_updating_items.discard(update_key)
+                        p._task["done"] = idx
+                        p._publish_event("task_state")
+            finally:
+                p._monitor_sort = ""
+                p._run_style = None
+                p._task = {"running": False}
+                p._event.clear()
+                p._update_lock.release()
+                p._publish_event("task_state")
+        finally:
+            p._monitor_flush_lock.release()
+            with p._monitor_lock:
+                has_more = bool(p._monitor_pending)
+            if has_more and p._enabled and p._transfer_monitor:
+                self._arm_monitor_timer(rearm_delay if rearm_delay is not None else self._effective_monitor_delay())
 
     # ------------------------------------------------------------------
     # 批量更新与 V3 富媒体通知
@@ -1002,7 +1120,7 @@ class CoverOrchestrator:
                 if len(valid_items) >= 24:
                     break
             if not valid_items:
-                p._failure_reason = "没有找到节目或频道图片，可以使用自定义图片目录"
+                p._failure_reason = "没有找到节目或频道图片，可在「媒体库」页上传自定义素材"
                 return None, [], [], False
             return selector, valid_items[:24], [], True
 
@@ -2068,7 +2186,7 @@ class CoverOrchestrator:
             if len(valid_items) >= required:
                 break
         if not valid_items:
-            p._failure_reason = "没有找到节目或频道图片，可以使用自定义图片目录"
+            p._failure_reason = "没有找到节目或频道图片，可在「媒体库」页上传自定义素材"
             return False
         return self._finish_grid_image(selector, service, library, title, valid_items[:required], bg_color, force_bg)
 
