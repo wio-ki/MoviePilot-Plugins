@@ -57,21 +57,21 @@ export function buildKadaSvg(): string {
   <rect x="17" y="81" width="66" height="8" fill="#101626" fill-opacity=".32"/>
   <path d="M25 87.6H75" stroke="${MINT}" stroke-opacity=".26" stroke-width="1.4" stroke-linecap="round"/>
  </g>
- <path d="M22.5 50.5V48Q22.5 42.5 28 42.5H38" fill="none" stroke="#fff" stroke-opacity=".26" stroke-width="1.5" stroke-linecap="round"/>
- <path class="k-sticker k-heart" d="${heartAt(75, 46.6, 0.6)}" fill="${PINK}" stroke="#fff" stroke-opacity=".6" stroke-width=".7" transform="rotate(14 75 46.6)"/>
- <path class="k-sticker k-gold" d="${star4(66.4, 44.4, 3.4)}" fill="${GOLD}"/>
- <path class="k-dash" d="M27 81.5H44M56 81.5H73" stroke="#cfe0ff" stroke-opacity=".18" stroke-width="1.6" stroke-linecap="round"/>
- <g class="k-prog"><path d="M27 81.5H73" stroke="#fff" stroke-opacity=".16" stroke-width="2.6" stroke-linecap="round"/><path data-k="bar" d="M27 81.5h0" stroke="${MINT}" stroke-width="2.6" stroke-linecap="round"/></g>
- <g clip-path="url(#mcgk-cb)"><rect x="17" y="29.5" width="66" height="9.5" fill="${GLASS_CHALK}"/><path d="${stripes(29.5, 9.5, 5)}" fill="${GLASS_INK}"/></g>
- <rect x="17" y="29.5" width="66" height="9.5" rx="2.5" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2"/>
+ <path d="M22.5 50.5V48Q22.5 42.5 28 42.5H38" fill="none" stroke="#fff" stroke-opacity=".26" stroke-width="1.5" stroke-linecap="round" pointer-events="none"/>
+ <path class="k-sticker k-heart" d="${heartAt(75, 46.6, 0.6)}" fill="${PINK}" stroke="#fff" stroke-opacity=".6" stroke-width=".7" transform="rotate(14 75 46.6)" pointer-events="none"/>
+ <path class="k-sticker k-gold" d="${star4(66.4, 44.4, 3.4)}" fill="${GOLD}" pointer-events="none"/>
+ <path class="k-dash" d="M27 81.5H44M56 81.5H73" stroke="#cfe0ff" stroke-opacity=".18" stroke-width="1.6" stroke-linecap="round" pointer-events="none"/>
+ <g class="k-prog" pointer-events="none"><path d="M27 81.5H73" stroke="#fff" stroke-opacity=".16" stroke-width="2.6" stroke-linecap="round"/><path data-k="bar" d="M27 81.5h0" stroke="${MINT}" stroke-width="2.6" stroke-linecap="round"/></g>
+ <g class="k-hit" clip-path="url(#mcgk-cb)"><rect x="17" y="29.5" width="66" height="9.5" fill="${GLASS_CHALK}"/><path d="${stripes(29.5, 9.5, 5)}" fill="${GLASS_INK}"/></g>
+ <rect x="17" y="29.5" width="66" height="9.5" rx="2.5" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2" pointer-events="none"/>
  <g data-k="stick"><g class="k-hit" clip-path="url(#mcgk-cs)"><rect x="16" y="17.5" width="69" height="10.5" fill="${GLASS_CHALK}"/><path d="${stripes(17.5, 10.5, -5)}" fill="${GLASS_INK}"/><path d="M17.5 19H83.5" stroke="#fff" stroke-opacity=".42" stroke-width="1"/></g>
-  <rect x="16" y="17.5" width="69" height="10.5" rx="3" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2"/>
-  <g class="k-acc k-acc-santa" transform="rotate(-7 60 17)"><path d="M47.5 16.5C48 7.5 57 1.8 67.5 4.2C74.5 5.8 79.5 10 81 15L74 13.2C72.6 14.2 72 15.4 72 16.5Z" fill="#e5484d"/><path d="M47.5 16.5C48 11 51 7 55 5" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1.6" stroke-linecap="round"/><rect x="45" y="14.4" width="29.5" height="5.6" rx="2.8" fill="#fff"/><circle cx="81.3" cy="15.4" r="3.4" fill="#fff"/></g>
-  <g class="k-acc k-acc-beret"><path d="M39.5 16.4C38.5 9.6 49 6.2 60 7.2C70.5 8.2 77 12 74.5 16.4Z" fill="#c8443c"/><path d="M41 16.3H74" stroke="#8f2f29" stroke-width="2.6" stroke-linecap="round"/><path d="M58.5 7.4l1.6-3.8" stroke="#8f2f29" stroke-width="1.7" stroke-linecap="round"/></g>
-  <g class="k-acc k-acc-party" transform="rotate(9 62 17)"><path d="M54 17.5L62 2L70 17.5Z" fill="${PINK}" stroke="#fff" stroke-opacity=".5" stroke-width=".8" stroke-linejoin="round"/><path d="M57.4 11.4l8.8 3.2M60 6.4l5 1.9" stroke="#fff" stroke-opacity=".85" stroke-width="1.6" stroke-linecap="round"/><circle cx="62" cy="2" r="2.5" fill="${GOLD}"/></g></g>
- <circle cx="19.5" cy="29" r="2.7" fill="#c7d2e8" stroke="${GLASS_INK}" stroke-width="1"/>
- <text class="k-x k-back" x="50" y="67" text-anchor="middle" font-size="15" font-weight="700" fill="${GLASS_CHALK}" fill-opacity=".88">哼</text>
- <g data-k="face">
+  <rect x="16" y="17.5" width="69" height="10.5" rx="3" fill="none" stroke="${GLASS_RIM}" stroke-width="1.2" pointer-events="none"/>
+  <g class="k-acc k-acc-santa" transform="rotate(-7 60 17)" pointer-events="none"><path d="M47.5 16.5C48 7.5 57 1.8 67.5 4.2C74.5 5.8 79.5 10 81 15L74 13.2C72.6 14.2 72 15.4 72 16.5Z" fill="#e5484d"/><path d="M47.5 16.5C48 11 51 7 55 5" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="1.6" stroke-linecap="round"/><rect x="45" y="14.4" width="29.5" height="5.6" rx="2.8" fill="#fff"/><circle cx="81.3" cy="15.4" r="3.4" fill="#fff"/></g>
+  <g class="k-acc k-acc-beret" pointer-events="none"><path d="M39.5 16.4C38.5 9.6 49 6.2 60 7.2C70.5 8.2 77 12 74.5 16.4Z" fill="#c8443c"/><path d="M41 16.3H74" stroke="#8f2f29" stroke-width="2.6" stroke-linecap="round"/><path d="M58.5 7.4l1.6-3.8" stroke="#8f2f29" stroke-width="1.7" stroke-linecap="round"/></g>
+  <g class="k-acc k-acc-party" transform="rotate(9 62 17)" pointer-events="none"><path d="M54 17.5L62 2L70 17.5Z" fill="${PINK}" stroke="#fff" stroke-opacity=".5" stroke-width=".8" stroke-linejoin="round"/><path d="M57.4 11.4l8.8 3.2M60 6.4l5 1.9" stroke="#fff" stroke-opacity=".85" stroke-width="1.6" stroke-linecap="round"/><circle cx="62" cy="2" r="2.5" fill="${GOLD}"/></g></g>
+ <circle cx="19.5" cy="29" r="2.7" fill="#c7d2e8" stroke="${GLASS_INK}" stroke-width="1" pointer-events="none"/>
+ <text class="k-x k-back" x="50" y="67" text-anchor="middle" font-size="15" font-weight="700" fill="${GLASS_CHALK}" fill-opacity=".88" pointer-events="none">哼</text>
+ <g data-k="face" pointer-events="none">
   <g data-k="eyes" class="k-x k-open" filter="url(#mcgk-eglow)"><rect x="34.5" y="52" width="8.5" height="13" rx="4.25" fill="${MINT}"/><rect x="57" y="52" width="8.5" height="13" rx="4.25" fill="${MINT}"/><circle cx="37.6" cy="55.6" r="1.5" fill="#fff"/><circle cx="60.1" cy="55.6" r="1.5" fill="#fff"/><circle cx="40.3" cy="61.4" r=".8" fill="#fff" fill-opacity=".75"/><circle cx="62.8" cy="61.4" r=".8" fill="#fff" fill-opacity=".75"/></g>
   <path class="k-x k-happy" d="M34 61.5Q38.75 54 43.5 61.5M56.5 61.5Q61.25 54 66 61.5" fill="none" stroke="${MINT}" stroke-width="3.2" stroke-linecap="round" filter="url(#mcgk-eglow)"/>
   <path class="k-x k-sleep" d="M34 59.5Q38.75 63 43.5 59.5M56.5 59.5Q61.25 63 66 59.5" fill="none" stroke="${MINT}" stroke-width="2.6" stroke-linecap="round"/>
@@ -217,6 +217,6 @@ ${MOUTHS.map(m => `.mcgk[data-mouth=${m}] .k-m-${m}`).join(',')}{display:inline}
 .mcgk-stage[data-dock] .mcgk-dock-hit{display:block}
 .mcgk-stage[data-dock=left] .mcgk-dock-hit{right:0}
 .mcgk-stage[data-dock=right] .mcgk-dock-hit{left:0}
-.mcgk-stage .k-hit{touch-action:none}.mcgk-stage{touch-action:auto}
+.mcgk-stage,.mcgk-stage>svg,.mcgk-stage .k-hit{touch-action:none}.mcgk-menu,.mcgk-menu .m-eggs{touch-action:pan-y}
 @media(prefers-reduced-motion:reduce){.mcgk-bubble,.mcgk-menu{transition:opacity .16s ease;transform:none}}`
 }

@@ -13,6 +13,7 @@ const props = defineProps({
   pluginId: { type: String, default: '' },
   sourcePluginId: { type: String, default: '' },
   inline: { type: Boolean, default: false },
+  appFullscreen: { type: Boolean, default: false },
   saving: { type: Boolean, default: false },
   saveError: { type: String, default: '' },
   initialMeta: { type: Promise, default: null },
@@ -70,6 +71,7 @@ const NULLABLE_NUMERIC_KEYS = [
 
 const activeTab = ref('basic')
 const heading = ref(null)
+const formScrollRef = ref(null)
 const loadingMeta = ref(true)
 const metaError = ref('')
 const loadingLibraries = ref(false)
@@ -631,6 +633,14 @@ watch(libraryKey, () => {
   nextTick(queueBasicWarmup)
 }, { flush: 'sync' })
 
+watch(activeTab, () => {
+  if (host.isAppRuntime.value) {
+    window.scrollTo?.({ top: 0 })
+  } else {
+    formScrollRef.value?.scrollTo?.({ top: 0 })
+  }
+})
+
 watch([activeTab, persistedConfig], () => { void loadActivePanel() })
 
 onBeforeUnmount(() => {
@@ -651,8 +661,17 @@ onMounted(() => {
 </script>
 
 <template>
-  <div id="mcg-form" class="mcg-shell mcg-theme-scope mcg-form" :class="{ 'mcg-app-runtime': host.isAppRuntime.value, 'mcg-dark': host.isDark.value }">
-    <header class="mcg-topbar" data-native-dialog-header>
+  <div
+    id="mcg-form"
+    class="mcg-shell mcg-theme-scope mcg-form"
+    :class="{
+      'mcg-app-runtime': host.isAppRuntime.value,
+      'mcg-web-app-page': appFullscreen && !host.isAppRuntime.value,
+      'mcg-dark': host.isDark.value,
+    }"
+  >
+    <div ref="formScrollRef" class="mcg-form-scroll">
+      <header class="mcg-topbar" data-native-dialog-header>
       <div class="mcg-brand">
         <VIcon icon="mdi-cog-outline" :color="ACCENT" size="22" aria-hidden="true" />
         <div>
@@ -927,29 +946,22 @@ onMounted(() => {
         <span>无法加载当前设置页签。</span>
         <button type="button" class="mcg-action-btn mcg-action-btn--line mcg-action-btn--sm" @click="loadActivePanel">重试</button>
       </div>
-      <div v-else class="py-4" role="status">
-        <div class="mcg-section-note">正在打开设置页签…</div>
-        <VSkeletonLoader aria-hidden="true" type="list-item-two-line, article" />
-      </div>
+      <WaveLoader v-else label="正在打开设置页签" />
     </template>
+    </div>
 
-    <!-- 底部安全区吸底保存栏（仅配置就绪后显示，避免过渡动画期间出现左下/右下按钮） -->
-    <footer v-if="persistedConfig" class="mcg-sticky-footer">
+    <!-- 多端底部固定操作栏（Web 端锁定在弹窗底边外层不随内容滚动，App 端固定在屏幕底部安全区） -->
+    <footer v-if="persistedConfig" class="mcg-fixed-footer">
       <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="effectiveSaving" @click="emit('switch')">
-        <VIcon icon="mdi-database-eye-outline" size="16" aria-hidden="true" />
-        <span>查看数据</span>
+        <VIcon icon="mdi-home-outline" size="15" aria-hidden="true" />
+        <span>返回主页</span>
       </button>
 
-      <div class="mcg-footer-right">
-        <button type="button" class="mcg-action-btn mcg-action-btn--line" :disabled="effectiveSaving" @click="emit('close')">
-          取消
-        </button>
-        <!-- 保存按钮使用黛青墨黑底配素宣白字；颜色权重由 workshop.css 复合选择器 + vite.config.js 宿主样式护盾双重保障，防止被 MP Web 宿主 [type=button]{color:inherit} 覆盖 -->
-        <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="effectiveSaving || !persistedConfig" @click="handleSave">
-          <VIcon icon="mdi-content-save-outline" size="16" aria-hidden="true" />
-          <span>{{ effectiveSaving ? '正在保存…' : '保存设置' }}</span>
-        </button>
-      </div>
+      <!-- 保存按钮使用黛青墨黑底配素宣白字；颜色权重由 workshop.css 复合选择器 + vite.config.js 宿主样式护盾双重保障，防止被 MP Web 宿主 [type=button]{color:inherit} 覆盖 -->
+      <button type="button" class="mcg-action-btn mcg-action-btn--ink" :disabled="effectiveSaving || !persistedConfig" @click="handleSave">
+        <VIcon icon="mdi-content-save-outline" size="15" aria-hidden="true" />
+        <span>{{ effectiveSaving ? '正在保存…' : '保存设置' }}</span>
+      </button>
     </footer>
 
     <ServerFileBrowserModal :host="host" />

@@ -1834,7 +1834,7 @@ ${thirdActionHtml}
 
   function onDown(e) {
     const handle = e.target.closest?.('.k-hit')
-    if (e.button !== 0 || !handle || k.drag) return
+    if ((e.pointerType === 'mouse' && e.button !== 0) || !handle || k.drag) return
     e.preventDefault()
     e.stopPropagation()
     wake()
@@ -1842,6 +1842,7 @@ ${thirdActionHtml}
     const isTouch = nativeStage || e.pointerType === 'touch'
     const d = (k.drag = {
       id: e.pointerId,
+      captureEl: handle,
       isTouch,
       sx: e.clientX,
       sy: e.clientY,
@@ -1871,7 +1872,17 @@ ${thirdActionHtml}
       }
     }, isTouch ? 420 : 580)
     root.classList.add('drag')
-    root.setPointerCapture?.(e.pointerId)
+    try {
+      handle.setPointerCapture?.(e.pointerId)
+    } catch {
+      // 部分移动端浏览器对 SVG 节点捕获抛错，依靠 document 捕获阶段监听兜底
+    }
+  }
+
+  function onTouchMove(e) {
+    if (k.drag && !k.drag.held && e.cancelable) {
+      e.preventDefault()
+    }
   }
 
   function onMove(e) {
@@ -2039,7 +2050,11 @@ ${thirdActionHtml}
     setInteracting(false)
     host.clearTimeout(d.press)
     root.classList.remove('drag')
-    if (root.hasPointerCapture?.(e.pointerId)) root.releasePointerCapture(e.pointerId)
+    try {
+      if (d.captureEl?.hasPointerCapture?.(e.pointerId)) d.captureEl.releasePointerCapture(e.pointerId)
+    } catch {
+      // ignore release failure
+    }
     if (e.type !== 'pointerup') {
       if (k.mode === 'drag') {
         k.mode = 'air'
@@ -3383,10 +3398,10 @@ ${thirdActionHtml}
 
   // App 原生透明悬浮层仅注册必要的指针与生命周期监听，不监听无意义的桌面 DOM 全局捕获事件
   const coreListeners = [
-    [doc, 'pointermove', onMove, { passive: true }],
+    [doc, 'pointermove', onMove, { passive: true, capture: true }],
+    [doc, 'touchmove', onTouchMove, { passive: false, capture: true }],
     [doc, 'pointerup', onUp, true],
     [doc, 'pointercancel', onUp, true],
-    [root, 'lostpointercapture', onUp, false],
     [doc, 'pointerdown', onOutside, true],
     [doc, 'visibilitychange', onVisible, false],
     [host, 'resize', onResize, { passive: true }],

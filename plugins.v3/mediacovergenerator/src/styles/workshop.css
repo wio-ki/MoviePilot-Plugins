@@ -1419,29 +1419,134 @@
   transform: scale(1.08);
 }
 
-.mcg-sticky-footer {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
+/* 设置页多端固定底栏布局（彻底抛弃易受 VDialog backface-visibility 与 App overflow-x:hidden 破坏的 position: sticky）：
+ * - Web 桌面弹窗 / 移动全屏弹窗 / Web 全页：外层 .mcg-shell.mcg-form 为 flex 列容器，内容在 .mcg-form-scroll 内独立滚动，
+ *   .mcg-fixed-footer 位于滚动区之外，物理锁定底部永不位移或悬空；
+ * - MoviePilot-App：外层关闭 container-type 保持原生 WebView 顺滑滚动，.mcg-fixed-footer 使用 position: fixed 固定屏幕底部安全区。
+ */
+.mcg-shell.mcg-form {
+  container-type: normal;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: 20px calc(-1 * var(--mcg-pad-x)) calc(-24px - max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)));
-  padding: 12px var(--mcg-pad-x) calc(12px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)));
-  background: var(--mcg-elevated);
-  border-top: 1px solid var(--mcg-rule);
-  backdrop-filter: blur(var(--mcg-blur));
-  -webkit-backdrop-filter: blur(var(--mcg-blur));
+  flex-direction: column;
+  max-block-size: calc(100dvh - 52px);
+  min-block-size: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
-.mcg-footer-right {
+.mcg-shell.mcg-form.mcg-web-app-page {
+  block-size: calc(100dvh - 76px);
+  max-block-size: calc(100dvh - 76px);
+}
+
+@media (max-width: 959px) {
+  .mcg-shell.mcg-form:not(.mcg-app-runtime):not(.mcg-web-app-page) {
+    block-size: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    max-block-size: 100dvh;
+  }
+}
+
+.mcg-form-scroll {
+  container: mcg / inline-size;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  -webkit-overflow-scrolling: touch;
+  padding: 16px var(--mcg-pad-x) 24px;
+  scroll-padding-bottom: 24px;
+}
+
+.mcg-fixed-footer {
+  flex: none;
+  position: relative;
+  z-index: 20;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
-  margin-left: auto;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px var(--mcg-pad-x);
+  background: var(--mcg-elevated);
+  border-top: 1px solid var(--mcg-rule);
+  box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.06);
+}
+
+.mcg-fixed-footer .mcg-action-btn {
+  min-block-size: 34px;
+  padding: 0 13px;
+  font-size: 12.5px;
+  border-radius: 9px;
+  gap: 5px;
+}
+
+@media (pointer: coarse) {
+  .mcg-fixed-footer .mcg-action-btn {
+    min-block-size: 36px;
+    padding: 0 14px;
+    font-size: 12.5px;
+    border-radius: 9px;
+  }
+}
+
+.mcg-shell.mcg-dark .mcg-fixed-footer {
+  box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.28);
+}
+
+.mcg-shell.mcg-form.mcg-app-runtime {
+  display: block;
+  block-size: auto;
+  max-block-size: none;
+  overflow: visible;
+  padding: 0;
+}
+
+.mcg-shell.mcg-form.mcg-app-runtime .mcg-form-scroll {
+  overflow: visible;
+  scrollbar-gutter: auto;
+  padding-top: max(12px, var(--mp-safe-top, 0px));
+  padding-inline: var(--mcg-pad-x);
+  padding-bottom: calc(82px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)) * 0.7);
+  scroll-padding-bottom: calc(96px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)) * 0.7);
+}
+
+/* App 端固定底栏：均衡上下留白，既安全避开底部系统指示条，又令按钮在底栏中视觉居中 */
+.mcg-shell.mcg-form.mcg-app-runtime .mcg-fixed-footer {
+  position: fixed;
+  inset-inline: 0;
+  inset-block-end: 0;
+  z-index: 30;
+  padding-block-start: calc(11px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)) * 0.2);
+  padding-block-end: calc(11px + max(env(safe-area-inset-bottom, 0px), var(--mp-safe-bottom, 0px)) * 0.45);
+  padding-inline: calc(14px + max(env(safe-area-inset-left, 0px), var(--mp-safe-left, 0px))) calc(14px + max(env(safe-area-inset-right, 0px), var(--mp-safe-right, 0px)));
+}
+
+/* 移动 Web 端（MoviePilot V3 app-responsive-input）输入框与下拉框底色与边框补强：
+ * MoviePilot Web 在移动端（<600px）会隐藏 Vuetify 轮廓线并将字段背景设为透明，导致输入框/下拉框浮在白底上难以辨识；
+ * 此处为非 App 的 Web 端输入与多行控件容器补回与「设置-标题」一致的柔和软填充底色、细边框与聚焦态，不触碰任何 .v- 选择器。
+ */
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--field .app-responsive-input__control,
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--multiline .app-responsive-input__control {
+  background: var(--mcg-soft-input-bg);
+  border: 1px solid var(--mcg-rule);
+  border-radius: 11px;
+  padding-inline: 8px;
+  min-block-size: 40px;
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--field .app-responsive-input__control:hover,
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--multiline .app-responsive-input__control:hover {
+  background: var(--mcg-soft-input-hover);
+  border-color: var(--mcg-rule-2);
+}
+
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--field .app-responsive-input__control:focus-within,
+.mcg-shell:not(.mcg-app-runtime) .app-responsive-input--multiline .app-responsive-input__control:focus-within {
+  background: var(--mcg-soft-card-bg);
+  border-color: var(--mcg-accent);
+  box-shadow: 0 0 0 3px var(--mcg-focus-ring);
 }
 
 /* Lightbox 预览弹窗 */

@@ -1174,6 +1174,7 @@ onBeforeUnmount(() => {
       :plugin-id="pluginId"
       :source-plugin-id="sourcePluginId"
       inline
+      :app-fullscreen="appFullscreen"
       :saving="settingsSaving"
       :save-error="settingsError"
       :initial-meta="initialSettingsMeta"
