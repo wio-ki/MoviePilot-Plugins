@@ -17,15 +17,16 @@ CASCADE_DIR = Path(__file__).parent / "cascades"
 # 检测用的图长边。够看清画面里偏小的脸，又不至于太慢
 DETECT_SIZE = 512
 # 模型文件、水平翻转再检测一遍（模型只认一个朝向）、合并所需的最少相邻命中、缩放步长
+# frontal（45×45）速度比 anime（24×24）快 4~5 倍且真人检出更准，排在首位以便尽早命中
 CASCADES = {
-    "anime": ("lbpcascade_animeface.xml", False, 3, 1.15),
     "frontal": ("lbpcascade_frontalface_improved.xml", False, 3, 1.15),
+    "anime": ("lbpcascade_animeface.xml", False, 3, 1.15),
     "profile": ("lbpcascade_profileface.xml", True, 4, 1.15),
 }
 # 什么都没找到时放宽到这个命中数
 WEAK_NEIGHBORS = 2
 # 同一张图生成多款风格时不重复检测
-RESULT_CACHE_SIZE = 256
+RESULT_CACHE_SIZE = 1024
 
 _cache = {}
 _cache_lock = threading.Lock()
@@ -192,27 +193,28 @@ def _detect_one(cascade, source, scale_step, min_face, max_face):
         else:
             scaled = source.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
         gray = np.asarray(scaled, dtype=np.int32)
-        xs, ys = _scan(cascade, gray, 1 if scale >= 2.0 else 2)
+        xs, ys = _scan(cascade, gray, 1 if scale >= 2.5 else 2)
         for x_pos, y_pos in zip(xs.tolist(), ys.tolist()):
             boxes.append((x_pos * width / float(scaled_w), y_pos * height / float(scaled_h), window[0], window[1]))
         scale *= scale_step
     return [(*box, count) for box, count in _group(boxes)]
 
 
-def detect_faces(image, key=None, strong_only=False, all_profiles=False):
+def detect_faces(image, key=None, strong_only=False, all_profiles=False, *, skip_anime=False, skip_rotated=False):
     """
     返回画面里的脸：[(x0, y0, x1, y1, kind)]，坐标是 0~1 的比例。kind 为 anime、frontal 或 profile。
     模型文件不存在时返回空列表，调用方退回按内容取景。key 标识图片内容，相同的 key 不重复检测。
     strong_only 为真时不接受命中少的结果，也不找侧脸；all_profiles 为真时即使已检出正脸也继续扫描左右侧脸，
     确保双人剧照中一名正脸 + 一名侧脸的人物都能被完整识别，杜绝裁切削掉侧脸人物。
+    skip_anime 为真时跳过动画脸级联（真人影视提速 4~5 倍且消除误检）；skip_rotated 跳过 ±16° 倾角补检。
     """
     if key is not None:
-        key = (key, strong_only, all_profiles)
+        key = (key, strong_only, all_profiles, bool(skip_anime), bool(skip_rotated))
         with _cache_lock:
             if key in _results:
                 _results.move_to_end(key)
                 return _results[key]
-    result = _detect(image, strong_only, all_profiles)
+    result = _detect(image, strong_only, all_profiles, skip_anime=bool(skip_anime), skip_rotated=bool(skip_rotated))
     if key is not None:
         with _cache_lock:
             _results[key] = result
@@ -360,7 +362,7 @@ def _detect_rotated_fallback(gray, rgb_arr, is_color_photo):
     return out
 
 
-def _detect(image, strong_only=False, all_profiles=False):
+def _detect(image, strong_only=False, all_profiles=False, *, skip_anime=False, skip_rotated=False):
     width, height = image.size
     # 严格裁图模式统一使用 544px BICUBIC 锐利缩图（兼顾小脸召回与速度，并保证选图与渲染检测结果完全一致）
     target_det = 544 if all_profiles else DETECT_SIZE
@@ -377,9 +379,14 @@ def _detect(image, strong_only=False, all_profiles=False):
     found = []
     weak = []
     for name, (_file, mirror, neighbors, step) in CASCADES.items():
+        if skip_anime and name == "anime":
+            continue
         cascade = _load(name)
         # 侧脸模型要左右各跑一遍；常规选图已找到正脸时可跳过，严格裁图（all_profiles=True）必须检全左右侧脸防漏次脸
         if cascade is None or (mirror and (strong_only or (found and not all_profiles))):
+            continue
+        # 常规初筛（strong_only=True）下若 frontal 已命中可靠正脸，不必再跑慢 5 倍的 anime 级联
+        if strong_only and name == "anime" and found:
             continue
         eff_step = 1.14 if all_profiles else step
         eff_neighbors = 3 if (all_profiles and name == "profile") else neighbors
@@ -415,7 +422,7 @@ def _detect(image, strong_only=False, all_profiles=False):
                 elif count >= WEAK_NEIGHBORS and name != "anime":
                     weak.append(entry)
     # 严格裁图模式若 0° 正/侧脸均未命中，补做轻量 360px ±16° 倾角扫描抓出歪头/仰躺人物
-    if all_profiles and not found:
+    if all_profiles and (not skip_rotated) and not found:
         rot_hits = _detect_rotated_fallback(gray, rgb_arr, is_color_photo)
         if rot_hits:
             found.extend(rot_hits)

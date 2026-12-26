@@ -118,6 +118,7 @@ from app.plugins.mediacovergenerator.security import (
 )
 from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT, FontService, download_strategies
+from app.plugins.mediacovergenerator.services.quality_cache import PersistentQualityCache
 from app.plugins.mediacovergenerator.services.media_source import (
     LIVE_TV_TYPE,
     SERVER_TYPE_NAMES,
@@ -309,9 +310,6 @@ class MediaCoverGenerator(_PluginBase):
         self._library_cache = ScopedTTLCache(
             maxsize=64, ttl=LIBRARY_CACHE_SECONDS, region=f"mcg_lib_{self._instance_id()}"
         )
-        self._assessment_cache = ScopedTTLCache(
-            maxsize=512, ttl=86400, region=f"mcg_assess_{self._instance_id()}"
-        )
         self._server_retry_at = 0.0
         self._monitor_sort = ""
         if not self._update_lock.locked():
@@ -322,6 +320,9 @@ class MediaCoverGenerator(_PluginBase):
 
         data_path = self.get_data_path()
         (data_path / "input").mkdir(parents=True, exist_ok=True)
+        # 持久化 SQLite + 内存热 LRU 选图缓存（10,000 条 / 30 天，按图片 tag 自动有效，重启或保存配置不丢失）
+        if not isinstance(getattr(self, "_assessment_cache", None), PersistentQualityCache):
+            self._assessment_cache = PersistentQualityCache(data_path)
         self._covers_path = data_path / "input"
         self._fonts = FontService(data_path, self._plugin_dir)
         self._storage = CoverStorageService(data_path, self._plugin_dir)
@@ -384,11 +385,14 @@ class MediaCoverGenerator(_PluginBase):
             logger.error(f"停止动态封面工坊服务失败: {error}")
 
     def close(self) -> None:
-        """实现 V3 `_PluginBase.close()` 钩子，卸载或重载时释放全部缓存与连接。"""
+        """实现 V3 `_PluginBase.close()` 钩子，卸载或重载时释放内存缓存并安全关闭持久化连接。"""
         self.stop_service()
         try:
             self._library_cache.clear()
-            self._assessment_cache.clear()
+            if hasattr(self._assessment_cache, "close"):
+                self._assessment_cache.close()
+            else:
+                self._assessment_cache.clear()
         except Exception:
             pass
 

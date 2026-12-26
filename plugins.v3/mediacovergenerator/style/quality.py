@@ -29,11 +29,21 @@ from PIL import Image, ImageFilter, ImageOps
 
 from app.plugins.mediacovergenerator.style.faces import detect_faces
 
-# 选图算法版本标识：v13 升级为「先高召回识别人脸 -> 围绕人脸无损自由定裁剪框」+ 04/16 严格人脸优先门槛
-QUALITY_ALGO_VERSION = "v13"
+# 选图算法版本标识：v25.1（v25 冻结参数 + 384px 真人正脸提速防漏检 + 持久化磁盘缓存）
+QUALITY_ALGO_VERSION = "v25.1"
 CROP_BOX_SIDECAR = ".mcg_crops.json"
 
-# 04 预告 / 16 窥视在 16:9 画布上的真实 1:1 窗口占比（禁止缩放/压扁/拉糊！）
+# 16 窥视暗黑/恐怖/悬疑题材亲和关键词与明亮甜宠冲突关键词
+_DARK_MOOD_GENRES = (
+    "恐怖", "惊悚", "悬疑", "犯罪", "黑暗", "血腥", "灵异", "丧尸", "僵尸", "鬼怪", "暗黑", "黑帮", "惊栗",
+    "horror", "thriller", "mystery", "crime", "noir", "slasher", "gore", "zombie",
+)
+_BRIGHT_CLASH_GENRES = (
+    "喜剧", "爱情", "家庭", "儿童", "少儿", "音乐", "歌舞", "综艺", "真人秀", "脱口秀",
+    "comedy", "romance", "family", "kids", "children", "musical", "variety", "reality",
+)
+
+# 04 预告 / 16 窥视在 16:9 画布上的真实 1:1 窗口占比（横图按 1:1 画布比例，竖图采用全宽优先等比裁剪）
 TRAILER_CANVAS_W_FRAC = 0.872 - 0.492 + 0.098  # 0.4780（1920px 下 918px）
 TRAILER_CANVAS_H_FRAC = 0.925 - 0.075          # 0.8500（1080px 下 918px）
 EYE_CANVAS_W_FRAC = 0.930 - 0.070              # 0.8600（1920px 下 1651px）
@@ -47,22 +57,28 @@ def _native_cutout_size(
     target_aspect: float,
 ) -> Tuple[float, float]:
     """
-    计算在源图上的「1:1 原比例零压缩、零放大、零压扁」固定裁剪窗口尺寸 (win_w, win_h)：
-    等价于将源图按原始比例铺满 16:9 画布底图后，用固定形状的 04 斜窗或 16 杏仁眼在源图上自由平移裁切！
+    计算在源图上的零变形等比裁剪窗口尺寸 (win_w, win_h)：
+    - 横图（>= POSTER_ASPECT）：按 16:9 画布底图 1:1 原比例裁切；
+    - 竖版海报（< POSTER_ASPECT）：采用【全宽优先等比裁剪】（win_w = min(1.0, tgt_a / src_a)），
+      彻底避免把竖图强行缩小到 47.8% 半宽导致放大发糊与切脸！
     严格保证 (win_w * src_aspect) / win_h == target_aspect 且 win_w <= 1.0, win_h <= 1.0。
     """
     src_a = max(1e-4, float(src_aspect))
     tgt_a = max(1e-4, float(target_aspect))
+    if src_a < POSTER_ASPECT:
+        win_w = min(1.0, tgt_a / src_a)
+        win_h = win_w * src_a / tgt_a
+        if win_h > 1.0:
+            win_h = 1.0
+            win_w = win_h * tgt_a / src_a
+        return (min(1.0, max(0.05, win_w)), min(1.0, max(0.05, win_h)))
     canvas_a = 16.0 / 9.0
     if src_a >= canvas_a:
-        # 源图等于或宽于 16:9：按画布高度 1:1 对齐，不缩放不压缩
         win_h = float(canvas_h_frac)
         win_w = win_h * tgt_a / src_a
     else:
-        # 源图窄于 16:9：按画布宽度 1:1 对齐，保证等比不拉伸
         win_w = float(canvas_w_frac)
         win_h = win_w * src_a / tgt_a
-    # 仅在极端非标比例超界时等比收敛，永远严守精确目标宽高比、绝不压扁变形！
     if win_w > 1.0:
         win_w = 1.0
         win_h = win_w * src_a / tgt_a
@@ -770,6 +786,9 @@ class CropPlacement:
     top_skin_cut: float = 0.0
     side_skin_cut: float = 0.0
     crop_skin_frac: float = 0.0
+    text_intrusion: float = 0.0
+    crop_sat_mean: float = 0.0
+    crop_extreme_sat: float = 0.0
 
 
 @dataclass
@@ -801,6 +820,39 @@ class EyePlacement:
     top_skin_cut: float = 0.0
     side_skin_cut: float = 0.0
     eye_skin_frac: float = 0.0
+    text_intrusion: float = 0.0
+    eye_sat_mean: float = 0.0
+    eye_extreme_sat: float = 0.0
+
+
+def _poster_text_intrusion(image: Image.Image, box: Tuple[float, float, float, float], is_poster: bool) -> float:
+    """估算竖版海报裁切框内闯入片名大字/演职员文字区的程度（0..1），优先避开海报底部 28% 高对比笔画区。"""
+    if not is_poster:
+        return 0.0
+    bx0, by0, bx1, by1 = box
+    # 竖版海报片名大字多在底部 y >= 0.68 或顶边 y <= 0.14；检测裁切窗落入这些带内的高对比笔画密度
+    overlap_bot = max(0.0, by1 - 0.68) / max(1e-4, by1 - by0)
+    if overlap_bot <= 0.02 and by0 >= 0.10:
+        return 0.0
+    try:
+        w_img, h_img = image.size
+        crop_px = (bx0 * w_img, by0 * h_img, bx1 * w_img, by1 * h_img)
+        g = image.convert("L").resize((120, 120), Image.Resampling.BILINEAR, box=crop_px)
+        lap = np.abs(
+            np.asarray(
+                g.filter(ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), 1, 128)),
+                dtype=np.float32,
+            ) - 128.0
+        )
+        # 裁切框最底 22%（对应原图底部片名区）的极端锐利笔画密度
+        bot_band = lap[int(120 * 0.76):, :]
+        top_band = lap[:int(120 * 0.16), :]
+        bot_stroke = float((bot_band > 46.0).mean()) if overlap_bot > 0.04 else 0.0
+        top_stroke = float((top_band > 46.0).mean()) if by0 < 0.08 else 0.0
+        raw_t = max(bot_stroke * min(1.0, overlap_bot * 2.5), top_stroke * 0.65)
+        return float(min(1.0, max(0.0, (raw_t - 0.07) * 4.2)))
+    except Exception:
+        return 0.0
 
 
 def find_best_rect_crop(
@@ -1396,6 +1448,79 @@ def _solve_protagonist_crop_window(
     return best_box, best_stats
 
 
+def _fit_dict_to_crop_placement(fit: Dict[str, Any]) -> CropPlacement:
+    box_raw = fit.get("box") or (0.0, 0.0, 1.0, 1.0)
+    box = (float(box_raw[0]), float(box_raw[1]), float(box_raw[2]), float(box_raw[3]))
+    return CropPlacement(
+        box=box,
+        focus_x=0.5,
+        focus_y=0.42,
+        has_face=bool(fit.get("has_face")),
+        face_count=int(fit.get("face_count", 0)),
+        included_faces=int(fit.get("included_faces", 0)),
+        head_vis=float(fit.get("head_vis", 0.0)),
+        raw_vis=float(fit.get("raw_vis", 0.0)),
+        head_h_crop=float(fit.get("head_h", 0.0)),
+        head_clipped=bool(fit.get("head_clipped")),
+        body_bleed=bool(fit.get("body_bleed")),
+        scrim_overlap=0.0,
+        crop_sharpness=float(fit.get("crop_sharp", 0.0)),
+        crop_brightness=float(fit.get("crop_luma", 0.0)),
+        crop_contrast=float(fit.get("crop_contrast", 0.0)),
+        subject_focus=float(fit.get("subj_focus", 1.0)),
+        white_frac=float(fit.get("white_frac", 0.0)),
+        zoom=float(fit.get("zoom", 1.0)),
+        crop_drab_frac=0.0,
+        crop_vivid_frac=float(fit.get("crop_vivid_c", 0.0)),
+        crop_p50=float(fit.get("crop_p50", 0.0)),
+        crop_colorfulness=float(fit.get("crop_chroma", 0.0)) * 255.0,
+        rim_slice=float(fit.get("rim_slice", 0.0)),
+        empty_frac=float(fit.get("empty_frac", 0.0)),
+        top_skin_cut=float(fit.get("top_skin_cut", 0.0)),
+        side_skin_cut=float(fit.get("side_skin_cut", 0.0)),
+        crop_skin_frac=0.0,
+        text_intrusion=float(fit.get("poly_text_in", 0.0)),
+        crop_sat_mean=float(fit.get("crop_chroma", 0.0)),
+        crop_extreme_sat=float(fit.get("crop_ex_sat", 0.0)),
+    )
+
+
+def _fit_dict_to_eye_placement(fit: Dict[str, Any]) -> EyePlacement:
+    box_raw = fit.get("box") or (0.0, 0.0, 1.0, 1.0)
+    box = (float(box_raw[0]), float(box_raw[1]), float(box_raw[2]), float(box_raw[3]))
+    return EyePlacement(
+        box=box,
+        has_face=bool(fit.get("has_face")),
+        head_vis=float(fit.get("head_vis", 0.0)),
+        raw_vis=float(fit.get("raw_vis", 0.0)),
+        eye_vis=float(fit.get("eye_vis", 0.0)),
+        head_h_eye=float(fit.get("head_h", 0.0)),
+        head_clipped=bool(fit.get("head_clipped")),
+        body_bleed=bool(fit.get("body_bleed")),
+        face_count=int(fit.get("face_count", 0)),
+        included_faces=int(fit.get("included_faces", 0)),
+        eye_brightness=float(fit.get("crop_luma", 0.0)),
+        eye_contrast=float(fit.get("crop_contrast", 0.0)),
+        white_frac=float(fit.get("white_frac", 0.0)),
+        bright_bg_frac=float(fit.get("white_frac", 0.0)),
+        salience_focus=float(fit.get("subj_focus", 1.0)),
+        zoom=float(fit.get("zoom", 1.0)),
+        eye_sharpness=float(fit.get("crop_sharp", 0.0)),
+        eye_drab_frac=0.0,
+        eye_vivid_frac=float(fit.get("crop_vivid_c", 0.0)),
+        eye_p50=float(fit.get("crop_p50", 0.0)),
+        eye_colorfulness=float(fit.get("crop_chroma", 0.0)) * 255.0,
+        corner_slice=float(fit.get("rim_slice", 0.0)),
+        eye_empty_frac=float(fit.get("empty_frac", 0.0)),
+        top_skin_cut=float(fit.get("top_skin_cut", 0.0)),
+        side_skin_cut=float(fit.get("side_skin_cut", 0.0)),
+        eye_skin_frac=0.0,
+        text_intrusion=float(fit.get("poly_text_in", 0.0)),
+        eye_sat_mean=float(fit.get("crop_chroma", 0.0)),
+        eye_extreme_sat=float(fit.get("crop_ex_sat", 0.0)),
+    )
+
+
 def find_best_slant_window(
     image: Image.Image,
     key=None,
@@ -1403,177 +1528,26 @@ def find_best_slant_window(
     faces=None,
 ) -> CropPlacement:
     """
-    为 04 预告（右侧平行四边形斜窗，skew=0.205 + 右下角播放键）执行「主角优先无损自由裁图」：
-    先按面积+实焦锐度锁定第一主角与并列双主角，严守等比零压扁与高清下限，围绕主角自由定框并绝不舍主角保配角！
+    04 预告（右侧平行四边形斜窗，skew=0.205 + 右下角播放键）v25 几何求解器：
+    直连 v25_scorer（filter_faces_v25 + compute_title_map_v25 + solve_crop04_v25），
+    确保选图阶段与渲染兜底阶段 100% 使用同一套校准后的无损斜窗几何算法！
     """
-    n, raw_m, safe_m, rim_m, sweet_m, raw_ig, safe_ig = _get_slant_grids()
-    w_img, h_img = image.size
-    src_aspect = w_img / float(max(1, h_img))
-    is_poster = src_aspect < POSTER_ASPECT
-
-    if faces is None:
-        faces = _detect_crop_faces(image, key)
-    heads = _extract_detailed_heads(faces, image=image)
-
-    base_w, base_h = _native_cutout_size(
-        src_aspect, TRAILER_CANVAS_W_FRAC, TRAILER_CANVAS_H_FRAC, window_aspect
+    from app.plugins.mediacovergenerator.style.v25_scorer import (
+        compute_title_map_v25,
+        detect_faces_raw_v25,
+        extract_heads_v25,
+        filter_faces_v25,
+        solve_crop04_v25,
     )
-    max_sx0 = max(0.0, 1.0 - base_w)
-    max_sy0 = max(0.0, (0.86 if is_poster else 1.0) - base_h)
 
-    best_box = (
-        max_sx0 * 0.5,
-        max_sy0 * 0.35,
-        max_sx0 * 0.5 + base_w,
-        max_sy0 * 0.35 + base_h,
-    )
-    best_meta = (0.5, 0.42, False, 0, 0.0, 0.0, 0.0, False, False, 1.0)
-
-    if heads:
-        best_box, stats = _solve_protagonist_crop_window(
-            heads,
-            src_aspect=src_aspect,
-            is_poster=is_poster,
-            target_aspect=window_aspect,
-            canvas_w_frac=TRAILER_CANVAS_W_FRAC,
-            canvas_h_frac=TRAILER_CANVAS_H_FRAC,
-            grid_rows=n,
-            grid_cols=n,
-            raw_ig=raw_ig,
-            safe_ig=safe_ig,
-            require_eyes=False,
-            ideal_v=0.38,
-            ideal_head_h=0.36,
-            max_head_h_ok=0.64,
-            min_head_h_ok=0.16,
-            max_y_limit=(0.88 if is_poster else 1.0),
-            skew_frac=TRAILER_SKEW_FRAC,
-        )
-        inc, min_safe, min_raw, _min_eyes, lead_hh, clipped, bleed, used_zoom = stats
-        best_meta = (0.5, 0.42, True, inc, min_safe, min_raw, lead_hh, clipped, bleed, used_zoom)
-    else:
-        win_w, win_h = base_w, base_h
-        max_sx, max_sy = max_sx0, max_sy0
-        # 无脸场景同样严守 1:1 零缩放零压缩 + 肤色防切头感知：
-        # 固定尺寸斜窗在整幅 16:9 画面自由二维平移（29×13 网格），同步避免把漏检侧脸/人头切在顶边或左右斜边上！
-        sal = _saliency_map_no_face(image, is_poster)
-        sh, sw = sal.shape
-        sm_rgb_nf = np.asarray(image.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR), dtype=np.float32)
-        src_skin_nf = _skin_mask_rgb(sm_rgb_nf).astype(np.float32)
-        use_skin_guard = 0.008 <= float(src_skin_nf.mean()) <= 0.30
-        best_obj = -1e9
-        xs = [0.0] if max_sx < 1e-3 else np.linspace(0.0, max_sx, 29).tolist()
-        ys = [0.0] if max_sy < 1e-3 else np.linspace(0.0, max_sy, 13).tolist()
-        for sx in xs:
-            ix0, ix1 = int(round(sx * sw)), max(int(round(sx * sw)) + 2, int(round((sx + win_w) * sw)))
-            for sy in ys:
-                iy0, iy1 = int(round(sy * sh)), max(int(round(sy * sh)) + 2, int(round((sy + win_h) * sh)))
-                patch = Image.fromarray(np.clip(sal[iy0:iy1, ix0:ix1] * 255.0, 0, 255).astype(np.uint8), mode="L")
-                p_grid = np.asarray(patch.resize((n, n), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-                in_sweet = float((p_grid * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-                on_rim = float((p_grid * rim_m).sum() / max(1e-4, rim_m.sum()))
-                obj = in_sweet - 0.56 * on_rim - 0.18 * sy
-                if use_skin_guard:
-                    sk_p = Image.fromarray((src_skin_nf[iy0:iy1, ix0:ix1] * 255.0).astype(np.uint8), mode="L")
-                    sk_g = np.asarray(sk_p.resize((n, n), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-                    c_top, c_side = _measure_slant_directional_cuts(sk_g)
-                    sweet_sk = float((sk_g * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-                    obj += 0.35 * sweet_sk - 2.80 * c_top - 2.10 * c_side
-                if obj > best_obj:
-                    best_obj = obj
-                    best_box = (sx, sy, sx + win_w, sy + win_h)
-                    best_meta = (0.5, 0.42, False, 0, 0.0, 0.0, 0.0, False, False, 1.0)
-
-    # 实测平行四边形斜窗内部像素质量（扣除斜切掉的三角形外角！）
-    crop_px = (best_box[0] * w_img, best_box[1] * h_img, best_box[2] * w_img, best_box[3] * h_img)
-    patch_sm = image.convert("RGB").resize((n, n), Image.Resampling.BILINEAR, box=crop_px)
-    p_rgb = np.asarray(patch_sm, dtype=np.float32)
-    p_luma = p_rgb[..., 0] * 0.2126 + p_rgb[..., 1] * 0.7152 + p_rgb[..., 2] * 0.0722
-    p_hsv = np.asarray(patch_sm.convert("HSV"), dtype=np.float32) / 255.0
-    p_hue, p_sat = p_hsv[..., 0], p_hsv[..., 1]
-    vis_bool = raw_m > 0.5
-    vis_pix = p_luma[vis_bool]
-    vis_sat = p_sat[vis_bool]
-    vis_hue = p_hue[vis_bool]
-    crop_brightness = float(vis_pix.mean()) if vis_pix.size else 0.0
-    crop_contrast = float(vis_pix.std()) if vis_pix.size else 0.0
-    crop_p50 = float(np.percentile(vis_pix, 50)) if vis_pix.size else 0.0
-    crop_drab_frac = float(((vis_pix < 84.0) & ((vis_sat < 0.36) | ((vis_hue >= 0.13) & (vis_hue <= 0.42)))).mean()) if vis_pix.size else 0.0
-    crop_vivid_frac = float(((vis_sat >= 0.32) & (vis_pix >= 70.0) & (vis_pix <= 228.0)).mean()) if vis_pix.size else 0.0
-
-    # 清晰度与主体聚焦度（192×192 精确平行四边形内部）
-    hi_n = 192
-    hi_gray = image.convert("L").resize((hi_n, hi_n), Image.Resampling.BILINEAR, box=crop_px)
-    hi_lap = np.asarray(
-        hi_gray.filter(ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), 1, 128)),
-        dtype=np.float32,
-    ) - 128.0
-    hi_safe = np.asarray(
-        Image.fromarray((safe_m * 255).astype(np.uint8), mode="L").resize((hi_n, hi_n), Image.Resampling.NEAREST)
-    ) > 128
-    crop_sharpness = float(hi_lap[hi_safe].var()) if hi_safe.any() else float(hi_lap.var())
-
-    p_gx = np.abs(np.diff(p_luma, axis=1, prepend=p_luma[:, :1]))
-    p_gy = np.abs(np.diff(p_luma, axis=0, prepend=p_luma[:1, :]))
-    p_edge = p_gx + p_gy
-    core_e = float((p_edge * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-    rim_e = float((p_edge * rim_m).sum() / max(1e-4, rim_m.sum()))
-    subject_focus = core_e / max(1.0, rim_e)
-
-    hi_luma_sm = p_luma[vis_bool]
-    hi_sat_sm = p_sat[vis_bool]
-    hi_edge_sm = p_edge[vis_bool]
-    white_frac = float(((hi_luma_sm >= 214.0) & (hi_sat_sm < 0.16) & (hi_edge_sm < 18.0)).mean()) if hi_luma_sm.size else 0.0
-    crop_colorfulness = _region_colorfulness(p_rgb[vis_bool]) if vis_bool.any() else 0.0
-    empty_frac = float((hi_edge_sm < 7.5).mean()) if hi_edge_sm.size else 0.0
-
-    # 斜边切脸/切主体残留检测 + 四向边缘肤色滑窗峰值检测（仅在孤立肤色前景下生效，避免暖色夕阳/木桌/米墙误判！）
-    rim_bool = rim_m > 0.5
-    p_skin = _skin_mask_rgb(p_rgb)
-    skin_total = float(p_skin[vis_bool].mean()) if vis_bool.any() else 0.0
-    rim_skin = float(p_skin[rim_bool].mean()) if rim_bool.any() else 0.0
-    if 0.015 <= skin_total <= 0.34:
-        raw_top_cut, raw_side_cut = _measure_slant_directional_cuts(p_skin)
-        top_skin_cut = raw_top_cut if raw_top_cut >= max(0.28, skin_total * 1.55) else 0.0
-        side_skin_cut = raw_side_cut if raw_side_cut >= max(0.30, skin_total * 1.60) else 0.0
-    else:
-        top_skin_cut, side_skin_cut = 0.0, 0.0
-    rim_slice = 0.0
-    if 0.01 <= skin_total <= 0.32 and rim_skin > 0.095 and rim_skin > skin_total * 1.15:
-        rim_slice = min(1.0, (rim_skin - 0.08) * 3.8)
-    if rim_e > core_e * 1.32 and core_e > 4.0:
-        rim_slice = max(rim_slice, min(1.0, (rim_e / max(1.0, core_e) - 1.25) * 1.2))
-
-    fx, fy, has_face, included, head_vis, raw_vis, head_h_crop, clipped, bleed, used_zoom = best_meta
-    return CropPlacement(
-        box=best_box,
-        focus_x=fx,
-        focus_y=fy,
-        has_face=has_face,
-        face_count=len(heads),
-        included_faces=included,
-        head_vis=head_vis,
-        raw_vis=raw_vis,
-        head_h_crop=head_h_crop,
-        head_clipped=clipped,
-        body_bleed=bleed,
-        scrim_overlap=0.0,
-        crop_sharpness=crop_sharpness,
-        crop_brightness=crop_brightness,
-        crop_contrast=crop_contrast,
-        subject_focus=subject_focus,
-        white_frac=white_frac,
-        zoom=used_zoom,
-        crop_drab_frac=crop_drab_frac,
-        crop_vivid_frac=crop_vivid_frac,
-        crop_p50=crop_p50,
-        crop_colorfulness=crop_colorfulness,
-        rim_slice=rim_slice,
-        empty_frac=empty_frac,
-        top_skin_cut=top_skin_cut,
-        side_skin_cut=side_skin_cut,
-        crop_skin_frac=skin_total,
-    )
+    rgb = image.convert("RGB")
+    is_poster = (rgb.width / float(max(1, rgb.height))) < POSTER_ASPECT
+    raw_f = list(faces) if faces is not None else detect_faces_raw_v25(rgb, key)
+    clean_f = filter_faces_v25(raw_f, rgb, is_poster)
+    heads = extract_heads_v25(clean_f, rgb)
+    tmap = compute_title_map_v25(rgb, heads, is_poster)
+    fits = solve_crop04_v25(rgb, heads, tmap)
+    return _fit_dict_to_crop_placement(fits[0])
 
 
 def find_best_eye_window(
@@ -1583,166 +1557,26 @@ def find_best_eye_window(
     faces=None,
 ) -> EyePlacement:
     """
-    为 16 · 窥视（杏仁眼窗）执行「主角优先无损自由裁图」：
-    先按面积+实焦锐度锁定第一主角与并列双主角，严守杏仁眼宽高比（2.5055，零压扁）与高清下限（零拉糊），
-    围绕主角自由定位居中，绝不舍主角保配角，且自动剔除尖锐眼角多余半张脸！
+    16 窥视（真双弧杏仁眼窗）v25 几何求解器：
+    直连 v25_scorer（filter_faces_v25 + compute_title_map_v25 + solve_crop16_v25），
+    防止无头躯干穿帮、防止上下红弧削额头下巴，并确保选图与渲染兜底 1:1 对齐。
     """
-    rows, cols, raw_m, safe_m, rim_m, sweet_m, raw_ig, safe_ig = _get_eye_grids()
-    w_img, h_img = image.size
-    src_aspect = w_img / float(max(1, h_img))
-    is_poster = src_aspect < POSTER_ASPECT
-
-    if faces is None:
-        faces = _detect_crop_faces(image, key)
-    heads = _extract_detailed_heads(faces, image=image)
-
-    base_w, base_h = _native_cutout_size(
-        src_aspect, EYE_CANVAS_W_FRAC, EYE_CANVAS_H_FRAC, eye_aspect
+    from app.plugins.mediacovergenerator.style.v25_scorer import (
+        compute_title_map_v25,
+        detect_faces_raw_v25,
+        extract_heads_v25,
+        filter_faces_v25,
+        solve_crop16_v25,
     )
-    max_sx0 = max(0.0, 1.0 - base_w)
-    max_sy0 = max(0.0, (0.78 if is_poster else 1.0) - base_h)
 
-    best_box = (max_sx0 * 0.5, max_sy0 * 0.32, max_sx0 * 0.5 + base_w, max_sy0 * 0.32 + base_h)
-    best_meta = (False, 0, 0.0, 0.0, 0.0, 0.0, False, False, 1.0)
-
-    if heads:
-        best_box, stats = _solve_protagonist_crop_window(
-            heads,
-            src_aspect=src_aspect,
-            is_poster=is_poster,
-            target_aspect=eye_aspect,
-            canvas_w_frac=EYE_CANVAS_W_FRAC,
-            canvas_h_frac=EYE_CANVAS_H_FRAC,
-            grid_rows=rows,
-            grid_cols=cols,
-            raw_ig=raw_ig,
-            safe_ig=safe_ig,
-            require_eyes=True,
-            ideal_v=0.47,
-            ideal_head_h=0.50,
-            max_head_h_ok=0.74,
-            min_head_h_ok=0.22,
-            max_y_limit=(0.82 if is_poster else 1.0),
-        )
-        inc, min_safe, min_raw, min_eyes, lead_hh, clipped, bleed, used_zoom = stats
-        best_meta = (True, inc, min_safe, min_raw, min_eyes, lead_hh, clipped, bleed, used_zoom)
-    else:
-        win_w, win_h = base_w, base_h
-        max_sx, max_sy = max_sx0, max_sy0
-        # 无脸场景同样严守 1:1 零缩放零压缩 + 强肤色防切头感知：
-        # 绝不允许因中下部手部/雨丝/衣服亮度高就把杏仁眼窗往下拉导致上眼睑削掉人头！
-        sal = _saliency_map_no_face(image, is_poster)
-        sh, sw = sal.shape
-        sm_rgb_nf = np.asarray(image.convert("RGB").resize((sw, sh), Image.Resampling.BILINEAR), dtype=np.float32)
-        src_skin_nf = _skin_mask_rgb(sm_rgb_nf).astype(np.float32)
-        use_skin_guard = 0.008 <= float(src_skin_nf.mean()) <= 0.30
-        best_obj = -1e9
-        xs = [0.0] if max_sx < 1e-3 else np.linspace(0.0, max_sx, 17).tolist()
-        ys = [0.0] if max_sy < 1e-3 else np.linspace(0.0, max_sy, 21).tolist()
-        for sx in xs:
-            for sy in ys:
-                ix0, ix1 = int(round(sx * sw)), max(int(round(sx * sw)) + 1, int(round((sx + win_w) * sw)))
-                iy0, iy1 = int(round(sy * sh)), max(int(round(sy * sh)) + 1, int(round((sy + win_h) * sh)))
-                patch = Image.fromarray(np.clip(sal[iy0:iy1, ix0:ix1] * 255.0, 0, 255).astype(np.uint8), mode="L")
-                p_grid = np.asarray(patch.resize((cols, rows), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-                in_sweet = float((p_grid * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-                on_rim = float((p_grid * rim_m).sum() / max(1e-4, rim_m.sum()))
-                # 自然偏上取景先验（-0.26*sy）：影视剧照人物头部居于中上部，绝不无故下移切头
-                obj = in_sweet - 0.58 * on_rim - 0.26 * sy
-                if use_skin_guard:
-                    sk_p = Image.fromarray((src_skin_nf[iy0:iy1, ix0:ix1] * 255.0).astype(np.uint8), mode="L")
-                    sk_g = np.asarray(sk_p.resize((cols, rows), Image.Resampling.BILINEAR), dtype=np.float32) / 255.0
-                    c_top, c_side = _measure_eye_directional_cuts(sk_g)
-                    sweet_sk = float((sk_g * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-                    obj += 0.38 * sweet_sk - 3.40 * c_top - 2.40 * c_side
-                if obj > best_obj:
-                    best_obj = obj
-                    best_box = (sx, sy, sx + win_w, sy + win_h)
-                    best_meta = (False, 0, 0.0, 0.0, 0.0, 0.0, False, False, 1.0)
-
-    crop_px = (
-        best_box[0] * w_img, best_box[1] * h_img,
-        best_box[2] * w_img, best_box[3] * h_img,
-    )
-    eye_patch = image.convert("RGB").resize((cols, rows), Image.Resampling.BILINEAR, box=crop_px)
-    ep_rgb = np.asarray(eye_patch, dtype=np.float32)
-    ep_luma = ep_rgb[..., 0] * 0.2126 + ep_rgb[..., 1] * 0.7152 + ep_rgb[..., 2] * 0.0722
-    ep_hsv = np.asarray(eye_patch.convert("HSV"), dtype=np.float32) / 255.0
-    ep_hue, ep_sat = ep_hsv[..., 0], ep_hsv[..., 1]
-    raw_bool = raw_m > 0.5
-    eye_pixels = ep_luma[raw_bool]
-    eye_sats = ep_sat[raw_bool]
-    eye_hues = ep_hue[raw_bool]
-    eye_brightness = float(eye_pixels.mean()) if eye_pixels.size else 0.0
-    eye_contrast = float(eye_pixels.std()) if eye_pixels.size else 0.0
-    eye_p50 = float(np.percentile(eye_pixels, 50)) if eye_pixels.size else 0.0
-    eye_drab_frac = float(((eye_pixels < 84.0) & ((eye_sats < 0.36) | ((eye_hues >= 0.13) & (eye_hues <= 0.42)))).mean()) if eye_pixels.size else 0.0
-    eye_vivid_frac = float(((eye_sats >= 0.32) & (eye_pixels >= 70.0) & (eye_pixels <= 228.0)).mean()) if eye_pixels.size else 0.0
-    white_frac = float((eye_pixels >= 225.0).mean()) if eye_pixels.size else 0.0
-    bright_bg_frac = float(((eye_pixels >= 204.0) & (eye_sats < 0.22)).mean()) if eye_pixels.size else 0.0
-
-    eye_hi = image.convert("L").resize((256, 144), Image.Resampling.BILINEAR, box=crop_px)
-    eye_lap = np.asarray(
-        eye_hi.filter(ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), 1, 128)),
-        dtype=np.float32,
-    ) - 128.0
-    eye_sharpness = float(eye_lap[20:124, 36:220].var())
-
-    ep_gx = np.abs(np.diff(ep_luma, axis=1, prepend=ep_luma[:, :1]))
-    ep_gy = np.abs(np.diff(ep_luma, axis=0, prepend=ep_luma[:1, :]))
-    ep_edge = ep_gx + ep_gy
-    core_e = float((ep_edge * sweet_m).sum() / max(1e-4, sweet_m.sum()))
-    rim_e = float((ep_edge * rim_m).sum() / max(1e-4, rim_m.sum()))
-    salience_focus = core_e / max(1.0, rim_e)
-    eye_colorfulness = _region_colorfulness(ep_rgb[raw_bool]) if raw_bool.any() else 0.0
-    eye_empty_frac = float((ep_edge[raw_bool] < 7.5).mean()) if raw_bool.any() else 0.0
-
-    # 眼睑/尖锐眼角切脸与路人残影防线 + 四向边缘肤色滑窗峰值检测（仅在孤立肤色前景下生效，绝不误伤暖色夕阳/木桌/米墙！）
-    rim_bool = rim_m > 0.5
-    ep_skin = _skin_mask_rgb(ep_rgb)
-    eye_skin_total = float(ep_skin[raw_bool].mean()) if raw_bool.any() else 0.0
-    eye_rim_skin = float(ep_skin[rim_bool].mean()) if rim_bool.any() else 0.0
-    if 0.015 <= eye_skin_total <= 0.34:
-        raw_top_cut, raw_side_cut = _measure_eye_directional_cuts(ep_skin)
-        top_skin_cut = raw_top_cut if raw_top_cut >= max(0.28, eye_skin_total * 1.55) else 0.0
-        side_skin_cut = raw_side_cut if raw_side_cut >= max(0.28, eye_skin_total * 1.55) else 0.0
-    else:
-        top_skin_cut, side_skin_cut = 0.0, 0.0
-    corner_slice = 0.0
-    if 0.01 <= eye_skin_total <= 0.32 and eye_rim_skin > 0.085 and eye_rim_skin > eye_skin_total * 1.12:
-        corner_slice = min(1.0, (eye_rim_skin - 0.075) * 4.2)
-    if rim_e > core_e * 1.35 and core_e > 4.0:
-        corner_slice = max(corner_slice, min(1.0, (rim_e / max(1.0, core_e) - 1.28) * 1.2))
-
-    has_face, included, head_vis, raw_vis, eye_vis, head_h_eye, head_clipped, body_bleed, used_zoom = best_meta
-    return EyePlacement(
-        box=best_box,
-        has_face=has_face,
-        head_vis=head_vis,
-        raw_vis=raw_vis,
-        eye_vis=eye_vis,
-        head_h_eye=head_h_eye,
-        head_clipped=head_clipped,
-        body_bleed=body_bleed,
-        face_count=len(heads),
-        included_faces=included,
-        eye_brightness=eye_brightness,
-        eye_contrast=eye_contrast,
-        white_frac=white_frac,
-        bright_bg_frac=bright_bg_frac,
-        salience_focus=salience_focus,
-        zoom=used_zoom,
-        eye_sharpness=eye_sharpness,
-        eye_drab_frac=eye_drab_frac,
-        eye_vivid_frac=eye_vivid_frac,
-        eye_p50=eye_p50,
-        eye_colorfulness=eye_colorfulness,
-        corner_slice=corner_slice,
-        eye_empty_frac=eye_empty_frac,
-        top_skin_cut=top_skin_cut,
-        side_skin_cut=side_skin_cut,
-        eye_skin_frac=eye_skin_total,
-    )
+    rgb = image.convert("RGB")
+    is_poster = (rgb.width / float(max(1, rgb.height))) < POSTER_ASPECT
+    raw_f = list(faces) if faces is not None else detect_faces_raw_v25(rgb, key)
+    clean_f = filter_faces_v25(raw_f, rgb, is_poster)
+    heads = extract_heads_v25(clean_f, rgb)
+    tmap = compute_title_map_v25(rgb, heads, is_poster)
+    fit = solve_crop16_v25(rgb, heads, tmap)
+    return _fit_dict_to_eye_placement(fit)
 
 
 def _box_iou(a: Tuple[float, float, float, float], b: Tuple[float, float, float, float]) -> float:
@@ -1775,8 +1609,6 @@ def generate_crop_proposals(
     proposals: List[Tuple[float, float, float, float]] = [primary_box]
     w_img, h_img = image.size
     src_aspect = w_img / float(max(1, h_img))
-    if src_aspect < POSTER_ASPECT:
-        return proposals
 
     if int(style_index) == 4:
         win_w, win_h = _native_cutout_size(
@@ -1796,6 +1628,20 @@ def generate_crop_proposals(
         return (sx, sy, sx + win_w, sy + win_h)
 
     psx, psy = float(primary_box[0]), float(primary_box[1])
+
+    # 竖版海报：纵向有充足空间（如 04 高度 67%，16 高度 27%），生成避开底部片名与中上部备选位供 AI 择优
+    if src_aspect < POSTER_ASPECT:
+        alt_p: List[Tuple[float, float, float, float]] = []
+        if psy > 0.04:
+            alt_p.append(_slide_box(max_sx * 0.5, 0.0))
+        if psy < max_sy * 0.45 and max_sy > 0.12:
+            alt_p.append(_slide_box(max_sx * 0.5, min(max_sy * 0.65, psy + 0.14)))
+        for cand_box in alt_p:
+            if all(_box_iou(cand_box, prev) < 0.80 for prev in proposals):
+                proposals.append(cand_box)
+                if len(proposals) >= 2:
+                    break
+        return proposals
     pcx = psx + win_w * 0.5
     pcy = psy + win_h * 0.5
     alt_candidates: List[Tuple[float, float, float, float]] = []
@@ -1933,10 +1779,37 @@ class Assessment:
     vivid_pop_frac: float = 0.0         # 通透明亮且具色彩活度的吸睛像素占比
     color_harmony: float = 0.0          # 双色对比高级电影调色和谐度（0~1）
     # v9 多模态 AI 审美把关结果（由 services/ai_curator.py 按图永久缓存注入）
-    ai_score: Optional[float] = None      # 1.0~10.0 AI 原图高级感评分
+    ai_score: Optional[float] = None      # 1.0~10.0 AI 原图高级感评分（竖图海报 + 横图背景全覆盖）
     ai_note: str = ""                     # 不超过 12 字的 AI 原图简评
-    crop_ai_score: Optional[float] = None # 1.0~10.0 AI 裁图成品实际观感评分（04 预告 / 16 窥视专用）
+    crop_ai_score: Optional[float] = None # 1.0~10.0 AI 裁图成品实际观感评分（04 预告 / 16 窥视竖横双轨）
     crop_ai_note: str = ""                # 不超过 12 字的 AI 裁图成品简评
+    # v14 用户真实审美校准 DNA（色调高级克制 + 大片呼吸感 + 现代视觉先验 + 题材氛围匹配）
+    refined_tone_frac: float = 0.0        # 高级克制通透色调占比（S<=0.52 且 luma∈[45,238]）
+    extreme_sat_frac: float = 0.0         # 刺眼荧光高饱和占比（S>0.82 且 V>0.40）
+    neon_oversat_frac: float = 0.0        # 廉价高饱和占比（S>0.70 且 V>0.45）
+    tacky_warm_frac: float = 0.0          # 土味刺眼大红大黄高饱和占比
+    top1_share: float = 0.0               # 主色相集中度
+    palette_cohesion: float = 0.0         # 单/双色调色统一性
+    clutter_ratio: float = 0.0            # 4×4 空间拥挤杂乱度
+    grad_p90: float = 0.0                 # 90 分位局部边缘锐利度（区分现代电影柔光 vs 老线稿噪点）
+    extreme_edge_frac: float = 0.0        # 极端硬边锯齿/粗黑描边占比
+    very_dark_frac: float = 0.0           # 死黑像素（luma<18）占比
+    bright_frac: float = 0.0              # 通透明亮像素（luma>200）占比
+    smooth_bg_frac: float = 0.0           # 平滑低频区域占比
+    grad_mean: float = 0.0                # 平均局部梯度
+    production_year: Optional[int] = None # 影视发行年份（温和现代精修先验）
+    dark_genre_match: bool = False        # 16 窥视暗黑/恐怖/惊悚/悬疑题材命中
+    light_genre_clash: bool = False       # 16 窥视甜宠/喜剧/合家欢冲突题材命中
+    # v25 冻结校准打分与多窗裁图数据（全部带默认值，100% 向后兼容）
+    v25_local_score: float = 0.0
+    v25_tier: str = "ok"
+    v25_meta: Optional[Dict[str, float]] = None
+    genres: Tuple[str, ...] = ()
+    ai_kind: str = ""
+    crop_ai_kind: str = ""
+    slant_v25_fit: Optional[Dict[str, Any]] = None
+    slant_alt_v25_fits: Tuple[Dict[str, Any], ...] = ()
+    eye_v25_fit: Optional[Dict[str, Any]] = None
 
     def describe(self):
         return "、".join(self.reasons) if self.reasons else "合适"
@@ -2282,172 +2155,187 @@ def _synergy_01_gallery(a: Assessment) -> Tuple[float, List[str]]:
     if a.split_seam:
         bonus -= 0.55
         extra.append("拼接分格海报")
-    if a.border_whiteness >= 0.24 or a.bot_slab_white_frac > 0.40 or a.top_slab_white_frac > 0.40:
-        bonus -= 0.52
-    if a.bot_slab_black_frac > 0.58:
-        bonus -= 0.36
-    if a.colorfulness >= 32.0:
-        bonus += 0.26 + min(0.14, (a.colorfulness - 32.0) / 90.0)
-    if a.studio_white_frac > 0.22:
-        bonus -= 0.68
+    if a.border_whiteness >= 0.28 or a.bot_slab_white_frac > 0.48 or a.top_slab_white_frac > 0.48:
+        bonus -= 0.45
+    if a.bot_slab_black_frac > 0.62:
+        bonus -= 0.30
+    if a.studio_white_frac > 0.38:
+        bonus -= 0.48
     if a.garish_flat_bg_frac > 0.20:
         bonus -= 0.90
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.50
     if a.source_face_edge_clip:
-        bonus -= 0.52
+        bonus -= 0.45
         extra.append("源图人物贴边裁切")
-    if (not a.poster) and a.drab_murky_frac >= 0.40 and a.bokeh_ratio < 1.25:
-        bonus -= 0.85
-    if (not a.poster) and a.bokeh_ratio < 0.80:
-        bonus -= 0.65
     return bonus, extra
 
 
 def _synergy_02_titan(a: Assessment) -> Tuple[float, List[str]]:
-    """02 巨幕：16:9 满幅高质感影院实景剧照（左下标题暗区 + 右下小窗），严拒棚拍白底、纯色蓝幕与大字拼贴。"""
+    """02 巨幕（v14）：16:9 满幅高质感影院实景剧照（左下标题暗区 + 右下小窗），聚焦画幅构图与留白，不误伤清透亮调大片。"""
     bonus = 0.0
     extra: List[str] = []
     if a.aspect >= 1.50:
         bonus += 0.34
     elif a.aspect < 1.15:
         bonus -= 0.48
-    if a.studio_white_frac > 0.18 or a.bright_border_frac > 0.38:
-        bonus -= 0.95
-        extra.append("棚拍白底缺少影院感")
-    elif a.studio_white_frac > 0.10:
-        bonus -= 0.35
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.15
+    if a.studio_white_frac > 0.36:
+        bonus -= 0.65
+        extra.append("纯白棚拍底缺少影院感")
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.05
         extra.append("纯色蓝幕/棚拍背景欠佳")
-    if a.split_seam or a.overlay_text_score > 0.22:
-        bonus -= 0.72
-        extra.append("疑似拼贴或底部大字杂乱")
+    if a.split_seam:
+        bonus -= 0.65
+        extra.append("多图硬拼接剧照")
     if a.code_screen:
         bonus -= 1.20
-    if a.dark_frac > 0.50:
-        bonus -= 0.45
-    if a.bokeh_ratio >= 1.28 and a.focal_sharpness >= 320.0:
-        bonus += min(0.55, 0.22 + (a.bokeh_ratio - 1.20) * 0.28)
-    if a.focal_sharpness >= 680 and a.contrast >= 46.0 and a.dynamic_range >= 150.0:
-        bonus += 0.34
+    if a.bokeh_ratio >= 1.32 and a.focal_sharpness >= 320.0:
+        bonus += min(0.42, 0.16 + (a.bokeh_ratio - 1.25) * 0.22)
     if a.upper_focus >= 1.04:
-        bonus += 0.22
+        bonus += 0.18
     fcx = a.wide_face_cx if a.wide_face_cx is not None else a.face_cx
     fcy = a.wide_face_cy if a.wide_face_cy is not None else a.face_cy
     if fcx is not None and fcy is not None:
-        if 0.34 <= fcx <= 0.76 and 0.14 <= fcy <= 0.56:
-            bonus += 0.52 + (0.18 if a.face_sharpness >= 260.0 else 0.0)
-        elif fcx < 0.32 and fcy > 0.52:
-            bonus -= 0.45
-        elif fcx > 0.74 and fcy > 0.64:
-            bonus -= 0.32
+        if 0.34 <= fcx <= 0.78 and 0.14 <= fcy <= 0.58:
+            bonus += 0.44 + (0.14 if a.face_sharpness >= 260.0 else 0.0)
+        elif fcx < 0.30 and fcy > 0.54:
+            bonus -= 0.42
+        elif fcx > 0.76 and fcy > 0.66:
+            bonus -= 0.28
     if a.source_face_edge_clip:
-        bonus -= 0.38
+        bonus -= 0.34
         extra.append("源图人物贴边裁切")
     if a.bottom_left_clutter < 0.85:
-        bonus += 0.38
-    elif a.bottom_left_clutter > 1.25:
-        bonus -= 0.28
+        bonus += 0.30
+    elif a.bottom_left_clutter > 1.30:
+        bonus -= 0.22
     if a.bottom_right_clutter < 1.08:
-        bonus += 0.12
-    if 28.0 <= a.colorfulness <= 82.0 and a.sat_p80 >= 0.34:
-        bonus += 0.24
-    elif a.colorfulness > 96.0 and a.sat_p80 > 0.78:
-        bonus -= 0.36
+        bonus += 0.10
     return bonus, extra
 
 
 def _synergy_03_notfound(a: Assessment) -> Tuple[float, List[str]]:
-    """03 404：黑底巨大白色镂空 404（三字透图）+ 全屏 16:9 完整横图展示，追求中央高饱和明快画幅。"""
+    """03 404（v14）：黑底巨大白色镂空 404（三字透图）+ 全屏 16:9 完整横图展示，确保中央透字区不死黑不纯白。"""
     bonus = 0.0
     extra: List[str] = []
     if a.aspect >= 1.45:
         bonus += 0.28
     elif a.aspect < 1.15:
         bonus -= 0.42
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.05
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 0.95
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.10
-    if a.split_seam or a.overlay_text_score > 0.24:
-        bonus -= 0.62
-    if a.stroke_404_luma < 64.0:
-        bonus -= 0.95
+    if a.split_seam:
+        bonus -= 0.55
+    if a.stroke_404_luma < 56.0:
+        bonus -= 0.82
         extra.append("中央透字区过暗")
-    elif a.stroke_404_luma > 204.0:
-        bonus -= 0.72
-        extra.append("中央透字区发白")
-    elif 88.0 <= a.stroke_404_luma <= 174.0:
-        bonus += 0.56
-    if a.stroke_404_left_luma > 200.0 or a.stroke_404_right_luma > 200.0 or a.studio_white_frac > 0.20:
-        bonus -= 0.88
+    elif a.stroke_404_luma > 218.0:
+        bonus -= 0.58
+        extra.append("中央透字区过白")
+    elif 82.0 <= a.stroke_404_luma <= 186.0:
+        bonus += 0.42
+    if a.stroke_404_left_luma > 218.0 or a.stroke_404_right_luma > 218.0 or a.studio_white_frac > 0.34:
+        bonus -= 0.65
         extra.append("404两侧透图过白易融进白字")
-    elif a.stroke_404_left_luma < 45.0 and a.stroke_404_right_luma < 45.0:
-        bonus -= 0.42
-    if a.stroke_404_sat >= 0.34 and a.colorfulness >= 36.0:
-        bonus += 0.50 + min(0.22, (a.colorfulness - 36.0) / 75.0)
-    elif a.colorfulness < 22.0:
-        bonus -= 0.44
+    elif a.stroke_404_left_luma < 40.0 and a.stroke_404_right_luma < 40.0:
+        bonus -= 0.36
     if a.stroke_404_energy >= 0.98:
-        bonus += 0.28
-    if a.dark_frac > 0.50:
-        bonus -= 0.45
+        bonus += 0.22
     return bonus, extra
 
 
 def _synergy_04_trailer(a: Assessment) -> Tuple[float, List[str]]:
-    """04 预告：右侧平行四边形斜窗（skew=0.205 + 右下播放键），严格考核斜窗裁切成品自身构图与美感。"""
-    bonus, extra = _score_strict_crop(
-        a.slant_fit, style_name="斜窗", min_sharp=350.0, min_luma=56.0, max_luma=184.0, scrim_check=False
-    )
+    """
+    04 预告（v14）：右侧平行四边形斜窗（skew=0.205 + 右下播放键）。
+    核心审美原则：
+    1. 选图好看 + 色调亮眼高级是前提，其次裁切位置得当；
+    2. 竖版海报审美下限高且 2:3 裁 1:1 天然契合，优先竖图；若竖图切头、片名文字闯入或本身差，自然回退亮眼横图。
+    """
+    bonus = 0.0
+    extra: List[str] = []
     sf = a.slant_fit
+
+    # 竖版海报审美下限优势：补偿横图在 assess_base 中的均值高差，确保干净好看的竖版海报在 04 预告稳定占先；
+    # 若竖图出现切头(-2.10)、片名文字闯入(-1.35)或暗沉(-0.95)，仍会自然回退到亮眼横图。
+    if a.poster:
+        bonus += 1.35
+    elif a.aspect >= 1.35:
+        bonus += 0.12
+
     if sf is not None:
+        # 1. 04 预告强调「色调亮眼高级」：偏暗发灰扣分，明快通透且低刺眼高饱和加分
+        if sf.crop_p50 >= 95.0 and sf.crop_brightness >= 92.0 and sf.crop_extreme_sat < 0.04:
+            bonus += 0.46
+        elif sf.crop_brightness < 58.0 or sf.crop_p50 < 52.0:
+            bonus -= 0.95
+            extra.append("斜窗画面偏暗发灰")
+        if sf.crop_extreme_sat > 0.04:
+            bonus -= min(0.85, (sf.crop_extreme_sat - 0.04) * 9.0)
+            extra.append("斜窗色调偏刺眼土气")
+        if sf.crop_contrast < 28.0:
+            bonus -= 0.45
+        if sf.crop_sharpness < 200.0:
+            bonus -= 0.75
+            extra.append("斜窗裁切区偏糊")
+
+        # 2. 竖图片名文字闯入斜窗拦截
+        if sf.text_intrusion >= 0.25:
+            bonus -= min(1.35, sf.text_intrusion * 1.65)
+            extra.append("竖图片名文字闯入斜窗")
+
+        # 3. 防切头、防路人残影、防边缘切脸
         if sf.top_skin_cut >= 0.26:
-            bonus -= 3.20
+            bonus -= 2.40
             extra.append("斜窗顶边疑似削切人头")
         elif sf.top_skin_cut >= 0.16:
-            bonus -= 1.25
+            bonus -= 0.95
         if sf.side_skin_cut >= 0.28:
-            bonus -= 2.60
+            bonus -= 2.10
             extra.append("斜窗左右斜边疑似切出残脸")
         elif sf.side_skin_cut >= 0.18:
-            bonus -= 1.05
-        # 04 预告严格人脸优先门槛：未识别到清晰完整人脸的画面大幅降权（纯风景库仍可按相对分回退，剧集/电影库彻底杜绝无头躯干！）
-        if not sf.has_face:
-            bonus -= 2.80
-            extra.append("未识别到清晰完整人脸")
-        elif sf.included_faces <= 2 and (not sf.head_clipped) and (not sf.body_bleed):
-            bonus += 0.55
-        if sf.rim_slice > 0.35:
-            bonus -= 0.95 * sf.rim_slice
-            extra.append("斜窗边缘疑似切到人物或强主体")
-        if sf.empty_frac > 0.78:
             bonus -= 0.85
-            extra.append("斜窗裁切后画面偏空洞")
-        if sf.crop_colorfulness >= 32.0:
-            bonus += 0.28
-        elif sf.crop_colorfulness < 18.0:
-            bonus -= 0.48
-    if a.aspect >= 1.35:
-        bonus += 0.18
-    if a.colorfulness >= 34.0:
-        bonus += 0.24
-    if a.studio_white_frac > 0.20:
-        bonus -= 0.65
-    if a.garish_flat_bg_frac > 0.20:
-        bonus -= 0.90
+
+        if sf.has_face:
+            if (not sf.head_clipped) and (not sf.body_bleed) and sf.included_faces >= 1 and sf.head_vis >= 0.80:
+                if sf.included_faces <= 2:
+                    bonus += 0.68
+                elif sf.included_faces == 3:
+                    bonus += 0.32
+                else:
+                    bonus -= 0.55
+            else:
+                if sf.head_clipped:
+                    bonus -= 2.10
+                    extra.append("斜窗边缘易削人物头部")
+                if sf.body_bleed:
+                    bonus -= 1.25
+                    extra.append("斜窗边缘残留旁人肩臂")
+        else:
+            # 竖版精修艺术海报/动漫大片允许无正脸检测，仅轻度扣分；横图无脸扣分更严
+            if a.poster:
+                if sf.subject_focus < 0.95 or sf.empty_frac > 0.82:
+                    bonus -= 0.85
+            else:
+                bonus -= 1.40
+                extra.append("横图斜窗未识别到清晰人脸")
+
+        if sf.rim_slice > 0.38:
+            bonus -= 0.75 * sf.rim_slice
+        if sf.empty_frac > 0.80:
+            bonus -= 0.75
+            extra.append("斜窗裁切后偏单调空洞")
+
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 0.95
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.50
-    if a.source_face_edge_clip:
-        bonus -= 0.65
-        extra.append("源图人物贴边裁切")
-    if a.drab_murky_frac >= 0.40 and a.bokeh_ratio < 1.25:
-        bonus -= 0.85
-    if a.bokeh_ratio < 0.80:
+    if a.split_seam:
         bonus -= 0.65
     return bonus, extra
 
@@ -2472,534 +2360,407 @@ def _synergy_05_surround(a: Assessment) -> Tuple[float, List[str]]:
     if a.split_seam:
         bonus -= 0.55
         extra.append("拼接分格海报")
-    if a.border_whiteness >= 0.24 or a.bot_slab_white_frac > 0.40 or a.top_slab_white_frac > 0.40:
-        bonus -= 0.52
-    if a.bot_slab_black_frac > 0.58:
-        bonus -= 0.36
-    if a.colorfulness >= 32.0:
-        bonus += 0.26
-    if a.studio_white_frac > 0.22:
-        bonus -= 0.68
+    if a.border_whiteness >= 0.28 or a.bot_slab_white_frac > 0.48 or a.top_slab_white_frac > 0.48:
+        bonus -= 0.45
+    if a.bot_slab_black_frac > 0.62:
+        bonus -= 0.30
+    if a.studio_white_frac > 0.38:
+        bonus -= 0.48
     if a.garish_flat_bg_frac > 0.20:
         bonus -= 0.90
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.50
     if a.source_face_edge_clip:
-        bonus -= 0.52
+        bonus -= 0.45
         extra.append("源图人物贴边裁切")
-    if (not a.poster) and a.drab_murky_frac >= 0.40 and a.bokeh_ratio < 1.25:
-        bonus -= 0.85
-    if (not a.poster) and a.bokeh_ratio < 0.80:
-        bonus -= 0.65
     return bonus, extra
 
 
 def _synergy_06_depth(a: Assessment) -> Tuple[float, List[str]]:
-    """06 景深：16:9 横版大卡叠放 + 后排露出顶部色彩条带，看重上缘彩度与立体景深层次。"""
+    """06 景深（v14）：16:9 横版大卡叠放 + 后排露出顶部条带，看重上缘通透感与立体景深层次。"""
     bonus = 0.0
     extra: List[str] = []
     if a.aspect >= 1.48:
         bonus += 0.28
     elif a.aspect < 1.15:
         bonus -= 0.42
-    if a.studio_white_frac > 0.20 or a.bright_border_frac > 0.40:
-        bonus -= 0.82
-        extra.append("棚拍白底破坏景深暗调层次")
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.08
+    if a.studio_white_frac > 0.36:
+        bonus -= 0.60
+        extra.append("棚拍白底破坏景深层次")
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.00
         extra.append("纯色蓝幕/棚拍背景欠佳")
-    if a.split_seam or a.overlay_text_score > 0.22:
-        bonus -= 0.68
+    if a.split_seam:
+        bonus -= 0.60
     if a.code_screen:
         bonus -= 1.15
-    if a.top_brightness < 30.0:
-        bonus -= 0.56
-    elif 56.0 <= a.top_brightness <= 186.0 and a.top_colorfulness >= 28.0:
-        bonus += 0.48 + min(0.28, (a.top_colorfulness - 28.0) / 62.0)
+    if a.top_brightness < 28.0:
+        bonus -= 0.45
+    elif 56.0 <= a.top_brightness <= 200.0 and a.extreme_sat_frac < 0.04:
+        bonus += 0.32
     fcx = a.wide_face_cx if a.wide_face_cx is not None else a.face_cx
     fcy = a.wide_face_cy if a.wide_face_cy is not None else a.face_cy
     if fcx is not None and fcy is not None:
         if 0.32 <= fcx <= 0.78 and 0.16 <= fcy <= 0.60:
-            bonus += 0.46 + (0.16 if a.face_sharpness >= 260.0 else 0.0)
+            bonus += 0.40 + (0.14 if a.face_sharpness >= 260.0 else 0.0)
         elif fcx < 0.32 and fcy > 0.56:
-            bonus -= 0.38
+            bonus -= 0.34
     if a.source_face_edge_clip:
-        bonus -= 0.34
+        bonus -= 0.32
     if a.bottom_left_clutter < 0.90:
-        bonus += 0.24
-    if a.focal_sharpness >= 620 and a.contrast >= 46.0:
-        bonus += 0.24
+        bonus += 0.20
     if a.bokeh_ratio >= 1.32:
-        bonus += 0.22
-    if a.dark_frac > 0.52:
-        bonus -= 0.40
+        bonus += 0.20
     return bonus, extra
 
 
 def _synergy_07_detail(a: Assessment) -> Tuple[float, List[str]]:
-    """07 详情：左上 16:9 大主卡 + 底排 4 张缩略图，强调缩略图下的高明快辨识度与明暗反差。"""
+    """07 详情（v14）：左上 16:9 大主卡 + 底排 4 张缩略图，强调缩略图下的主体辨识度与画面纯净感。"""
     bonus = 0.0
     extra: List[str] = []
     if 1.50 <= a.aspect <= 1.95:
-        bonus += 0.34
+        bonus += 0.32
     elif a.aspect >= 1.38:
         bonus += 0.16
     elif a.aspect < 1.15:
         bonus -= 0.42
-    if a.studio_white_frac > 0.18 or a.bright_border_frac > 0.36:
-        bonus -= 0.95
-        extra.append("白底易与主卡白边融为一体")
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.08
-        extra.append("纯色蓝幕/棚拍背景欠佳")
-    if a.split_seam or a.overlay_text_score > 0.22:
+    if a.studio_white_frac > 0.34:
         bonus -= 0.65
+        extra.append("纯白底易与主卡白边融为一体")
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.00
+        extra.append("纯色蓝幕/棚拍背景欠佳")
+    if a.split_seam:
+        bonus -= 0.60
     if a.code_screen:
         bonus -= 1.15
-    if 76.0 <= a.brightness <= 172.0 and a.contrast >= 50.0:
-        bonus += 0.48
-    elif a.brightness < 58.0 or a.dark_frac > 0.46:
-        bonus -= 0.48
-    if 34.0 <= a.colorfulness <= 86.0:
-        bonus += 0.34
-    if a.focal_sharpness >= 600:
-        bonus += 0.22
+    if 76.0 <= a.brightness <= 192.0 and a.contrast >= 44.0:
+        bonus += 0.32
     fcx = a.wide_face_cx if a.wide_face_cx is not None else a.face_cx
     fcy = a.wide_face_cy if a.wide_face_cy is not None else a.face_cy
     if fcx is not None and fcy is not None:
-        if fcx > 0.74 and fcy > 0.66:
-            bonus -= 0.36
-        elif 0.18 <= fcx <= 0.72 and 0.14 <= fcy <= 0.64:
-            bonus += 0.38 + (0.16 if a.face_sharpness >= 260.0 else 0.0)
+        if fcx > 0.76 and fcy > 0.66:
+            bonus -= 0.32
+        elif 0.18 <= fcx <= 0.74 and 0.14 <= fcy <= 0.64:
+            bonus += 0.34 + (0.14 if a.face_sharpness >= 260.0 else 0.0)
     if a.source_face_edge_clip:
-        bonus -= 0.34
-    if a.text_density > 0.22:
         bonus -= 0.32
     return bonus, extra
 
 
 def _synergy_08_fan(a: Assessment) -> Tuple[float, List[str]]:
-    """08 扇面：8 张竖版海报沿圆弧展开，偏好色彩通透、构图完整、无黑框无灰蒙的典藏海报。"""
+    """08 扇面：8 张竖版海报沿圆弧展开，以新版基础高级色调分为主，轻量化补充比例与去拥挤协同。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.60 <= a.aspect <= 0.74:
-        bonus += 0.44
-    elif 0.54 <= a.aspect <= 0.82:
-        bonus += 0.22
+        bonus += 0.32
     elif a.aspect > 1.0:
         bonus -= 0.50
-    if a.top_brightness < 36.0:
-        bonus -= 0.40
-    elif 56.0 <= a.top_brightness <= 194.0 and a.top_colorfulness >= 26.0:
-        bonus += 0.36
-    if a.upper_focus >= 1.00:
-        bonus += 0.16
-    if a.face_cx is not None and a.face_cy is not None:
-        if 0.22 <= a.face_cx <= 0.78 and 0.14 <= a.face_cy <= 0.56:
-            bonus += 0.34
+    if a.face_cx is not None and a.face_cy is not None and 0.20 <= a.face_cx <= 0.80 and 0.12 <= a.face_cy <= 0.62:
+        bonus += 0.20
     if a.source_face_edge_clip:
-        bonus -= 0.38
-        extra.append("海报人物贴边削额")
-    if a.colorfulness >= 34.0 and a.sat_p80 >= 0.40:
-        bonus += 0.32 + min(0.14, (a.colorfulness - 34.0) / 85.0)
-    elif a.colorfulness < 22.0 or a.sat_p80 < 0.25:
-        bonus -= 0.46
-        extra.append("色调偏灰暗沉")
-    if a.border_blackness >= 0.42 or a.edge_blackness >= 0.52 or a.bot_slab_black_frac > 0.58:
-        bonus -= 0.38
+        bonus -= 0.30
     if a.split_seam:
-        bonus -= 0.45
+        bonus -= 0.50
         extra.append("拼接分格海报")
-    if a.sharpness >= 620:
-        bonus += 0.18
     return bonus, extra
 
 
 def _synergy_09_lenticular(a: Assessment) -> Tuple[float, List[str]]:
-    """09 百叶：右侧完整竖版海报 + 左侧 OKLCH 三色调立体百叶窗。"""
+    """09 百叶：右侧完整竖版海报 + 左侧三色调立体百叶窗，拒绝高饱和老土色污染高级底色。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.58 <= a.aspect <= 0.76:
-        bonus += 0.42
+        bonus += 0.32
     elif a.aspect > 1.0:
         bonus -= 0.52
     if a.split_seam:
-        bonus -= 0.55
+        bonus -= 0.52
         extra.append("拼接分格海报")
-    if a.bot_slab_white_frac > 0.42 or a.top_slab_white_frac > 0.42:
-        bonus -= 0.48
-        extra.append("带大面积白条横幅")
-    if a.bot_slab_black_frac > 0.58:
-        bonus -= 0.38
     if a.source_face_edge_clip:
-        bonus -= 0.36
-        extra.append("海报人物贴边削额")
-    if a.hue is not None and a.colorfulness >= 34.0:
-        bonus += 0.38 + min(0.22, (a.colorfulness - 34.0) / 75.0)
-        if a.sat_p80 >= 0.46:
-            bonus += 0.16
-    elif a.hue is None or a.colorfulness < 22.0:
-        bonus -= 0.44
-    if 62.0 <= a.brightness <= 182.0 and a.contrast >= 46.0:
-        bonus += 0.28
-    if a.border_blackness >= 0.42 or a.edge_blackness >= 0.54:
-        bonus -= 0.30
-    if a.sharpness >= 650:
-        bonus += 0.18
+        bonus -= 0.28
+    if a.palette_cohesion >= 0.90 and a.extreme_sat_frac < 0.03:
+        bonus += 0.22
     return bonus, extra
 
 
 def _synergy_10_diptych(a: Assessment) -> Tuple[float, List[str]]:
-    """10 对开：左侧精确 2:3 满出血海报 + 右侧大片 OKLCH 单色块。"""
+    """10 对开：左侧精确 2:3 满出血海报 + 右侧大片单色块。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.62 <= a.aspect <= 0.72:
-        bonus += 0.46
-    elif 0.56 <= a.aspect <= 0.80:
-        bonus += 0.22
+        bonus += 0.34
     elif a.aspect > 1.0:
         bonus -= 0.56
-    if a.border_whiteness >= 0.24 or a.edge_whiteness >= 0.36 or a.bot_slab_white_frac > 0.42:
-        bonus -= 0.58
-        extra.append("白边破坏满出血对开接缝")
-    elif a.border_whiteness < 0.10 and a.edge_whiteness < 0.12:
-        bonus += 0.18
-    if a.border_blackness >= 0.38 or a.edge_blackness >= 0.50 or a.bot_slab_black_frac > 0.55:
+    if a.border_whiteness >= 0.34 and a.edge_whiteness >= 0.48:
         bonus -= 0.42
+        extra.append("白边破坏满出血对开接缝")
     if a.split_seam:
         bonus -= 0.52
         extra.append("拼接分格海报")
     if a.source_face_edge_clip:
-        bonus -= 0.40
-        extra.append("海报人物贴边削额")
-    if a.hue is not None and a.colorfulness >= 36.0 and (a.saturation_mean >= 0.26 or a.sat_p80 >= 0.50):
-        bonus += 0.42 + min(0.20, (a.colorfulness - 36.0) / 75.0)
-    elif a.hue is None or a.colorfulness < 22.0:
-        bonus -= 0.44
-    if 56.0 <= a.brightness <= 180.0 and a.contrast >= 46.0:
-        bonus += 0.26
+        bonus -= 0.30
+    if a.palette_cohesion >= 0.90 and a.extreme_sat_frac < 0.03:
+        bonus += 0.22
     return bonus, extra
 
 
 def _synergy_11_moongate(a: Assessment) -> Tuple[float, List[str]]:
-    """11 月洞：深色美术馆墙 + 左侧顶天半圆拱龛（ARCH=0.44）装裱海报。"""
+    """11 月洞：深色美术馆墙 + 左侧顶天半圆拱龛装裱海报。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.58 <= a.aspect <= 0.76:
-        bonus += 0.42
+        bonus += 0.32
     elif a.aspect > 1.0:
         bonus -= 0.52
-    if a.arch_face_cut >= 0.10:
-        bonus -= 0.75
+    if a.arch_face_cut >= 0.12:
+        bonus -= 0.65
         extra.append("人物靠拱角易被半圆拱顶削头")
-    elif a.face_cx is not None and a.face_cy is not None:
-        if 0.24 <= a.face_cx <= 0.76 and 0.18 <= a.face_cy <= 0.62:
-            bonus += 0.42
-    # 典雅壁龛拒绝拥挤大合照与大面积白底/大字横幅
+    elif a.face_cx is not None and a.face_cy is not None and 0.24 <= a.face_cx <= 0.76 and 0.16 <= a.face_cy <= 0.64:
+        bonus += 0.26
     if a.face_count >= 5:
-        bonus -= 0.55
+        bonus -= 0.45
         extra.append("群像人物过多显拥挤")
-    if a.bot_slab_white_frac > 0.36 or a.top_slab_white_frac > 0.36 or a.studio_white_frac > 0.24:
-        bonus -= 0.60
-        extra.append("大面积白底或大字横幅破坏壁龛质感")
     if a.split_seam:
         bonus -= 0.50
     if a.source_face_edge_clip:
-        bonus -= 0.38
-    if a.arch_corner_busy < 0.94 and a.center_col_focus >= 1.02:
-        bonus += 0.36
-    elif a.arch_corner_busy > 1.32:
-        bonus -= 0.36
-    if 54.0 <= a.brightness <= 168.0 and a.contrast >= 46.0:
-        bonus += 0.28
-    elif a.brightness > 186.0 or a.border_whiteness > 0.28:
-        bonus -= 0.42
-    if a.hue is not None and a.colorfulness >= 30.0:
-        bonus += 0.28
+        bonus -= 0.30
     return bonus, extra
 
 
 def _synergy_12_hanging(a: Assessment) -> Tuple[float, List[str]]:
-    """12 展墙：极浅奶白纸墙（L=0.96）上悬挂装裱海报缓缓漫步。"""
+    """12 展墙：极浅奶白纸墙上悬挂装裱海报。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.58 <= a.aspect <= 0.76:
-        bonus += 0.42
+        bonus += 0.32
     elif a.aspect > 1.0:
         bonus -= 0.52
-    # 浅纸墙最怕白边融墙，也怕底部大片死黑失衡（如黑底半幅海报）
-    if a.border_whiteness >= 0.28 or a.edge_whiteness >= 0.38 or a.bot_slab_white_frac > 0.42:
-        bonus -= 0.82
+    if a.border_whiteness >= 0.36 and a.edge_whiteness >= 0.48:
+        bonus -= 0.52
         extra.append("白边易融进浅色展墙")
-    elif a.border_whiteness >= 0.16 or a.edge_whiteness >= 0.22:
-        bonus -= 0.38
-    elif a.border_whiteness < 0.08 and a.edge_whiteness < 0.10:
-        bonus += 0.36
-    if a.bot_slab_black_frac > 0.52:
-        bonus -= 0.62
-        extra.append("底部死黑色块过重失衡")
     if a.split_seam:
         bonus -= 0.50
     if a.source_face_edge_clip:
-        bonus -= 0.36
-    if a.brightness > 182.0:
-        bonus -= 0.50
-    elif 54.0 <= a.brightness <= 164.0 and a.contrast >= 48.0:
-        bonus += 0.36
-    if a.hue is not None and a.colorfulness >= 34.0 and a.sat_p80 >= 0.40:
-        bonus += 0.38 + min(0.18, (a.colorfulness - 34.0) / 80.0)
-    elif a.hue is None or a.colorfulness < 22.0:
-        bonus -= 0.42
-    if a.sharpness >= 680:
-        bonus += 0.18
+        bonus -= 0.28
     return bonus, extra
 
 
 def _synergy_13_aperture(a: Assessment) -> Tuple[float, List[str]]:
-    """13 焦距：现代微单取景器，极度偏爱真正的大光圈浅景深摄影剧照 + 锐利中央对焦框 + 右上暗底衬白参数。"""
+    """13 焦距（v14）：现代微单取景器，偏爱浅景深电影剧照 + 清晰中央对焦框 + 右上参数可读性。"""
     bonus = 0.0
     extra: List[str] = []
     if a.aspect >= 1.48:
         bonus += 0.30
     elif a.aspect < 1.15:
         bonus -= 0.44
-    if a.studio_white_frac > 0.18 or a.bright_border_frac > 0.38:
-        bonus -= 0.95
-        extra.append("白底棚拍缺少实景取景质感")
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.10
+    if a.studio_white_frac > 0.36:
+        bonus -= 0.65
+        extra.append("纯白棚拍缺少实景取景质感")
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.00
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.20
-    if a.split_seam or a.overlay_text_score > 0.22:
-        bonus -= 0.68
-    if a.hud_top_right_luma > 188.0:
-        bonus -= 0.56
+    if a.split_seam:
+        bonus -= 0.60
+    if a.hud_top_right_luma > 204.0:
+        bonus -= 0.45
         extra.append("右上过亮导致白色取景参数不清")
-    elif a.hud_top_right_luma < 145.0:
-        bonus += 0.28
-    if a.reticle_sharpness >= 700.0:
-        bonus += 0.44
-    elif a.reticle_sharpness < 200.0:
-        bonus -= 0.56
-        extra.append("对焦框区域不够锐利")
-    if a.reticle_brightness < 38.0 or a.reticle_brightness > 214.0:
+    elif a.hud_top_right_luma < 150.0:
+        bonus += 0.24
+    if a.reticle_sharpness >= 650.0:
+        bonus += 0.32
+    elif a.reticle_sharpness < 180.0:
         bonus -= 0.48
-    elif 56.0 <= a.reticle_brightness <= 174.0 and a.reticle_contrast >= 36.0:
-        bonus += 0.34
-    # 微单焦距灵魂：强烈奖励真正的前实后虚大光圈光学散景（如 f/1.4 电影感人像！）
-    if a.bokeh_ratio >= 1.24:
-        bonus += min(0.78, (a.bokeh_ratio - 1.08) * 0.68)
-    elif a.bokeh_ratio < 0.95:
-        bonus -= 0.28
-    if a.focal_sharpness >= 720:
-        bonus += 0.20
+        extra.append("对焦框区域不够锐利")
+    if a.bokeh_ratio >= 1.28:
+        bonus += min(0.55, (a.bokeh_ratio - 1.12) * 0.50)
     fcx = a.wide_face_cx if a.wide_face_cx is not None else a.face_cx
     fcy = a.wide_face_cy if a.wide_face_cy is not None else a.face_cy
     if fcx is not None and fcy is not None:
         if 0.32 <= fcx <= 0.72 and 0.18 <= fcy <= 0.60:
-            bonus += 0.54 + (0.20 if a.face_sharpness >= 240.0 else 0.0)
+            bonus += 0.44 + (0.16 if a.face_sharpness >= 240.0 else 0.0)
         elif fcx < 0.30 and fcy > 0.56:
-            bonus -= 0.38
+            bonus -= 0.34
     if a.source_face_edge_clip:
-        bonus -= 0.36
+        bonus -= 0.32
     if a.bottom_left_clutter < 0.88:
-        bonus += 0.22
-    if a.colorfulness > 96.0 and a.sat_p80 > 0.78:
-        bonus -= 0.36
+        bonus += 0.18
     return bonus, extra
 
 
 def _synergy_14_layercard(a: Assessment) -> Tuple[float, List[str]]:
-    """14 叠影：美术馆深色展墙 + 右侧三张旋转错层精装海报（后 2 张露右侧 28% 边幅）。"""
+    """14 叠影：美术馆深色展墙 + 右侧三张旋转错层精装海报。"""
     bonus = 0.0
     extra: List[str] = []
     if 0.58 <= a.aspect <= 0.76:
-        bonus += 0.42
+        bonus += 0.32
     elif a.aspect > 1.0:
         bonus -= 0.52
     if a.split_seam:
         bonus -= 0.50
     if a.source_face_edge_clip:
-        bonus -= 0.40
-        extra.append("海报人物贴边削额")
-    if a.bot_slab_black_frac > 0.58 or a.bot_slab_white_frac > 0.45:
-        bonus -= 0.42
-    if a.sharpness >= 700 and a.contrast >= 50.0:
-        bonus += 0.34
-    if a.hue is not None and a.colorfulness >= 34.0:
-        bonus += 0.36 + min(0.18, (a.colorfulness - 34.0) / 80.0)
-        if a.sat_p80 >= 0.45:
-            bonus += 0.12
-    elif a.hue is None or a.colorfulness < 22.0:
-        bonus -= 0.42
-    if a.right_edge_color >= 24.0 and a.right_edge_energy >= 0.78:
-        bonus += 0.30
-    elif a.right_edge_color < 10.0 and a.right_edge_energy < 0.55:
-        bonus -= 0.30
-    if a.edge_blackness >= 0.52:
-        bonus -= 0.26
-    if a.face_cx is not None and a.face_cy is not None:
-        if 0.22 <= a.face_cx <= 0.78 and 0.12 <= a.face_cy <= 0.58:
-            bonus += 0.34
-    if 58.0 <= a.brightness <= 180.0:
-        bonus += 0.20
+        bonus -= 0.28
+    if a.face_cx is not None and a.face_cy is not None and 0.22 <= a.face_cx <= 0.78 and 0.12 <= a.face_cy <= 0.60:
+        bonus += 0.22
+    if a.palette_cohesion >= 0.90 and a.extreme_sat_frac < 0.03:
+        bonus += 0.18
     return bonus, extra
 
 
 def _synergy_15_filmstrip(a: Assessment) -> Tuple[float, List[str]]:
-    """15 胶卷：斜倾 35mm 胶片带 + 镂空齿孔流光，偏爱宽银幕浓郁胶片色彩、上下边彩流光与高动态范围。"""
+    """15 胶卷（v14）：斜倾 35mm 胶片带 + 镂空齿孔流光，偏爱宽银幕高级电影调色与宽容度。"""
     bonus = 0.0
     extra: List[str] = []
     if 1.50 <= a.aspect <= 2.35:
-        bonus += 0.38
+        bonus += 0.36
     elif a.aspect < 1.15:
         bonus -= 0.46
-    if a.studio_white_frac > 0.18 or a.bright_border_frac > 0.38:
-        bonus -= 0.88
-        extra.append("白底棚拍缺少胶片暗房电影感")
-    if a.garish_flat_bg_frac > 0.16:
-        bonus -= 1.08
+    if a.studio_white_frac > 0.36:
+        bonus -= 0.62
+        extra.append("白底棚拍缺少胶片电影感")
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.00
         extra.append("纯色蓝幕/棚拍背景欠佳")
     if a.code_screen:
         bonus -= 1.15
-    if a.split_seam or a.overlay_text_score > 0.22:
-        bonus -= 0.65
-    edge_color = (a.top_colorfulness + a.bottom_colorfulness) * 0.5
-    edge_bright = (a.top_brightness + a.bottom_brightness) * 0.5
-    if edge_bright < 28.0:
-        bonus -= 0.52
-    elif 48.0 <= edge_bright <= 184.0 and edge_color >= 28.0:
-        bonus += 0.52 + min(0.28, (edge_color - 28.0) / 60.0)
-    if 36.0 <= a.colorfulness <= 88.0:
-        bonus += 0.38 + min(0.20, (a.colorfulness - 36.0) / 68.0)
-    if a.dynamic_range >= 165.0 and 62.0 <= a.brightness <= 174.0 and a.contrast >= 48.0:
-        bonus += 0.36
-    if a.focal_sharpness >= 620:
-        bonus += 0.18
+    if a.split_seam:
+        bonus -= 0.58
+    if a.dynamic_range >= 165.0 and a.contrast >= 44.0 and a.extreme_sat_frac < 0.03:
+        bonus += 0.30
     if a.face_cy is not None and a.face_cy > 0.68:
-        bonus -= 0.28
+        bonus -= 0.26
     if a.source_face_edge_clip:
-        bonus -= 0.34
-    if a.dark_frac > 0.50:
-        bonus -= 0.38
+        bonus -= 0.32
     return bonus, extra
 
 
 def _synergy_16_gaze(a: Assessment) -> Tuple[float, List[str]]:
-    """16 窥视：漆黑血脉深渊 + 中央杏仁巨眼窗（严格零削头 + 零无头衣领 + 拒绝刺眼白底棚拍）。"""
+    """
+    16 窥视（v14 暗黑血脉专属模型）：
+    严格对齐用户审美铁律：
+    1. 适合恐怖/惊悚/悬疑/暗黑犯罪片，适合色调灰暗深沉冷峻的图片，坚决淘汰色调过于明亮/甜宠阳光的图片；
+    2. 竖图与横图同台竞争：2.5:1 宽扁眼窗下竖图若不切脸且暗黑质感佳可用，一旦太窄切脸则优先回退暗黑横图。
+    """
     bonus = 0.0
     extra: List[str] = []
     ef = a.eye_fit
-    if a.aspect >= 1.35:
-        bonus += 0.20
-    elif a.aspect < 0.9:
-        bonus -= 0.38
+
+    # 1. 题材亲和度（恐怖/惊悚/悬疑/犯罪优先，甜宠喜剧/综艺降权）
+    if a.dark_genre_match:
+        bonus += 1.25
+    elif a.light_genre_clash:
+        bonus -= 0.80
+        extra.append("题材偏轻松明亮与血脉眼窗违和")
+
+    # 2. 撤销通用 assess_base 中“偏好明亮通透、惩罚暗调”的先验，让暗黑横图与暗黑海报公平同场竞争！
+    if a.poster:
+        # 抵消 POSTER_BONUS(+0.8) 对横图 backdrop_rank==0(+0.3) 的基础偏差，2.5:1 眼窗不人为偏袒竖图
+        bonus -= 0.50
+        if 75.0 <= a.luma_p50 <= 215.0 and a.dark_frac < 0.18:
+            bonus -= 0.25
+    else:
+        if 105.0 <= a.luma_p50 <= 204.0 and a.dark_frac <= 0.10:
+            bonus -= 0.78
+        if a.highlights >= 190.0:
+            bonus -= 0.30
+        if a.brightness >= 26.0:
+            if a.luma_p50 < 80.0 or a.brightness < 82.0:
+                bonus += min(1.50, (84.0 - min(a.luma_p50, a.brightness)) / 34.0)
+            if a.dark_frac > 0.14:
+                bonus += min(1.15, (min(a.dark_frac, 0.72) - 0.14) * 3.8)
+            if a.very_dark_frac > 0.06:
+                bonus += min(0.85, (min(a.very_dark_frac, 0.45) - 0.06) * 4.5)
+            if a.drab_murky_frac > 0.22:
+                bonus += min(0.95, (min(a.drab_murky_frac, 0.65) - 0.22) * 3.5)
+            if a.highlights < 145.0:
+                bonus += 0.55
+            if a.refined_tone_frac < 0.55:
+                bonus += min(0.95, (0.55 - a.refined_tone_frac) * 1.80)
 
     if ef is not None:
-        # 严格暗调戏剧光影氛围：坚决拒绝刺眼纯白白大褂/纯白棚拍底色！
-        if ef.eye_brightness < 42.0:
-            bonus -= 1.00
-            extra.append("眼窗内过暗")
-        elif ef.eye_brightness > 144.0 or ef.white_frac > 0.10 or ef.bright_bg_frac > 0.18:
-            bonus -= 2.40
-            extra.append("眼窗底色偏白不贴合暗黑血脉")
-        elif ef.eye_brightness > 130.0 or ef.white_frac > 0.06 or ef.bright_bg_frac > 0.10:
-            bonus -= 0.75
-        elif 50.0 <= ef.eye_brightness <= 124.0 and ef.eye_contrast >= 40.0:
-            bonus += 0.68
+        # 3. 眼窗内暗黑/灰暗冷峻影调核心分（彻底告别明亮阳光图！）
+        if 30.0 <= ef.eye_brightness <= 108.0 and ef.eye_p50 <= 104.0:
+            if ef.eye_contrast >= 32.0 and ef.eye_extreme_sat < 0.04:
+                bonus += 1.15
+                if ef.eye_sat_mean <= 0.44:
+                    bonus += 0.32
+            else:
+                bonus += 0.55
+        elif ef.eye_brightness < 24.0:
+            bonus -= 1.10
+            extra.append("眼窗内几乎死黑看不清主体")
+        elif ef.eye_brightness > 138.0 or ef.eye_p50 > 136.0 or ef.white_frac > 0.08 or ef.bright_bg_frac > 0.16:
+            over = max(ef.eye_brightness - 134.0, ef.eye_p50 - 134.0, 0.0)
+            bonus -= 2.10 + min(1.40, over / 32.0)
+            extra.append("色调过于明亮违和暗黑血脉眼窗")
+        elif ef.eye_brightness > 116.0 or ef.eye_p50 > 114.0:
+            bonus -= 0.85
+            extra.append("画面偏明亮不够暗黑压抑")
 
-        if ef.eye_contrast < 30.0:
+        if ef.eye_extreme_sat > 0.04:
+            bonus -= min(1.10, (ef.eye_extreme_sat - 0.04) * 11.0)
+            extra.append("高饱和鲜艳色彩违和暗黑氛围")
+        if ef.eye_contrast < 24.0:
             bonus -= 0.55
+        if ef.eye_sharpness > 0.0 and ef.eye_sharpness < 180.0:
+            bonus -= 0.85
+            extra.append("眼窗内画质偏糊")
 
-        if ef.eye_sharpness > 0.0:
-            if ef.eye_sharpness < 260.0:
-                bonus -= 0.95
-                extra.append("眼窗内不够清晰")
-            elif ef.eye_sharpness >= 750.0:
-                bonus += 0.30
+        # 竖图片名文字闯入杏仁眼拦截
+        if ef.text_intrusion >= 0.22:
+            bonus -= min(1.40, ef.text_intrusion * 1.75)
+            extra.append("竖图片名文字闯入眼窗")
 
+        # 4. 严格防切头/防竖图太窄切脸
         if ef.has_face:
-            if (not ef.head_clipped) and (not ef.body_bleed) and ef.included_faces >= 1 and ef.head_vis >= 0.80 and ef.eye_vis >= 0.96:
-                if ef.included_faces <= 2 and 0.22 <= ef.head_h_eye <= 0.78:
-                    bonus += 2.85
+            if (not ef.head_clipped) and (not ef.body_bleed) and ef.included_faces >= 1 and ef.head_vis >= 0.78 and ef.eye_vis >= 0.94:
+                if ef.included_faces <= 2 and 0.20 <= ef.head_h_eye <= 0.80:
+                    bonus += 1.65
                 elif ef.included_faces == 3:
-                    bonus += 0.55
+                    bonus += 0.45
                 else:
-                    bonus += 0.35
+                    bonus -= 0.95
             else:
                 if ef.head_clipped:
-                    bonus -= 3.25
+                    # 竖图在 2.5:1 宽扁眼窗切脸时严罚，促使其优雅回退到暗黑横图
+                    bonus -= 2.80 if a.poster else 2.25
                     extra.append("人物头部易被弯曲眼睑削掉")
                 if ef.body_bleed:
-                    bonus -= 2.05
+                    bonus -= 1.65
                     extra.append("眼窗边缘残留无头躯干")
-            if ef.head_h_eye > 0.84:
-                bonus -= 1.15
-                extra.append("脸部过大难以完整入眼")
-            if ef.included_faces >= 4:
-                bonus -= 1.80
-                extra.append("多人合照易挤进尖锐眼角")
-            if ef.zoom > 1.55:
-                bonus -= 0.25 * (ef.zoom - 1.55)
-        else:
-            # 16 窥视强人脸优先硬门槛：彻底杜绝未识别出人脸的无头白大褂、只剩躯干或倒立怪构图进入前列！
-            # （纯风景/无人物纪录片库因全体同扣分，rank() 仍会平稳按清晰度与构图选出最佳风景）
-            bonus -= 3.40
-            extra.append("未识别到清晰完整人脸")
-            if ef.salience_focus < 0.98 or ef.eye_sharpness < 320.0:
+            if ef.head_h_eye > 0.86:
                 bonus -= 0.95
-                extra.append("眼窗缺少清晰居中主体")
+            if ef.included_faces >= 4:
+                bonus -= 1.40
+                extra.append("多人合照挤进尖锐眼角")
+        else:
+            # 暗黑恐怖大片或无正脸悬疑静景仍允许入选，仅温和降权
+            bonus -= 1.15
+            if ef.salience_focus < 0.92 or ef.eye_empty_frac > 0.82:
+                bonus -= 0.85
 
-        # 绝对硬红线：上眼睑弧线带或尖锐眼角检测到高密度肤色截断 -> 本地直接一票否决切头/切半脸！
         if ef.top_skin_cut >= 0.28:
-            bonus -= 3.65
+            bonus -= 2.80
             extra.append("上眼睑疑似削切人头/面部")
         elif ef.top_skin_cut >= 0.18:
-            bonus -= 1.35
-            extra.append("人头紧贴上眼睑有切头风险")
+            bonus -= 1.10
         if ef.side_skin_cut >= 0.28:
-            bonus -= 2.65
+            bonus -= 2.20
             extra.append("尖锐眼角疑似切出人物残脸")
         elif ef.side_skin_cut >= 0.18:
-            bonus -= 1.05
+            bonus -= 0.90
+        if ef.corner_slice > 0.38:
+            bonus -= 0.95 * ef.corner_slice
 
     if a.studio_white_frac > 0.16:
-        bonus -= 0.95
-    if a.garish_flat_bg_frac > 0.20:
-        bonus -= 0.95
-        extra.append("纯色蓝幕/棚拍背景欠佳")
+        bonus -= 1.25
+    if a.garish_flat_bg_frac > 0.18:
+        bonus -= 1.10
     if a.code_screen:
         bonus -= 1.50
-    if a.source_face_edge_clip:
-        bonus -= 0.65
-        extra.append("源图人物贴边裁切")
-    if a.colorfulness >= 28.0:
-        bonus += 0.14
-    if ef is not None:
-        if ef.corner_slice > 0.35:
-            bonus -= 1.25 * ef.corner_slice
-            extra.append("眼角或眼睑疑似切到人物残影")
-        if ef.eye_empty_frac > 0.78:
-            bonus -= 0.85
-            extra.append("眼窗裁切后画面偏空洞")
-        if ef.eye_colorfulness >= 30.0:
-            bonus += 0.26
-        elif ef.eye_colorfulness < 16.0:
-            bonus -= 0.45
-        if ef.eye_drab_frac >= 0.42:
-            bonus -= 1.15 + min(0.85, (ef.eye_drab_frac - 0.42) * 3.2)
-            extra.append("眼窗画面暗沉杂乱偏日常")
-        elif ef.eye_drab_frac < 0.22 and ef.eye_vivid_frac >= 0.20:
-            bonus += 0.42
-        if ef.eye_vivid_frac < 0.11 and ef.eye_contrast < 50.0:
-            bonus -= 0.72
-            extra.append("眼窗色调平淡不够亮眼")
-    if a.drab_murky_frac >= 0.40 and a.bokeh_ratio < 1.25:
-        bonus -= 0.80
-    if a.bokeh_ratio < 0.80:
-        bonus -= 0.60
     return bonus, extra
 
 
@@ -3044,100 +2805,194 @@ def score_for_style(
     backdrop_rank: Optional[int] = None,
     ai_score: Optional[float] = None,
     ai_note: str = "",
+    ai_kind: str = "",
     crop_ai_score: Optional[float] = None,
     crop_ai_note: str = "",
+    crop_ai_kind: str = "",
     ai_unverified_penalty: float = 0.0,
+    show_max_v25_local: Optional[float] = None,
+    show_max_ai_fused: Optional[float] = None,
+    poster_ai_kind: str = "",
+    source_ai_kind: str = "",
+    crop_fit_override: Optional[Dict[str, Any]] = None,
 ) -> Assessment:
-    """基于风格无关的 `base`（或已叠加 480px 裁图评估的对象）纯算术计算单款最终得分，绝不原地污染缓存。"""
-    reasons = list(base.reasons)
-    score = float(base.base_score)
+    """
+    基于 v25 校准引擎（v23 本地 + v13/V15/v9 AI + 04/16 真形状多窗）纯算术计算单款最终得分，
+    绝不原地污染缓存，100% 兼容 16 款风格与旧调用签名。
+    """
+    from app.plugins.mediacovergenerator.style.v25_scorer import (
+        AI_PB_VETO_KINDS,
+        THRESHOLDS_V25,
+        score_crop04_ai_v25,
+        score_crop04_local_v25,
+        score_crop16_ai_v25,
+        score_crop16_local_v25,
+    )
 
-    if style_index is not None:
+    reasons = list(base.reasons)
+    s_idx = int(style_index) if style_index is not None else None
+    meta = base.v25_meta or {}
+    genres_list = list(base.genres or ())
+
+    # ---- 分支 A：04 预告（v25 紧凑 13 特征本地 + V15 年份感知 AI 精准融合） ----
+    if s_idx == 4:
+        fit = crop_fit_override or base.slant_v25_fit
+        if fit is not None:
+            show_max_ls = float(show_max_v25_local) if show_max_v25_local is not None else float(base.v25_local_score)
+            raw_c4_ls, plugin_c4_ls, _lt, l_reasons = score_crop04_local_v25(
+                float(base.v25_local_score), show_max_ls, base.poster, meta, fit
+            )
+            for m in l_reasons:
+                if m not in reasons:
+                    reasons.append(m)
+            if crop_ai_score is not None:
+                alpha_pb = THRESHOLDS_V25["ai_poster_alpha"] if base.poster else THRESHOLDS_V25["ai_backdrop_alpha"]
+                src_pb_as = float(ai_score) if ai_score is not None else 6.5
+                src_v13_fused = src_pb_as + alpha_pb * max(-6.0, min(6.0, float(base.v25_local_score)))
+                show_max_af = float(show_max_ai_fused) if show_max_ai_fused is not None else src_v13_fused
+                _af, score, _at, veto_msg = score_crop04_ai_v25(
+                    s15=float(crop_ai_score),
+                    k15=str(crop_ai_kind or "").strip().lower(),
+                    n15=str(crop_ai_note or ""),
+                    src_v13_fused=src_v13_fused,
+                    show_max_v13_fused=show_max_af,
+                    src_pb_as=src_pb_as,
+                    src_pb_kind=str(source_ai_kind or ai_kind or "").strip().lower(),
+                    poster_pb_kind=str(poster_ai_kind or "").strip().lower(),
+                    local_c4_raw=raw_c4_ls,
+                    is_poster=base.poster,
+                    production_year=base.production_year,
+                    meta=meta,
+                    fit=fit,
+                )
+                if veto_msg and veto_msg not in reasons:
+                    reasons.append(veto_msg)
+            else:
+                score = plugin_c4_ls
+                if ai_unverified_penalty > 0.0:
+                    score -= min(0.65, float(ai_unverified_penalty))
+            if base.code_screen:
+                score -= 1.50
+            if base.garish_flat_bg_frac > 0.18:
+                score -= 0.95
+            if is_thumb and not base.poster:
+                score -= 0.60
+            return dc_replace(
+                base,
+                score=float(score),
+                reasons=reasons,
+                ai_score=ai_score,
+                ai_note=ai_note,
+                ai_kind=str(ai_kind or ""),
+                crop_ai_score=crop_ai_score,
+                crop_ai_note=crop_ai_note,
+                crop_ai_kind=str(crop_ai_kind or ""),
+            )
+
+    # ---- 分支 B：16 窥视（v21/v24 100%-精准暗黑恐怖本地 + v9 AI 融合，含《怪物》非恐怖横图拦截） ----
+    if s_idx == 16:
+        fit = crop_fit_override or base.eye_v25_fit
+        if fit is not None:
+            raw_c16_ls, plugin_c16_ls, _lt16, l16_reasons = score_crop16_local_v25(
+                meta, fit, genres_list, base.production_year, base.poster
+            )
+            for m in l16_reasons:
+                if m not in reasons:
+                    reasons.append(m)
+            if crop_ai_score is not None:
+                score, _at16, veto16 = score_crop16_ai_v25(
+                    ai_score=float(crop_ai_score),
+                    ai_note=str(crop_ai_note or ""),
+                    local_c16_raw=raw_c16_ls,
+                    is_poster=base.poster,
+                    source_pb_kind=str(source_ai_kind or ai_kind or "").strip().lower(),
+                    genres=genres_list,
+                    production_year=base.production_year,
+                    fit=fit,
+                )
+                if veto16 and veto16 not in reasons:
+                    reasons.append(veto16)
+            else:
+                score = plugin_c16_ls
+                if ai_unverified_penalty > 0.0:
+                    score -= min(0.65, float(ai_unverified_penalty))
+            if base.code_screen:
+                score -= 1.50
+            if is_thumb and not base.poster:
+                score -= 0.70
+            return dc_replace(
+                base,
+                score=float(score),
+                reasons=reasons,
+                ai_score=ai_score,
+                ai_note=ai_note,
+                ai_kind=str(ai_kind or ""),
+                crop_ai_score=crop_ai_score,
+                crop_ai_note=crop_ai_note,
+                crop_ai_kind=str(crop_ai_kind or ""),
+            )
+
+    # ---- 分支 C：其余 14 款竖图/横图风格（v23 本地原型分 + v13 年份感知 AI 融合 + 风格专属协同） ----
+    style_bonus = 0.0
+    if s_idx is not None:
         if base.letterbox >= 0.14:
-            score -= 0.35
+            style_bonus -= 0.35
         else:
-            scorer = _SYNERGY_BY_STYLE.get(int(style_index))
+            scorer = _SYNERGY_BY_STYLE.get(s_idx)
             if scorer is not None:
                 bonus, extra = scorer(base)
-                score += float(bonus)
+                style_bonus += float(bonus)
                 for msg in extra:
                     if msg not in reasons:
                         reasons.append(msg)
 
     if is_thumb and not base.poster:
-        if style_index is None:
-            score -= 0.48
+        if s_idx is None:
+            style_bonus -= 0.48
             msg = "带字缩略图不宜作背景底纹"
-        elif int(style_index) in _CLEAN_BACKDROP_STYLES:
-            score -= 0.65
+        elif s_idx in _CLEAN_BACKDROP_STYLES:
+            style_bonus -= 0.65
             msg = "带字缩略图优先让位无字剧照"
         else:
-            score -= 0.38
+            style_bonus -= 0.38
             msg = "含文字缩略图次选"
         if msg not in reasons:
             reasons.append(msg)
     elif (not base.poster) and backdrop_rank is not None:
         if backdrop_rank == 0:
-            score += 0.30
+            style_bonus += 0.28
         elif backdrop_rank >= 2:
-            score -= 0.14
+            style_bonus -= 0.14
 
-    # 本地算法绝对主导，AI 仅在用户主动开启时作轻量辅助加权与明显瑕疵否决，绝不推翻本地几何硬规则！
     if ai_score is not None:
         s_ai = float(ai_score)
-        if s_ai >= 9.0:
-            score += 0.95
-        elif s_ai >= 8.0:
-            score += 0.55 + (s_ai - 8.0) * 0.40
-        elif s_ai >= 7.0:
-            score += 0.20 + (s_ai - 7.0) * 0.35
-        elif s_ai >= 6.0:
-            score += -0.10 + (s_ai - 6.0) * 0.30
-        elif s_ai >= 5.0:
-            score += -0.75 + (s_ai - 5.0) * 0.65
-        else:
-            score -= 1.65 + (5.0 - s_ai) * 0.40
-        if s_ai <= 4.5:
-            note_txt = f"：{ai_note}" if ai_note else ""
-            ai_msg = f"AI辅助剔除日常/瑕疵图({s_ai:.0f}/10{note_txt})"
+        k_ai = str(ai_kind or "").strip().lower()
+        alpha = THRESHOLDS_V25["ai_poster_alpha"] if base.poster else THRESHOLDS_V25["ai_backdrop_alpha"]
+        ok_thr = THRESHOLDS_V25["ai_poster_ok"] if base.poster else THRESHOLDS_V25["ai_backdrop_ok"]
+        great_thr = THRESHOLDS_V25["ai_poster_great"] if base.poster else THRESHOLDS_V25["ai_backdrop_great"]
+        ai_fused = s_ai + alpha * max(-6.0, min(6.0, float(base.v25_local_score)))
+
+        if k_ai in AI_PB_VETO_KINDS:
+            score = min(-1.85, (ai_fused - ok_thr) * 0.45 - 1.80)
+            tag_cn = {"still": "随手截图感拦截", "vintage": "老旧画风拦截", "empty": "无主体拦截"}[k_ai]
+            ai_msg = f"{tag_cn}：{ai_note}" if ai_note else tag_cn
             if ai_msg not in reasons:
                 reasons.append(ai_msg)
-    elif (not base.poster) and ai_unverified_penalty > 0.0:
-        score -= min(0.35, float(ai_unverified_penalty))
-
-    # 04 预告 / 16 窥视：本地防切头几何硬红线优先！若本地已检测到切头/边缘削脸，AI 严禁加分洗白，只允许进一步淘汰！
-    if crop_ai_score is not None and style_index in (4, 16):
-        c_ai = float(crop_ai_score)
-        fit_ref = base.slant_fit if int(style_index) == 4 else base.eye_fit
-        local_hard_fail = bool(
-            fit_ref is not None
-            and (
-                fit_ref.head_clipped
-                or fit_ref.body_bleed
-                or getattr(fit_ref, "top_skin_cut", 0.0) >= 0.24
-                or getattr(fit_ref, "side_skin_cut", 0.0) >= 0.26
-            )
-        )
-        if c_ai >= 9.0:
-            c_delta = 1.15
-        elif c_ai >= 8.0:
-            c_delta = 0.70 + (c_ai - 8.0) * 0.45
-        elif c_ai >= 7.0:
-            c_delta = 0.25 + (c_ai - 7.0) * 0.45
-        elif c_ai >= 6.0:
-            c_delta = -0.15 + (c_ai - 6.0) * 0.40
-        elif c_ai >= 5.0:
-            c_delta = -0.95 + (c_ai - 5.0) * 0.80
+        elif (ai_fused >= great_thr or (k_ai == "elite" and s_ai >= 8.5)) and s_ai >= 7.8 and base.v25_local_score >= -0.5:
+            score = 3.25 + (ai_fused - great_thr) * 0.70 + max(-0.75, min(0.55, style_bonus * 0.45))
+        elif ai_fused >= ok_thr and s_ai >= 5.5:
+            score = 0.50 + (ai_fused - ok_thr) * 0.85 + max(-0.75, min(0.55, style_bonus * 0.45))
         else:
-            c_delta = -(2.20 + (5.0 - c_ai) * 0.45)
-        if local_hard_fail and c_delta > 0.0:
-            c_delta = 0.0
-        score += c_delta
-        if c_ai <= 4.5:
-            cnote = f"：{crop_ai_note}" if crop_ai_note else ""
-            cmsg = f"AI辅助淘汰不佳裁图({c_ai:.0f}/10{cnote})"
-            if cmsg not in reasons:
-                reasons.append(cmsg)
+            score = min(-0.95, (ai_fused - ok_thr) * 0.70 - 0.55) + min(0.0, style_bonus * 0.40)
+            if s_ai <= 4.8:
+                note_txt = f"：{ai_note}" if ai_note else ""
+                ai_msg = f"AI审美淘汰({s_ai:.1f}/10{note_txt})"
+                if ai_msg not in reasons:
+                    reasons.append(ai_msg)
+    else:
+        score = float(base.base_score) + max(-1.20, min(0.85, style_bonus * 0.60))
+        if ai_unverified_penalty > 0.0:
+            score -= min(0.55, float(ai_unverified_penalty))
 
     return dc_replace(
         base,
@@ -3145,72 +3000,64 @@ def score_for_style(
         reasons=reasons,
         ai_score=ai_score,
         ai_note=ai_note,
+        ai_kind=str(ai_kind or ""),
         crop_ai_score=crop_ai_score,
         crop_ai_note=crop_ai_note,
+        crop_ai_kind=str(crop_ai_kind or ""),
     )
 
 
 def attach_crop_fits(base: Assessment, image: Image.Image, key=None) -> Assessment:
     """
-    为 01 序幕 / 04 预告 / 05 环幕 / 16 窥视 一次性叠加 480px 全侧脸 + 肤色补检精准裁图评估！
-    竖版海报仅计算 01/05 两个竖向裁图窗口以节省耗时；横版剧照计算全部四款裁图窗口并与渲染 1:1 对齐。
+    为 01 序幕 / 04 预告 / 05 环幕 / 16 窥视 一次性叠加 v25 高精度人脸过滤 + 片名热图 + 真形状多窗裁图！
     """
+    from app.plugins.mediacovergenerator.style.v25_scorer import (
+        compute_title_map_v25,
+        detect_faces_raw_v25,
+        extract_heads_v25,
+        filter_faces_v25,
+        is_anime_genres_v25,
+        solve_crop04_v25,
+        solve_crop16_v25,
+    )
+
     rgb_full = image.convert("RGB")
-    faces = _detect_crop_faces(rgb_full, key=key)
     small = _prepare(rgb_full)
+    h2s = float((base.v25_meta or {}).get("hard_to_soft", 0.15))
+    anime_hint = is_anime_genres_v25(list(base.genres)) or (h2s >= 0.155)
+    raw_faces = detect_faces_raw_v25(small, key, is_anime_hint=anime_hint)
+    clean_faces = filter_faces_v25(raw_faces, small, base.poster, hard_to_soft=h2s)
+    heads = extract_heads_v25(clean_faces, small)
+    tmap = compute_title_map_v25(small, heads, base.poster)
 
     slit_fit = find_best_rect_crop(
         small, key=key, target_aspect=GALLERY_ACTIVE_ASPECT,
-        safe_x=0.06, safe_top=0.03, scrim_y=0.60, allow_zoom=True, faces=faces,
+        safe_x=0.06, safe_top=0.03, scrim_y=0.60, allow_zoom=True, faces=clean_faces,
     )
     surround_fit = find_best_rect_crop(
         small, key=key, target_aspect=SURROUND_CARD_ASPECT,
-        safe_x=0.07, safe_top=0.04, scrim_y=0.58, allow_zoom=True, faces=faces,
+        safe_x=0.07, safe_top=0.04, scrim_y=0.58, allow_zoom=True, faces=clean_faces,
     )
-    if base.poster:
-        slant_fit = None
-        eye_fit = None
-    else:
-        slant_fit = find_best_slant_window(
-            small, key=key, window_aspect=TRAILER_WINDOW_ASPECT, faces=faces,
-        )
-        eye_fit = find_best_eye_window(
-            small, key=key, eye_aspect=EYE_BOX_ASPECT, faces=faces,
-        )
+    fits04 = solve_crop04_v25(small, heads, tmap)
+    fit16 = solve_crop16_v25(small, heads, tmap)
+
+    slant_v25_fit = fits04[0]
+    slant_alt_v25_fits = tuple(fits04[1:]) if len(fits04) > 1 else ()
+    slant_fit = _fit_dict_to_crop_placement(slant_v25_fit)
+    eye_fit = _fit_dict_to_eye_placement(fit16)
 
     largest = base.largest_face
     face_cx = base.face_cx
     face_cy = base.face_cy
-    base_score = float(base.base_score)
-    reasons = list(base.reasons)
-    face_count = max(base.face_count, len(_extract_detailed_heads(faces)))
-
-    if faces and not base.poster:
-        old_adj = 0.0
-        if base.largest_face > 0.56:
-            old_adj = -1.2
-        elif 0.10 <= base.largest_face <= 0.42:
-            old_adj = 0.52
-
-        primary = max(faces, key=lambda f: (f[3] - f[1]) * (f[2] - f[0]))
+    face_count = max(base.face_count, len(heads))
+    if clean_faces and not base.poster:
+        primary = max(clean_faces, key=lambda f: (f[3] - f[1]) * (f[2] - f[0]))
         largest = float(primary[3] - primary[1])
         face_cx = float((primary[0] + primary[2]) * 0.5)
         face_cy = float((primary[1] + primary[3]) * 0.5)
 
-        new_adj = 0.0
-        if largest > 0.56:
-            new_adj = -1.2
-            if "脸部特写过近" not in reasons:
-                reasons.append("脸部特写过近")
-        elif 0.10 <= largest <= 0.45:
-            new_adj = 0.48
-        base_score = base_score - old_adj + new_adj
-
     return dc_replace(
         base,
-        score=base_score,
-        base_score=base_score,
-        reasons=reasons,
         largest_face=largest,
         face_cx=face_cx,
         face_cy=face_cy,
@@ -3219,6 +3066,9 @@ def attach_crop_fits(base: Assessment, image: Image.Image, key=None) -> Assessme
         slant_fit=slant_fit,
         surround_fit=surround_fit,
         eye_fit=eye_fit,
+        slant_v25_fit=slant_v25_fit,
+        slant_alt_v25_fits=slant_alt_v25_fits,
+        eye_v25_fit=fit16,
     )
 
 
@@ -3226,10 +3076,18 @@ def attach_crop_fits(base: Assessment, image: Image.Image, key=None) -> Assessme
 attach_eye_fit = attach_crop_fits
 
 
-def assess_base(image, key=None, requested=None, native=None) -> Assessment:
+def assess_base(
+    image,
+    key=None,
+    requested=None,
+    native=None,
+    *,
+    production_year: Optional[int] = None,
+    genres: Optional[List[str]] = None,
+) -> Assessment:
     """
-    提取与封面风格无关的基础画质指标、零瑕疵整图检测特征与 8×8 视觉结构指纹。
-    同一候选图只需运行一次，即可在 12 款整图风格之间毫秒级复用。
+    提取与封面风格无关的基础画质指标、v14 实证「色调高级 + 大片感」美学特征与 8×8 视觉结构指纹。
+    同一候选图只需运行一次，即可在全部风格之间毫秒级复用。
     """
     small = _prepare(image)
     rgb = np.asarray(small, dtype=np.float32)
@@ -3295,17 +3153,33 @@ def assess_base(image, key=None, requested=None, native=None) -> Assessment:
     interior_sharpness_med = float(np.median(block_vars)) if block_vars else sharpness
     code_text_blocks = sum(1 for bv, bhf in zip(block_vars, block_hfs) if bv > 1400.0 and bhf > 0.28)
 
-    # 轻量 256px 强匹配人脸检测
+    # 384px 真人/动漫分流人脸初筛：frontal(45×45) 仅需 ~120ms 且能检出海报中等/偏小人像，彻底杜绝 256px 下真人海报误报「无明确人物主体」
+    from app.plugins.mediacovergenerator.style.v25_scorer import (
+        extract_v25_base_features,
+        is_anime_genres_v25,
+        score_backdrop_v25,
+        score_poster_v25,
+    )
+
+    anime_genre_hint = is_anime_genres_v25(genres)
     largest = 0.0
     face_cx: Optional[float] = None
     face_cy: Optional[float] = None
     faces = []
+    thumb = small
     try:
-        scale_det = min(1.0, FACE_WIDTH / float(max(small.width, small.height, 1)))
+        base_face_dim = 320.0 if anime_genre_hint else 384.0
+        scale_det = min(1.0, base_face_dim / float(max(small.width, small.height, 1)))
         thumb_w = max(1, int(round(small.width * scale_det)))
         thumb_h = max(1, int(round(small.height * scale_det)))
         thumb = small.resize((thumb_w, thumb_h), Image.Resampling.BILINEAR) if scale_det < 0.999 else small
-        faces = detect_faces(thumb, key, strong_only=True)
+        faces = detect_faces(
+            thumb,
+            key,
+            strong_only=True,
+            skip_anime=(not anime_genre_hint),
+            skip_rotated=True,
+        )
     except Exception:
         faces = []
 
@@ -3515,87 +3389,55 @@ def assess_base(image, key=None, requested=None, native=None) -> Assessment:
     contrast = float(luma.std())
     letterbox = 0.0 if poster else _detect_letterbox(luma)
 
-    score, reasons = (POSTER_BONUS if poster else 0.0), []
-    long_side = _resolution(image, requested, native)
-    if long_side:
-        bad, meh = LOW_RESOLUTION[0 if poster else 1]
-        if long_side < bad:
-            score -= 1.0
-            reasons.append(f"分辨率低（{int(long_side)}px）")
-        elif long_side < meh:
-            score -= 0.3 * (meh - long_side) / float(meh - bad)
+    # ---------- v14 实证「色调高级 + 大片感」视觉 DNA ----------
+    val_map = hsv_small[..., 2]
+    refined_tone_frac = float(((sat_map <= 0.52) & (luma >= 45.0) & (luma <= 238.0)).mean())
+    extreme_sat_frac = float(((sat_map > 0.82) & (val_map > 0.40)).mean())
+    neon_oversat_frac = float(((sat_map > 0.70) & (val_map > 0.45)).mean())
+    tacky_warm_frac = float((((hue_map <= 0.17) | (hue_map >= 0.95)) & (sat_map > 0.65) & (val_map > 0.48)).mean())
+    very_dark_frac = float((luma < 18.0).mean())
+    bright_frac = float((luma > 200.0).mean())
+    smooth_bg_frac = float((abs_lap < 6.0).mean())
+    extreme_edge_frac = float((abs_lap > 60.0).mean())
 
-    if letterbox >= 0.14:
-        score -= 1.25
-        reasons.append("带黑边")
+    # 单/双色调色统一性（高级电影调色色相高度集中，非五颜六色彩虹杂乱）
+    colored_pix = (sat_map > 0.22) & (val_map > 0.18)
+    if int(colored_pix.sum()) > 80:
+        hb18 = np.floor(hue_map[colored_pix] * 18.0).astype(np.int32) % 18
+        hh18 = np.bincount(hb18, minlength=18).astype(np.float32)
+        hh18 /= max(1.0, float(hh18.sum()))
+        sm18 = hh18 + np.roll(hh18, 1) + np.roll(hh18, -1)
+        top1_i = int(np.argmax(sm18))
+        top1_share = float(sm18[top1_i])
+        best_pair = top1_share
+        for j in range(18):
+            if min(abs(j - top1_i), 18 - abs(j - top1_i)) >= 3:
+                best_pair = max(best_pair, top1_share + float(sm18[j]))
+        palette_cohesion = min(1.0, best_pair)
+    else:
+        top1_share = 1.0
+        palette_cohesion = 1.0
 
-    if colorfulness < 14:
-        score -= 0.65
-        reasons.append("颜色寡淡")
-    elif colorfulness < 24:
-        score -= (24 - colorfulness) / 10.0 * 0.4
-    elif colorfulness > 38:
-        score += min(0.36, 0.16 + (min(colorfulness, 82.0) - 38.0) / 110.0)
-        if (not poster) and colorfulness > 96.0 and sat_p80 > 0.78:
-            score -= 0.38
+    # 局部梯度与 4×4 空间呼吸感/拥挤度
+    gx_v = np.abs(np.diff(luma, axis=1, prepend=luma[:, :1]))
+    gy_v = np.abs(np.diff(luma, axis=0, prepend=luma[:1, :]))
+    grad_v = gx_v + gy_v
+    grad_mean = float(grad_v.mean())
+    grad_p90 = float(np.percentile(grad_v, 90))
+    gbh, gbw = max(2, h // 4), max(2, w // 4)
+    busy_blks = 0
+    for r_i in range(4):
+        for c_i in range(4):
+            if float(grad_v[r_i * gbh : (r_i + 1) * gbh, c_i * gbw : (c_i + 1) * gbw].mean()) > 28.0:
+                busy_blks += 1
+    clutter_ratio = busy_blks / 16.0
 
-    if brightness < 38:
-        score -= 3.0
-        reasons.append("太暗")
-    elif brightness < 62:
-        score -= (62 - brightness) / 24.0 * 1.5
-        reasons.append("偏暗")
-    elif brightness > 205:
-        score -= 0.75
-        reasons.append("底色太白")
+    # 题材氛围标记（供 16 窥视暗黑恐怖偏好使用）
+    genres_norm = [str(g).strip().lower() for g in (genres or []) if str(g).strip()]
+    dark_genre_match = any(kw in g for g in genres_norm for kw in _DARK_MOOD_GENRES)
+    light_genre_clash = (not dark_genre_match) and any(kw in g for g in genres_norm for kw in _BRIGHT_CLASH_GENRES)
 
-    if blown_white > 0.32 and not poster:
-        score -= 0.65
-        reasons.append("大面积过曝发白")
-
-    if dark_frac > 0.54 and brightness < 74.0 and not poster:
-        score -= 0.62
-        reasons.append("暗场占比过大")
-
-    if highlights < 90 and brightness >= 38:
-        score -= 0.5
-        reasons.append("没有亮部")
-
-    if contrast < 28 and brightness >= 38:
-        score -= 0.65
-        reasons.append("发灰")
-    elif contrast < 34:
-        score -= (34 - contrast) / 6.0 * 0.3
-    elif contrast >= 52 and dynamic_range >= 150 and letterbox < 0.14:
-        score += 0.18
-
-    if dynamic_range < 75 and brightness >= 38:
-        score -= 0.45
-        if "发灰" not in reasons:
-            reasons.append("层次偏平")
-
-    # 区分「真大光圈浅景深虚化电影剧照」与「真模糊剧集截图」：不再误杀高 bokeh 电影感剧照！
-    is_cinematic_bokeh = (not poster) and (bokeh_ratio >= 1.48) and (focal_sharpness >= 220.0)
-    if is_cinematic_bokeh:
-        score += 0.36
-    elif sharpness < 260:
-        score -= 1.6
-        reasons.append("不清晰，像剧集截图")
-    elif sharpness < 500:
-        score -= (500 - sharpness) / 240.0 * 0.8
-    elif sharpness > 900:
-        score += 0.22
-
-    # 伪高清检测：整图锐度仅来自水印/边框，中央主体实际偏糊（排除真浅景深）
-    if (not is_cinematic_bokeh) and interior_sharpness_med < 105.0 and sharpness > 300.0 and (sharpness / max(1.0, interior_sharpness_med)) > 4.8:
-        score -= 0.58
-        reasons.append("主体偏虚不够通透")
-
-    if garish_flat_bg_frac > 0.16 and not poster:
-        score -= 1.45 + min(0.75, (garish_flat_bg_frac - 0.16) * 2.5)
-        reasons.append("纯色蓝幕/棚拍背景欠佳")
-
-    # 精准识别全屏或半屏绿屏/青色/黑白代码终端或纯文本界面（兼顾半屏暗影剪影+半屏代码，绝不误伤自然绿树或高清多色动漫！）
+    # 精准识别代码终端/纯文字屏（仅横图）
     code_screen = (
         (not poster)
         and (face_count == 0)
@@ -3608,76 +3450,78 @@ def assess_base(image, key=None, requested=None, native=None) -> Assessment:
             )
         )
     )
+
+    # ---------- v25 非线性原型感知本地美学打分（冻结权重，替换旧 v14 规则分） ----------
+    faces_raw_v25 = list(faces)
+    v25_fv = extract_v25_base_features(
+        small,
+        is_poster=poster,
+        native=native,
+        production_year=production_year,
+        genres=genres,
+        faces_raw=faces_raw_v25,
+        overlay_text_score=overlay_text_score,
+    )
+    # 混合库（如「电影」）中偶有未带动画标签的插画/动画海报：仅当 frontal 未检出且边缘硬线占比像手绘动漫时补检一次 anime
+    if poster and (not faces_raw_v25) and (not anime_genre_hint) and float(v25_fv.get("hard_to_soft", 0.0)) >= 0.165:
+        try:
+            anime_extra = detect_faces(
+                thumb,
+                f"anfb:{key or ''}",
+                strong_only=True,
+                skip_anime=False,
+                skip_rotated=True,
+            )
+            if anime_extra:
+                faces_raw_v25 = list(anime_extra)
+                v25_fv = extract_v25_base_features(
+                    small,
+                    is_poster=poster,
+                    native=native,
+                    production_year=production_year,
+                    genres=genres,
+                    faces_raw=faces_raw_v25,
+                    overlay_text_score=overlay_text_score,
+                )
+        except Exception:
+            pass
+    if poster:
+        v25_raw, score, v25_tier, reasons = score_poster_v25(v25_fv)
+    else:
+        v25_raw, score, v25_tier, reasons = score_backdrop_v25(v25_fv)
+
+    # 物理硬瑕疵护栏（黑边 / 代码屏 / 蓝绿幕 / 拼接分缝 / 超低清）
+    long_side = _resolution(image, requested, native)
+    if long_side:
+        bad_res, meh_res = LOW_RESOLUTION[0 if poster else 1]
+        if long_side < bad_res:
+            score -= 0.90
+            reasons.append(f"分辨率偏低（{int(long_side)}px）")
+        elif long_side < meh_res:
+            score -= 0.25 * (meh_res - long_side) / float(meh_res - bad_res)
+    if letterbox >= 0.14:
+        score -= 1.15
+        reasons.append("带黑边")
+    if split_seam:
+        score -= 0.65
+        reasons.append("多图硬拼分缝")
+    if (not poster) and garish_flat_bg_frac > 0.16:
+        score -= 1.45
+        reasons.append("纯色蓝幕/棚拍背景欠佳")
     if code_screen:
-        score -= 2.45
+        score -= 2.35
         reasons.append("疑似密集代码或纯文字屏")
-    elif text_density > 0.30 and not poster:
-        score -= 0.48
-        reasons.append("画面文字偏杂")
 
-    if (not poster) and overlay_text_score > 0.25 and bokeh_ratio < 1.05:
-        score -= 0.90 + min(0.45, max(0.0, (overlay_text_score - 0.25) * 2.4))
-        reasons.append("底部大字或拼贴杂乱")
-
-    if (not poster) and face_count >= 5:
-        score -= 0.95
-        reasons.append("群像人物过多显杂乱")
-    elif (not poster) and face_count == 4:
-        score -= 0.38
-
-    # v12 本地算法深度拦截「普通日常照 / 杂乱绿植 / 平光琐碎截图」（不开 AI 也能稳定选出电影级高级横图！）
-    if not poster:
-        # 1) 暗沉泥灰 / 杂乱暗绿褐灌木类日常抓拍（放过有强主体散景且色彩绚丽的动漫大片）
-        if drab_murky_frac >= 0.36 and (bokeh_ratio < 1.25 or luma_p50 < 66.0 or colorfulness < 55.0):
-            score -= 0.85 + min(1.25, (drab_murky_frac - 0.34) * 4.5)
-            reasons.append("画面暗沉杂乱偏日常")
-            if luma_p50 < 60.0 and drab_murky_frac >= 0.38:
-                score -= 0.55
-        # 1.5) 杂乱碎叶/荷叶灌木类日常花絮照（高密度高频草绿黄绿且无景深虚化）
-        if casual_foliage_frac >= 0.17 and bokeh_ratio < 1.32:
-            score -= 0.85 + min(0.85, (casual_foliage_frac - 0.17) * 4.2)
-            reasons.append("杂乱绿植背景偏日常")
-        # 2) 周边背景比主角还杂乱（如凌乱荷叶丛、杂乱餐馆墙面、日常街景，缺少精修封面聚焦感）
-        if bokeh_ratio < 0.88:
-            score -= 0.55 + min(0.95, (0.88 - bokeh_ratio) * 2.1)
-            reasons.append("背景杂乱缺乏主角聚焦")
-        if outer_clutter > 0.34 and bokeh_ratio < 1.15:
-            score -= 0.72
-            if "背景杂乱缺乏主角聚焦" not in reasons:
-                reasons.append("四周背景琐碎偏日常")
-        # 3) 色调灰蒙平淡 / 室内平光缺乏电影影调层次的剧集截图
-        if vivid_pop_frac < 0.14 and colorfulness < 36.0 and bokeh_ratio < 1.35:
-            score -= 0.85
-            reasons.append("色调平淡偏日常不够亮眼")
-        elif vivid_pop_frac < 0.08 and colorfulness < 30.0:
-            score -= 0.75
-            if "色调平淡偏日常不够亮眼" not in reasons:
-                reasons.append("色调平淡偏日常不够亮眼")
-        if dynamic_range < 118.0 and contrast < 39.0 and vivid_pop_frac < 0.18 and bokeh_ratio < 1.25:
-            score -= 0.68
-            reasons.append("平光层次单调偏日常")
-        # 4) 精修亮眼电影级封面大片奖励：自然聚光感 + 干净主体散景 + 高级色彩层次
-        if (
-            (not code_screen)
-            and garish_flat_bg_frac <= 0.14
-            and studio_white_frac <= 0.18
-            and overlay_text_score <= 0.24
-            and casual_foliage_frac < 0.16
-            and bokeh_ratio >= 1.22
-        ):
-            if drab_murky_frac < 0.25 and luma_p50 >= 82.0 and vivid_pop_frac >= 0.20:
-                score += 0.60 + (0.28 if (color_harmony >= 0.55 or vivid_pop_frac >= 0.34) else 0.0)
-            elif drab_murky_frac < 0.14 and vivid_pop_frac >= 0.22:
-                score += 0.36
-            if vignette_lift >= 10.0 and dynamic_range >= 145.0:
-                score += 0.38
-
-    if faces and not poster:
-        if largest > 0.56:
-            score -= 1.2
-            reasons.append("脸部特写过近")
-        elif 0.10 <= largest <= 0.42:
-            score += 0.48 + (0.14 if face_sharpness >= 260.0 else 0.0)
+    v25_meta = {
+        k: round(float(v25_fv[k]), 5)
+        for k in (
+            "yr_old_pen", "yr_ancient", "bright_studio_keyart", "dark_blurry_ss",
+            "hard_to_soft", "heavy_muddy_frac", "sat_mean", "pastel_airy_frac",
+            "pure_white_frac", "hue_ent", "cf", "harsh_edge_frac", "busy_blocks",
+            "bri", "p50", "sharp",
+        )
+        if k in v25_fv
+    }
 
     base_score = float(score)
     return Assessment(
@@ -3751,6 +3595,26 @@ def assess_base(image, key=None, requested=None, native=None) -> Assessment:
         drab_murky_frac=drab_murky_frac,
         vivid_pop_frac=vivid_pop_frac,
         color_harmony=color_harmony,
+        refined_tone_frac=refined_tone_frac,
+        extreme_sat_frac=extreme_sat_frac,
+        neon_oversat_frac=neon_oversat_frac,
+        tacky_warm_frac=tacky_warm_frac,
+        top1_share=top1_share,
+        palette_cohesion=palette_cohesion,
+        clutter_ratio=clutter_ratio,
+        grad_p90=grad_p90,
+        extreme_edge_frac=extreme_edge_frac,
+        very_dark_frac=very_dark_frac,
+        bright_frac=bright_frac,
+        smooth_bg_frac=smooth_bg_frac,
+        grad_mean=grad_mean,
+        production_year=production_year,
+        dark_genre_match=dark_genre_match,
+        light_genre_clash=light_genre_clash,
+        v25_local_score=v25_raw,
+        v25_tier=v25_tier,
+        v25_meta=v25_meta,
+        genres=tuple(str(g) for g in (genres or []) if g),
     )
 
 
@@ -3798,64 +3662,33 @@ def rank(
     *,
     prior_lead_counts: Optional[Dict[str, int]] = None,
     prior_any_counts: Optional[Dict[str, int]] = None,
+    recent_lead_pen: Optional[Dict[str, float]] = None,
+    recent_any_pen: Optional[Dict[str, float]] = None,
     key_fn: Optional[Callable[[Any], Optional[str]]] = None,
 ):
     """
-    多图闭环 MMR 排布：
+    多图闭环 MMR 排布 + 跨轮防审美疲劳轮换：
     - 单款内部兼顾色相闭环分离、8×8 视觉结构去重、亮度跨度与次槽位偏好；
-    - 跨风格预览或批量更新多库时，通过质量优先的软频次衰减（仅在优质池 good 内温和调节，
-      绝不因去重而退选低质/瑕疵图），让每一款封面都挑到本款专属最好看且彼此不撞图的代表画面！
+    - 跨轮防重复（recent_lead_pen / recent_any_pen）严格仅在合格优质池 `good` 内调节优先级：
+      * 只要库里存在新鲜优质图（未在上一轮封面使用），新鲜图自动胜出，避免前后两次封面撞图；
+      * 极小库优质素材不足时，依然只在 `good` 内按“最久未用”轮换，绝不退选 `rest` 里的差图！
     """
     minimum = required if minimum is None else min(minimum, required)
     indexed = list(enumerate(candidates))
     good = [entry for entry in indexed if entry[1][1] is None or entry[1][1].score >= ACCEPT_SCORE]
     rest = [entry for entry in indexed if entry not in good]
 
-    # AI 审美硬底线护栏：
-    # - 04/16 裁图款若已完成 AI 裁图成品实审，以【裁图成品评分】为第一硬门槛（>=6.5 分），确保只留裁出来真正好看的图；
-    # - 其余横图款以原图 AI 审美评分（>=6.5 分）为硬门槛，杜绝日常照或未送审副图混入。
-    def _effective_ai(a: Optional[Assessment]) -> Optional[float]:
-        if a is None:
-            return None
-        if style_index in (4, 16) and a.crop_ai_score is not None:
-            return float(a.crop_ai_score)
-        return float(a.ai_score) if a.ai_score is not None else None
-
-    if style_index in (4, 16):
-        crop_verified_good = [
-            entry for entry in good
-            if entry[1][1] is not None and (not entry[1][1].poster)
-            and entry[1][1].crop_ai_score is not None and entry[1][1].crop_ai_score >= 6.5
-        ]
-    else:
-        crop_verified_good = []
-
-    if len(crop_verified_good) >= minimum:
-        verified_set = {entry[0] for entry in crop_verified_good}
-        demoted = [entry for entry in good if entry[0] not in verified_set]
-        good = crop_verified_good
+    # v25 优质池护栏：优先保留达到 v25 合格线（score >= 0.20，即 great/ok 档）的精选图；
+    # 仅在极小库合格图不足 minimum 时，再从 ACCEPT_SCORE 以上边界图里平滑补齐，绝不牺牲质量！
+    v25_tier_ok = [
+        entry for entry in good
+        if entry[1][1] is None or entry[1][1].score >= 0.20
+    ]
+    if len(v25_tier_ok) >= minimum:
+        ok_set = {entry[0] for entry in v25_tier_ok}
+        demoted = [entry for entry in good if entry[0] not in ok_set]
+        good = v25_tier_ok
         rest = demoted + rest
-    else:
-        ai_verified_good = [
-            entry for entry in good
-            if entry[1][1] is not None and (not entry[1][1].poster)
-            and _effective_ai(entry[1][1]) is not None and _effective_ai(entry[1][1]) >= 6.5
-        ]
-        if len(ai_verified_good) >= minimum:
-            verified_set = {entry[0] for entry in ai_verified_good}
-            demoted = [entry for entry in good if entry[0] not in verified_set]
-            good = ai_verified_good
-            rest = demoted + rest
-        else:
-            ai_non_rejected = [
-                entry for entry in good
-                if entry[1][1] is None or _effective_ai(entry[1][1]) is None or _effective_ai(entry[1][1]) >= 6.0
-            ]
-            if len(ai_non_rejected) >= minimum and len(ai_non_rejected) < len(good):
-                keep_set = {entry[0] for entry in ai_non_rejected}
-                demoted = [entry for entry in good if entry[0] not in keep_set]
-                good = ai_non_rejected
-                rest = demoted + rest
 
     def _entry_key(entry) -> Optional[str]:
         if key_fn is None:
@@ -3866,47 +3699,60 @@ def rank(
             return None
 
     def _lead_penalty(entry) -> float:
-        if not prior_lead_counts and not prior_any_counts:
+        if not prior_lead_counts and not prior_any_counts and not recent_lead_pen and not recent_any_pen:
             return 0.0
         k = _entry_key(entry)
         if not k:
             return 0.0
         p_lead = int((prior_lead_counts or {}).get(k, 0))
         p_any = int((prior_any_counts or {}).get(k, 0))
-        return min(1.05, 0.68 * p_lead) + min(0.28, 0.10 * p_any)
+        r_lead = float((recent_lead_pen or {}).get(k, 0.0))
+        r_any = float((recent_any_pen or {}).get(k, 0.0))
+        return min(1.05, 0.68 * p_lead) + min(0.28, 0.10 * p_any) + max(r_lead, r_any)
 
     def _slot_penalty(entry) -> float:
-        if not prior_any_counts:
+        if not prior_any_counts and not recent_any_pen:
             return 0.0
         k = _entry_key(entry)
         if not k:
             return 0.0
-        return min(0.55, 0.20 * int(prior_any_counts.get(k, 0)))
+        p_any = int((prior_any_counts or {}).get(k, 0))
+        r_any = float((recent_any_pen or {}).get(k, 0.0))
+        return min(0.55, 0.20 * p_any) + r_any
+
+    def _is_recent(entry) -> bool:
+        if not recent_lead_pen and not recent_any_pen:
+            return False
+        k = _entry_key(entry)
+        if not k:
+            return False
+        return float((recent_lead_pen or {}).get(k, 0.0)) >= 1.5 or float((recent_any_pen or {}).get(k, 0.0)) >= 1.5
 
     total_cands = max(8.0, float(len(candidates)))
 
     def _recency_bonus(entry) -> float:
         if not keep_order:
             return 0.0
-        # DateCreated / 入库监控模式：给最新条目温和的新鲜度加分（+0.55 平滑衰减），
-        # 既保留“最新入库优先”，又不再盲目把构图平庸/裁脸/撞图的最新项硬塞到封面！
         return 0.55 * max(0.0, 1.0 - (entry[0] / total_cands))
 
     def by_score(entry):
         assessment = entry[1][1]
-        return -((assessment.score if assessment else 0.0) + _recency_bonus(entry))
+        pen = _lead_penalty(entry) if len(good) == 0 else _slot_penalty(entry)
+        return -((assessment.score if assessment else 0.0) + _recency_bonus(entry) - 0.85 * pen)
 
+    fresh_good = [entry for entry in good if not _is_recent(entry)]
+    ref_pool = fresh_good if fresh_good else good
     top_raw = max(
-        ((entry[1][1].score if entry[1][1] else 0.0) + _recency_bonus(entry) for entry in good),
+        ((entry[1][1].score if entry[1][1] else 0.0) + _recency_bonus(entry) for entry in ref_pool),
         default=0.0,
     )
 
     def by_lead_score(entry):
         assessment = entry[1][1]
         base = (assessment.score if assessment else 0.0) + _recency_bonus(entry)
-        # 首槽位质量优先护栏：跨款去重只在同一梯队高分大片（top_raw - 1.25 以内）内温和轮换，
-        # 绝不让低一档的平庸图因为顶级图被前款用过就反超坐上第 1 槽位！
-        tier_guard = -1.0 if base < (top_raw - 1.25) else 0.0
+        # 首槽位质量护栏（在新鲜优质池基准 top_raw 内调节，既防止新鲜次图反超新鲜神图，
+        # 又保证新鲜好图稳稳优先于上一轮刚用过的重复图！）
+        tier_guard = -1.0 if ((not _is_recent(entry)) and base < (top_raw - 1.35)) else 0.0
         return -(base + tier_guard - _lead_penalty(entry))
 
     if len(good) <= 1 or required <= 1:

@@ -956,18 +956,28 @@ class Trailer(Cover):
         window_size = (int(right - left + skew) + 1, bottom - top)
         self.bar_at = (int(bar_left - skew), top)
         bar_size = (int(bar_right - bar_left + skew) + 1, bottom - top)
-        # 04 预告：优先复用选图/AI 裁图把关锁定的最佳裁剪框，否则调用自由多尺度斜窗精准求解
+        # 04 预告（v14）：支持竖图海报优先与横图回退！优先使用选图阶段锁定的主图（pic.main）及 .mcg_crops.json 裁剪框
         win_aspect = window_size[0] / float(max(1, window_size[1]))
         self.windows = []
         for index in range(self.count):
             pic = self.picture(index)
-            src = pic.pick(win_aspect, clean=True)
+            src = pic.main
             sw, sh = src.image.size
             saved_box = load_saved_crop_box(src.key, 4, src_size=(sw, sh), target_aspect=win_aspect)
             if saved_box is not None:
                 bx0, by0, bx1, by1 = saved_box
             else:
+                # 若无选图锁定框，先评估主图（通常是竖图海报），若切头再尝试备选图
                 fit = find_best_slant_window(src.image, key=src.key, window_aspect=win_aspect)
+                if len(pic.sources) > 1 and (fit.head_clipped or fit.body_bleed or fit.text_intrusion >= 0.45):
+                    for alt_src in pic.sources:
+                        if alt_src is src:
+                            continue
+                        alt_fit = find_best_slant_window(alt_src.image, key=alt_src.key, window_aspect=win_aspect)
+                        if (not alt_fit.head_clipped) and (not alt_fit.body_bleed):
+                            src, fit = alt_src, alt_fit
+                            sw, sh = src.image.size
+                            break
                 bx0, by0, bx1, by1 = fit.box
             win_im = src.image.convert("RGB").resize(
                 window_size,
@@ -1679,7 +1689,7 @@ def _accent_and_tint(image, info, config):
     return accent, tint, custom_accent
 
 
-def encode_animated_webp(render_frame, duration, fps, size, stop_event):
+def encode_animated_webp(render_frame, duration, fps, size, stop_event, *, fast_preview=False):
     """
     通过 ffmpeg rawvideo stdin 管道直接编码 24-bit Animated WebP（零临时 BMP 磁盘 I/O）。
 
@@ -1688,6 +1698,8 @@ def encode_animated_webp(render_frame, duration, fps, size, stop_event):
     safe_fps = max(1, int(fps))
     total = max(2, int(round(safe_fps * max(1, float(duration)))))
     width, height = int(size[0]), int(size[1])
+    q_val = "78" if fast_preview else "80"
+    c_lvl = "2" if fast_preview else "4"
 
     with tempfile.TemporaryDirectory() as temp_dir:
         output = Path(temp_dir) / "output.webp"
@@ -1696,8 +1708,8 @@ def encode_animated_webp(render_frame, duration, fps, size, stop_event):
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}",
             "-r", str(safe_fps), "-i", "pipe:0",
             "-threads", "0",
-            "-c:v", "libwebp_anim", "-lossless", "0", "-quality", "80",
-            "-compression_level", "4", "-loop", "0",
+            "-c:v", "libwebp_anim", "-lossless", "0", "-quality", q_val,
+            "-compression_level", c_lvl, "-loop", "0",
             "-f", "webp", str(output),
         ]
         started = time.monotonic()
@@ -1796,7 +1808,7 @@ def create_cover(index, animated, library_dir, title, fonts, spec, size, image_c
                  blur_size=50, color_ratio=0.8, bg_color_config=None,
                  animation_duration=12, animation_fps=15, animation_reduce_colors="medium",
                  animation_format="gif", stop_event=None,
-                 display_font=None):
+                 display_font=None, fast_preview=False):
     """生成封面，返回图片的 base64：静态为 JPEG，动态为 GIF 或 Animated WebP。失败时返回 False。"""
     info = style_info(index)
     try:
@@ -1813,7 +1825,9 @@ def create_cover(index, animated, library_dir, title, fonts, spec, size, image_c
         if not animated:
             return encode_jpeg(cover.frame(0.0))
         if str(animation_format or "gif").lower() == "webp":
-            webp_result = encode_animated_webp(cover.frame, animation_duration, animation_fps, size, stop_event)
+            webp_result = encode_animated_webp(
+                cover.frame, animation_duration, animation_fps, size, stop_event, fast_preview=bool(fast_preview)
+            )
             if webp_result is False:
                 return False
             if webp_result:

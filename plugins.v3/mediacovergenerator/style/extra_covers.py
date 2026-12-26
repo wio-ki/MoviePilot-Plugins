@@ -1185,19 +1185,20 @@ class GazeVeins(Cover):
         self.frames_arr = []
         for i in range(self.beat_count):
             pic = self.picture(i)
-            src = pic.pick(eye_aspect, clean=True)
+            # 16 窥视（v14）：优先使用选图阶段锁定的获胜源（竖图或横图 pic.main）及 .mcg_crops.json 锁定框
+            src = pic.main
             sw, sh = src.image.size
             saved_box = load_saved_crop_box(src.key, 16, src_size=(sw, sh), target_aspect=eye_aspect)
             if saved_box is not None:
                 bx0, by0, bx1, by1 = saved_box
             else:
                 best_fit = find_best_eye_window(src.image, key=src.key, eye_aspect=eye_aspect)
-                if len(pic.sources) > 1 and (not best_fit.has_face or best_fit.head_clipped or best_fit.head_vis < 0.85):
+                if len(pic.sources) > 1 and (best_fit.head_clipped or best_fit.body_bleed or best_fit.head_vis < 0.82):
                     for alt_src in pic.sources:
                         if alt_src is src:
                             continue
                         alt_fit = find_best_eye_window(alt_src.image, key=alt_src.key, eye_aspect=eye_aspect)
-                        if alt_fit.has_face and (not alt_fit.head_clipped) and alt_fit.head_vis > best_fit.head_vis + 0.12:
+                        if (not alt_fit.head_clipped) and (not alt_fit.body_bleed) and alt_fit.head_vis > best_fit.head_vis + 0.08:
                             src, best_fit = alt_src, alt_fit
                             sw, sh = src.image.size
                             break

@@ -45,6 +45,7 @@ from app.plugins.mediacovergenerator.constants import (
 from app.plugins.mediacovergenerator.host_compat import build_rich_notification
 from app.plugins.mediacovergenerator.models import LivePreviewRequest
 from app.plugins.mediacovergenerator.services.ai_curator import AIAestheticCurator
+from app.plugins.mediacovergenerator.services.selection_memory import RecentPicksStore, style_bucket
 from app.plugins.mediacovergenerator.services.fonts import AUTO_FONT
 from app.plugins.mediacovergenerator.services.media_source import (
     CONCURRENT_WORKERS,
@@ -91,19 +92,28 @@ class CoverOrchestrator:
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
         self._ai_curator: Optional[AIAestheticCurator] = None
+        self._recent_picks: Optional[RecentPicksStore] = None
+
+    def _resolve_data_path(self) -> Optional[Path]:
+        storage = getattr(self.plugin, "_storage", None)
+        data_path = getattr(storage, "data_path", None)
+        if data_path is None and hasattr(self.plugin, "get_data_path"):
+            try:
+                data_path = self.plugin.get_data_path()
+            except Exception:
+                data_path = None
+        return Path(data_path) if data_path else None
+
+    def _get_recent_picks(self) -> RecentPicksStore:
+        if self._recent_picks is None:
+            self._recent_picks = RecentPicksStore(data_path=self._resolve_data_path())
+        return self._recent_picks
 
     def _get_ai_curator(self) -> Optional[AIAestheticCurator]:
         if not bool(getattr(self.plugin, "_ai_aesthetic", False)):
             return None
         if self._ai_curator is None:
-            storage = getattr(self.plugin, "_storage", None)
-            data_path = getattr(storage, "data_path", None)
-            if data_path is None and hasattr(self.plugin, "get_data_path"):
-                try:
-                    data_path = self.plugin.get_data_path()
-                except Exception:
-                    data_path = None
-            self._ai_curator = AIAestheticCurator(data_path=data_path)
+            self._ai_curator = AIAestheticCurator(data_path=self._resolve_data_path())
         return self._ai_curator
 
     # ------------------------------------------------------------------
@@ -968,10 +978,12 @@ class CoverOrchestrator:
         custom_images: List[str],
         ordered_indices: List[int],
         stage_root: Path,
+        *,
+        lib_key: str = "",
     ) -> Dict[int, Path]:
-        """对本地自定义素材库仅解码一次基础特征，再按 16 款专属算法各自挑出最适配排序。"""
+        """对本地自定义素材库仅解码一次基础特征，再按 16 款专属算法 + 防重复记忆各自挑出最适配排序。"""
         p = self.plugin
-        sample_paths = [Path(fp) for fp in custom_images[:36] if Path(fp).is_file()]
+        sample_paths = [Path(fp) for fp in custom_images[:48] if Path(fp).is_file()]
         if not sample_paths:
             return {}
 
@@ -979,7 +991,8 @@ class CoverOrchestrator:
         crop_map: Dict[Path, Any] = {}
         need_crop_detail = any(i in CROP_DETAIL_STYLES for i in ordered_indices)
         ai_curator = self._get_ai_curator()
-        custom_ai_entries: List[Tuple[str, bytes]] = []
+        custom_poster_entries: List[Tuple[str, bytes]] = []
+        custom_wide_entries: List[Tuple[str, bytes]] = []
         custom_ai_keys: Dict[Path, str] = {}
 
         for fp in sample_paths:
@@ -992,16 +1005,15 @@ class CoverOrchestrator:
                     base_map[fp] = base
                     if need_crop_detail and base is not None:
                         crop_map[fp] = attach_crop_fits(base, rgb, key=str(fp))
-                    if (
-                        ai_curator is not None
-                        and base is not None
-                        and not base.poster
-                        and base.base_score >= -0.85
-                    ):
+                    if ai_curator is not None and base is not None and base.base_score >= -2.20:
                         ck = ai_curator.file_cache_key(fp)
                         custom_ai_keys[fp] = ck
                         if ai_curator.get_cached(ck) is None:
-                            custom_ai_entries.append((ck, fp.read_bytes()))
+                            raw_b = fp.read_bytes()
+                            if base.poster:
+                                custom_poster_entries.append((ck, raw_b))
+                            else:
+                                custom_wide_entries.append((ck, raw_b))
             except Exception as err:
                 logger.debug(f"预览自定义素材评估失败 {fp.name}：{err}")
                 base_map[fp] = None
@@ -1012,12 +1024,19 @@ class CoverOrchestrator:
                 hit = ai_curator.get_cached(ck)
                 if hit is not None:
                     custom_ai_scores[ck] = hit
-            if custom_ai_entries and ai_curator.is_available() and not p._event.is_set():
-                custom_ai_scores.update(
-                    ai_curator.curate_batch(custom_ai_entries, library_name="自定义素材", stop_event=p._event)
-                )
+            if ai_curator.is_available() and not p._event.is_set():
+                if custom_poster_entries:
+                    custom_ai_scores.update(
+                        ai_curator.curate_poster_batch(custom_poster_entries, library_name="自定义素材", stop_event=p._event)
+                    )
+                if custom_wide_entries:
+                    custom_ai_scores.update(
+                        ai_curator.curate_batch(custom_wide_entries, library_name="自定义素材", stop_event=p._event)
+                    )
 
+        recent_picks = self._get_recent_picks()
         style_dirs: Dict[int, Path] = {}
+        chosen_keys_by_style: Dict[int, List[str]] = {}
         wide_lead_counts: Dict[str, int] = {}
         wide_any_counts: Dict[str, int] = {}
         poster_lead_counts: Dict[str, int] = {}
@@ -1031,18 +1050,20 @@ class CoverOrchestrator:
             for fp in sample_paths:
                 src_base = crop_map.get(fp) if idx in CROP_DETAIL_STYLES else base_map.get(fp)
                 if src_base is not None:
-                    ai_meta = custom_ai_scores.get(custom_ai_keys.get(fp, "")) if not src_base.poster else None
+                    ai_meta = custom_ai_scores.get(custom_ai_keys.get(fp, "")) if idx != 16 else None
                     res = score_for_style(
                         src_base,
                         idx,
                         ai_score=float(ai_meta["score"]) if ai_meta else None,
                         ai_note=str(ai_meta.get("note") or "") if ai_meta else "",
+                        ai_kind=str(ai_meta.get("kind") or "") if ai_meta else "",
                     )
                 else:
                     res = None
                 scored.append((fp, res))
             l_counts = poster_lead_counts if info.poster else wide_lead_counts
             a_counts = poster_any_counts if info.poster else wide_any_counts
+            r_lead, r_any = recent_picks.get_penalties(lib_key, idx) if lib_key else ({}, {})
             chosen, _ = rank(
                 scored,
                 req,
@@ -1051,11 +1072,14 @@ class CoverOrchestrator:
                 style_index=idx,
                 prior_lead_counts=l_counts,
                 prior_any_counts=a_counts,
+                recent_lead_pen=r_lead,
+                recent_any_pen=r_any,
                 key_fn=lambda fp_item: str(fp_item),
             )
             chosen_paths = [fp for fp, _ in chosen]
             if not chosen_paths:
                 continue
+            chosen_keys_by_style[idx] = [str(fp) for fp in chosen_paths]
             lead_k = str(chosen_paths[0])
             l_counts[lead_k] = l_counts.get(lead_k, 0) + 1
             for fp_u in chosen_paths:
@@ -1066,6 +1090,18 @@ class CoverOrchestrator:
             for slot_no, src_fp in enumerate(chosen_paths, start=1):
                 self._link_or_copy(src_fp, s_dir / f"{slot_no}.jpg")
             style_dirs[idx] = s_dir
+
+        if lib_key and chosen_keys_by_style:
+            recorded_buckets: set[str] = set()
+            first_idx = ordered_indices[0]
+            if first_idx in chosen_keys_by_style:
+                recent_picks.record_picks(lib_key, first_idx, chosen_keys_by_style[first_idx], update_all_runs=True)
+                recorded_buckets.add(style_bucket(first_idx))
+            for idx in ordered_indices:
+                b = style_bucket(idx)
+                if b not in recorded_buckets and idx in chosen_keys_by_style:
+                    recent_picks.record_picks(lib_key, idx, chosen_keys_by_style[idx], update_all_runs=False)
+                    recorded_buckets.add(b)
         return style_dirs
 
     def _collect_preview_pool(
@@ -1128,10 +1164,9 @@ class CoverOrchestrator:
         clean_pins = [iid for iid in (pinned_ids or ()) if iid and iid not in ex_set]
         pinned_raw = fetch_items_by_ids(service, clean_pins) if clean_pins else []
 
-        # 预览 16 款统一拉取最多 60 个去重候选（即使排序为 DateCreated 也在最新 60 部里按各款美学独立择优，
-        # 彻底杜绝 16 款预览退化为全都复用最新那 3~5 张图！）
+        # 预览 16 款统一拉取最多 40 个去重候选（为 6 槽封面的 6.6 倍，既保证 16 款充分去重轮换，又显著缩短大库初次冷启动耗时）
         keep_order = False
-        pool_size = 60
+        pool_size = 40
         items: List[Dict[str, Any]] = []
         raw_fetched = 0
 
@@ -1264,18 +1299,21 @@ class CoverOrchestrator:
         library_type = str(library.get("CollectionType") or "").strip().lower()
         selected_urls_by_style: Dict[int, List[Tuple[List[str], Optional[Tuple[float, float, float, float]]]]] = {}
 
-        # 统一先做一次多模态 AI 横图审美把关（整库 8 款横图风格 100% 共享，永久按图缓存）
+        # 统一先做一次多模态 AI 竖图+横图审美把关（整库 16 款风格 100% 共享，永久按图缓存）
         if library_type != LIVE_TV_TYPE and pool_items and not p._event.is_set():
             ai_cur = self._get_ai_curator()
             if ai_cur is not None and ai_cur.is_available():
-                task["current"] = f"AI 审美精选横版大片：{name}"
+                task["current"] = f"AI 审美精选海报与剧照：{name}"
                 p._publish_event("task_state")
+                selector.curate_poster_pool(pool_items, max_uncached=32)
                 selector.curate_wide_pool(pool_items, max_uncached=32)
                 task["current"] = f"为 16 款风格精选素材：{name}"
                 p._publish_event("task_state")
 
         # 选图阶段先评估 12 款非细节裁图风格（填充基础缓存），再统一评估 01/04/05/16 四款精准裁图风格；
-        # 横图风格（8 款）与竖版海报风格（8 款）各自维护独立跨款去重账本，互不误伤！
+        # 横图风格与竖版海报风格各自维护独立跨款去重账本，并结合单库历史轮换记忆避免连续预览/生成撞图！
+        lib_key = f"{service.name}-{get_server_adapter(service).library_id(library)}"
+        recent_picks = self._get_recent_picks()
         selection_order = [i for i in ordered_indices if i not in CROP_DETAIL_STYLES] + [
             i for i in ordered_indices if i in CROP_DETAIL_STYLES
         ]
@@ -1283,6 +1321,7 @@ class CoverOrchestrator:
         wide_any_counts: Dict[str, int] = {}
         poster_lead_counts: Dict[str, int] = {}
         poster_any_counts: Dict[str, int] = {}
+        chosen_keys_by_style: Dict[int, List[str]] = {}
 
         for idx in selection_order:
             if p._event.is_set():
@@ -1314,40 +1353,70 @@ class CoverOrchestrator:
                 remaining = max(0, req_count - len(pinned_copies))
                 extra_min = max(0, info.slots - len(pinned_copies))
                 extra_pool = [dict(it) for it in pool_items]
-                # 01/05（竖版海报裁图）与 04/16（横版剧照裁图）先按各自已缓存基础分 + AI 审美初筛 Top 28
-                if idx in CROP_DETAIL_STYLES and not keep_order and len(extra_pool) > 28:
-                    def _cached_base_rank(it: Dict[str, Any], wants_p: bool = info.poster) -> float:
+                # 01/05（竖版/竖条裁图）与 04/16（双轨裁图）先按已缓存基础分 + 题材/亮度快速初筛，避免对低分或题材违和图跑重型裁图
+                if idx in CROP_DETAIL_STYLES and not keep_order:
+                    from app.plugins.mediacovergenerator.style.v25_scorer import genre_dark_tier_v25
+
+                    def _cached_base_rank(it: Dict[str, Any], s_id: int = idx, wants_p: bool = info.poster) -> float:
                         t_list, w_list = image_sets(it)
-                        cands = t_list[:2] if wants_p else w_list[:3]
+                        if s_id in (4, 16):
+                            cands = [*t_list[:1], *w_list[:1]]
+                        else:
+                            cands = t_list[:1] if wants_p else w_list[:2]
                         if not cands:
                             return -9.0
                         svc_name = getattr(selector.service, "name", "")
                         best_b = -5.0
+                        if s_id == 16:
+                            raw_g = it.get("Genres")
+                            gs = [str(g) for g in raw_g if g] if isinstance(raw_g, (list, tuple)) else []
+                            yr_i = selector._item_year(it)
+                            g_tier = genre_dark_tier_v25(gs, yr_i)
+                        else:
+                            g_tier = 0.0
                         for cand in cands:
                             bk = f"{svc_name}:{cand[0]}:{cand[1]}:{cand[2]}:base:{QUALITY_ALGO_VERSION}"
                             hit = selector._local_base_cache.get(bk)
-                            ai_meta = None if wants_p else selector._ai_scores.get(selector._candidate_ai_key(cand))
+                            ai_meta = selector._ai_scores.get(selector._candidate_ai_key(cand))
                             if hit is not None:
                                 adj = (
                                     hit.base_score
-                                    - (0.75 if hit.studio_white_frac > 0.18 else 0.0)
-                                    - (0.95 if hit.garish_flat_bg_frac > 0.16 else 0.0)
+                                    - (0.65 if hit.studio_white_frac > 0.34 else 0.0)
+                                    - (0.95 if hit.garish_flat_bg_frac > 0.18 else 0.0)
                                     - (1.50 if getattr(hit, "code_screen", False) else 0.0)
                                 )
-                                if not wants_p:
-                                    adj -= (1.15 if getattr(hit, "drab_murky_frac", 0.0) > 0.36 else 0.0)
-                                    adj -= (0.75 if hit.bokeh_ratio < 0.85 else 0.0)
-                                    if ai_meta is not None:
-                                        ai_s = float(ai_meta.get("score") or 6.0)
-                                        adj += (ai_s - 6.0) * 0.85
+                                if s_id == 16:
+                                    adj = g_tier * 3.0 + (1.40 if (24.0 <= hit.brightness <= 96.0) else (-2.40 if hit.brightness > 125.0 else 0.0))
+                                elif ai_meta is not None:
+                                    ai_s = float(ai_meta.get("score") or 6.0)
+                                    adj += (ai_s - 6.0) * 0.75
                                 if adj > best_b:
                                     best_b = adj
                         return best_b
-                    extra_pool.sort(key=_cached_base_rank, reverse=True)
-                    extra_pool = extra_pool[:28]
+
+                    if idx == 16:
+                        dark_ok = [
+                            it for it in extra_pool
+                            if genre_dark_tier_v25(
+                                [str(g) for g in (it.get("Genres") or ()) if g],
+                                selector._item_year(it),
+                            ) >= 0.0
+                        ]
+                        if len(dark_ok) >= 4:
+                            extra_pool = dark_ok
+                            cap_k = 14
+                        else:
+                            cap_k = 8
+                    else:
+                        cap_k = 16
+
+                    if len(extra_pool) > cap_k:
+                        extra_pool.sort(key=_cached_base_rank, reverse=True)
+                        extra_pool = extra_pool[:cap_k]
 
                 l_counts = poster_lead_counts if info.poster else wide_lead_counts
                 a_counts = poster_any_counts if info.poster else wide_any_counts
+                r_lead, r_any = recent_picks.get_penalties(lib_key, idx)
                 extra_chosen = (
                     selector.choose_items(
                         extra_pool,
@@ -1357,12 +1426,17 @@ class CoverOrchestrator:
                         minimum=extra_min,
                         prior_lead_counts=l_counts,
                         prior_any_counts=a_counts,
+                        recent_lead_pen=r_lead,
+                        recent_any_pen=r_any,
                     )
                     if (remaining > 0 and extra_pool)
                     else []
                 )
                 chosen_items = (pinned_copies + extra_chosen)[:req_count]
                 if extra_chosen:
+                    ck_list = [k for k in (build_content_key(it_u) for it_u in extra_chosen) if k]
+                    if ck_list:
+                        chosen_keys_by_style[idx] = ck_list
                     lead_k = build_content_key(extra_chosen[0])
                     if lead_k:
                         l_counts[lead_k] = l_counts.get(lead_k, 0) + 1
@@ -1482,6 +1556,18 @@ class CoverOrchestrator:
                     save_crop_boxes(s_dir, idx, crop_boxes_for_dir)
                 style_dirs[idx] = s_dir
 
+        if chosen_keys_by_style and not p._event.is_set():
+            recorded_buckets: set[str] = set()
+            first_idx = ordered_indices[0]
+            if first_idx in chosen_keys_by_style:
+                recent_picks.record_picks(lib_key, first_idx, chosen_keys_by_style[first_idx], update_all_runs=True)
+                recorded_buckets.add(style_bucket(first_idx))
+            for idx in ordered_indices:
+                b = style_bucket(idx)
+                if b not in recorded_buckets and idx in chosen_keys_by_style:
+                    recent_picks.record_picks(lib_key, idx, chosen_keys_by_style[idx], update_all_runs=False)
+                    recorded_buckets.add(b)
+
         return style_dirs
 
     def _run_preview(self, library_key: str, task: Dict[str, Any]) -> None:
@@ -1544,7 +1630,10 @@ class CoverOrchestrator:
 
             custom_images = self._check_custom_image(name, override["custom_dir"])
             if custom_images:
-                style_dirs = self._stage_preview_custom_styles(custom_images, ordered_indices, stage_root)
+                custom_key = f"custom:{p._storage.sanitize_filename(name)}"
+                style_dirs = self._stage_preview_custom_styles(
+                    custom_images, ordered_indices, stage_root, lib_key=custom_key
+                )
             else:
                 style_dirs = self._stage_preview_server_styles(
                     service, library, override, pinned_ids, excluded_ids, ordered_indices, stage_root, task
@@ -1607,7 +1696,8 @@ class CoverOrchestrator:
                         logger.error(f"预览：{style_info(style_idx).name} 生成失败: {err}", exc_info=True)
                     return style_idx, False
 
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="mcg-preview") as pool:
+                render_workers = min(3, max(2, (os.cpu_count() or 2) - 1))
+                with ThreadPoolExecutor(max_workers=render_workers, thread_name_prefix="mcg-preview") as pool:
                     futures = {pool.submit(render_one, idx): idx for idx in remaining}
                     for fut in as_completed(futures):
                         idx, ok = fut.result()
@@ -1836,9 +1926,19 @@ class CoverOrchestrator:
         work_dir.mkdir(parents=True, exist_ok=True)
         clear_numbered_images(work_dir)
         required = self.plugin._get_required_items()
-        chosen = random.sample(images, min(required, len(images)))
+        style_idx = self.plugin._current_index()
+        custom_key = f"custom:{self.plugin._storage.sanitize_filename(library_name)}"
+        recent_picks = self._get_recent_picks()
+        r_lead, r_any = recent_picks.get_penalties(custom_key, style_idx)
+        # 优先从未在上一轮使用过的新鲜自定义素材中抽取，素材较少时再按最久未用补齐，防审美疲劳
+        shuffled = list(images)
+        random.shuffle(shuffled)
+        shuffled.sort(key=lambda fp: (r_any.get(str(fp), 0.0) + 0.3 * r_lead.get(str(fp), 0.0)))
+        chosen = shuffled[: min(required, len(shuffled))]
         for idx, source in enumerate(chosen, start=1):
             shutil.copy(source, work_dir / f"{idx}.jpg")
+        if chosen:
+            recent_picks.record_picks(custom_key, style_idx, [str(fp) for fp in chosen], update_all_runs=True)
 
     def get_title_from_config(
         self, library_name: str, collection_type: str = ""
@@ -2015,9 +2115,9 @@ class CoverOrchestrator:
         include_types = resolve_library_item_types(library_type, sort_by=effective_sort)
         keep_order = effective_sort == "DateCreated" or bool(p._monitor_sort)
         is_crop_detail = p._current_index() in CROP_DETAIL_STYLES
-        pool_cap = 44 if (is_crop_detail and not keep_order) else SELECTION_POOL_MAX
-        pool_factor = (4 if is_crop_detail else 3) if keep_order else (5 if is_crop_detail else SELECTION_POOL_FACTOR)
-        pool_size = min(pool_cap, required_items * pool_factor)
+        pool_cap = 56 if not keep_order else 40
+        pool_factor = 4 if keep_order else 5
+        pool_size = min(pool_cap, max(32 if not keep_order else 24, required_items * pool_factor))
         scans_episodes = include_types == "Movie,Episode" or (
             bool(p._monitor_sort) and include_types == "Movie,Series"
         )
@@ -2108,6 +2208,8 @@ class CoverOrchestrator:
         remaining = max(0, required_items - len(pinned_ready))
         batch_leads = getattr(self, "_batch_lead_counts", None)
         batch_anys = getattr(self, "_batch_any_counts", None)
+        lib_key = f"{service.name}-{library_id}"
+        r_lead, r_any = self._get_recent_picks().get_penalties(lib_key, p._current_index())
         extra_chosen = (
             selector.choose_items(
                 items[:pool_size],
@@ -2115,6 +2217,8 @@ class CoverOrchestrator:
                 keep_order,
                 prior_lead_counts=batch_leads,
                 prior_any_counts=batch_anys,
+                recent_lead_pen=r_lead,
+                recent_any_pen=r_any,
             )
             if (remaining > 0 and items)
             else []
@@ -2239,6 +2343,8 @@ class CoverOrchestrator:
         remaining = max(0, required - len(pinned_ready))
         batch_leads = getattr(self, "_batch_lead_counts", None)
         batch_anys = getattr(self, "_batch_any_counts", None)
+        lib_key = f"{service.name}-{library_id}"
+        r_lead, r_any = self._get_recent_picks().get_penalties(lib_key, p._current_index())
         extra = (
             selector.choose_items(
                 valid_items[:pool_size],
@@ -2246,6 +2352,8 @@ class CoverOrchestrator:
                 False,
                 prior_lead_counts=batch_leads,
                 prior_any_counts=batch_anys,
+                recent_lead_pen=r_lead,
+                recent_any_pen=r_any,
             )
             if (remaining > 0 and valid_items)
             else []
@@ -2273,6 +2381,11 @@ class CoverOrchestrator:
         image_data = self.generate_cover(service.name, library["Name"], title, bg_color, force_bg)
         if not image_data:
             return False
+        lib_id = get_server_adapter(service).library_id(library)
+        lib_key = f"{service.name}-{lib_id}"
+        used_keys = [k for k in (build_content_key(it) for it in items) if k]
+        if used_keys:
+            self._get_recent_picks().record_picks(lib_key, selector.style_index, used_keys, update_all_runs=True)
         p._pending_history = [] if p._preview_mode else used_ids
         return image_data
 
@@ -2365,10 +2478,11 @@ class CoverOrchestrator:
                 "custom_color": p._custom_bg_color,
                 "config_color": config_bg_color,
             },
-            animation_duration=12 if p._preview_mode else p._animation_duration,
-            animation_fps=12 if p._preview_mode else p._animation_fps,
+            animation_duration=10 if p._preview_mode else p._animation_duration,
+            animation_fps=10 if p._preview_mode else p._animation_fps,
             animation_reduce_colors="medium" if p._preview_mode else p._animation_reduce_colors,
             animation_format=anim_format,
             stop_event=p._event,
             display_font=display_font,
+            fast_preview=bool(p._preview_mode),
         )
